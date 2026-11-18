@@ -44,7 +44,8 @@ knobs:
     values: "0|1"
     doc: >-
       Past R, the other ranks' head groups run as one attention call instead of one call per group, with partials
-      published in the GR8_CP_S3=0 order. Byte-exact, TP=4 only, not with GR8_ATTN_FLIP.
+      published in the GR8_CP_S3=0 order. Byte-exact, TP=4 and TP=8 (equal head groups of a multiple of 8), not with
+      GR8_ATTN_FLIP.
   GR8_CP_PF_HASH2:
     scope: agree
     kind: flag

@@ -793,7 +793,7 @@ options:
     scope: cluster
     doc: >-
       1 = past SHARE_LIMIT, each rank runs the other ranks' head groups over its keys as one attention call instead of
-      one per group (GR8_CP_ONECHAIN; bit-exact). TP=4 only (the engine refuses it elsewhere), not with GR8_ATTN_FLIP
+      one per group (GR8_CP_ONECHAIN; bit-exact). TP=4 and TP=8 (the engine refuses it elsewhere), not with GR8_ATTN_FLIP
   KVB:
     scope: cluster
     doc: >-
