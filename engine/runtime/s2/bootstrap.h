@@ -22,7 +22,7 @@ struct BootstrapConfig {
     uint16_t port = 0;
     void validate() const {
         scheduler.validate();
-        require(ranks >= 1 && ranks <= 6 && rank < ranks, "invalid control rank count");   // 1: one box, no workers to link
+        require(((ranks >= 1 && ranks <= 6) || ranks == 8) && rank < ranks, "invalid control rank count");   // 1: one box, no workers to link; 8: TP8
         ctl::check(g6ctl_boot_check(reinterpret_cast<const uint8_t*>(head_ip.c_str()), std::strlen(head_ip.c_str()), port, timeout));
         require(!directory.empty() && !runtime_signature.empty(), "missing bootstrap directory/runtime signature");
     }

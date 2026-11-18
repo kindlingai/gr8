@@ -150,16 +150,16 @@ impl Gate {
 pub struct Agreement {
     nr: u32,
     n: Notice,
-    seen: [bool; 6],
+    seen: [bool; 8],
     hash: Option<u64>,
     room: u32,
 }
 
 impl Agreement {
-    /// The ACKs of `nr` ranks (1 to 6) for `n`.
+    /// The ACKs of `nr` ranks (1 to 6, or 8) for `n`.
     pub fn new(nr: u32, n: Notice) -> R<Agreement> {
-        require((1..=6).contains(&nr), "expected TP1 to TP6 ranks")?;
-        Ok(Agreement { nr, n, seen: [false; 6], hash: None, room: u32::MAX })
+        require(crate::control::rank_count_ok(nr), "expected TP1 to TP6 ranks")?;
+        Ok(Agreement { nr, n, seen: [false; 8], hash: None, room: u32::MAX })
     }
     /// One rank's ACK: its event, once, with the same state digest as the others.
     pub fn ack(&mut self, a: &Ack) -> R<()> {
@@ -173,7 +173,7 @@ impl Agreement {
     }
     /// Every rank has acknowledged.
     pub fn ready(&self) -> bool {
-        // rustc 1.99.0 can lower all() over six bools to a noncanonical true (255), breaking the C bool ABI.
+        // rustc 1.99.0 can lower all() over six (or eight) bools to a noncanonical true (255), breaking the C bool ABI.
         // contains() keeps the same predicate and returns 0 or 1 at the control boundary.
         !self.seen[..self.nr as usize].contains(&false)
     }

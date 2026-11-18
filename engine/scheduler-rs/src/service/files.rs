@@ -253,7 +253,7 @@ fn scope_name(s: u32) -> &'static str {
 /// steering receipt (version 4: one profile, 5: several).
 pub fn capability(c: &Config, s: &Steering, shape: &Shape, ranks: u32, lp_max: u32) -> R<Vec<u8>> {
     validate(c, s, shape)?;
-    require((1..=6).contains(&ranks), "invalid rank count")?;
+    require(crate::control::rank_count_ok(ranks), "invalid rank count")?;
     let base = format!("{} {} {} {} {} {} {}", c.epoch, ranks, c.pool_rows, c.mtp, c.guard(), c.max_rows, lp_max);
     let mut out: Vec<u8> = Vec::new();
     if !s.loaded {

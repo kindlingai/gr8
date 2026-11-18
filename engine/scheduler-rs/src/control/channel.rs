@@ -103,11 +103,11 @@ impl Endpoint {
             quit_received: AtomicBool::new(false),
         })
     }
-    /// The head over its links to ranks 1.. (none at TP1: it agrees with itself).
+    /// The head over its links to ranks 1.. (none at TP1: it agrees with itself; 7 at TP8).
     pub fn head(epoch: u64, peers: Vec<Link>) -> R<Endpoint> {
         let n = peers.len();
         let e = Endpoint::new(epoch, 0, n, Role::Head { peers, send: Mutex::new(()) })?;
-        require(n <= 5, "expected TP1 to TP6 peers")?;
+        require(crate::control::rank_count_ok(n as u32 + 1), "expected TP1 to TP6 peers")?;
         Ok(e)
     }
     /// Worker `rank` over its link to the head.
