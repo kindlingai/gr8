@@ -529,6 +529,7 @@ impl Driver {
                 cc.cp_step_rows,
                 cc.mtp.wrapping_add(1),
                 cc.cp_seg,
+                cc.cp_kfit,
                 &mut in_round[..nc],
             );
             for i in 0..nc {

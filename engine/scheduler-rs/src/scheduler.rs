@@ -103,6 +103,9 @@ pub struct Config {
     pub cp_step_rows: u32,
     pub cp_after: u64,
     pub cp_seg: bool,
+    /// GR8_CP_STEP_KFIT: a round past R that does not fit at mtp + 1 rows a session, but does at 2 or more, takes every
+    /// session (cp_rows::pick) and the C++ caps each one's verified drafts (s2/cp_rows.h cp_kfit_cap)
+    pub cp_kfit: bool,
     pub r2_rows: u32,
     pub tail_first: bool,
     pub notice_max: u32,
@@ -317,6 +320,7 @@ pub fn validate(c: &Config, max_sessions: u32, mtp0: bool, pack: bool, park: boo
         "cp_step_rows must be 0 or at least one session's verify (mtp + 1)",
     )?;
     require(!c.cp_seg || c.cp_step_rows != 0, "cp_seg needs cp_step_rows")?;
+    require(!c.cp_kfit || c.cp_step_rows != 0, "cp_kfit needs cp_step_rows")?;
     require(
         c.r2_rows.is_multiple_of(PAGE),
         "r2_rows must be 0 or a multiple of 64",
@@ -513,6 +517,9 @@ pub fn digest_head(c: &Config, st: &State) -> u64 {
         add(&mut h, u64::from(c.cp_step_rows));
         add(&mut h, c.cp_after);
         add(&mut h, u64::from(c.cp_seg));
+        if c.cp_kfit {
+            add(&mut h, u64::from(c.cp_kfit));
+        }
     }
     if c.r2_rows != 0 {
         add(&mut h, u64::from(c.r2_rows));

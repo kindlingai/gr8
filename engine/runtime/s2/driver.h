@@ -102,6 +102,7 @@ class Driver {
         std::vector<int> order, ids;
         std::vector<s2::Session> sessions;
         std::vector<PrefillPart> parts;
+        int kcap = -1;                     // GR8_CP_STEP_KFIT: the cap Batch holds (t_round sets it when it changes)
 
         static const Config& checked(const Config& c) { sch::check_abi(); c.validate(); return c; }
         Impl(const Config& c, DriverHooks h) : cfg(checked(c)), hooks(std::move(h)), batch(int(c.mtp), int(c.max_rows), batch_hooks()) {}
@@ -238,7 +239,17 @@ class Driver {
             });
         }
         static int32_t t_round(void* c, const int32_t* order, uint32_t n, bool* ran) noexcept {
-            Impl& m = of(c); return m.guard([&] { m.order.assign(order, order + n); *ran = m.batch.round(m.order); });
+            Impl& m = of(c);
+            return m.guard([&] {
+                m.order.assign(order, order + n);
+                if (m.cfg.cp_kfit) {   // GR8_CP_STEP_KFIT: every session of a round past R, its drafts capped to fit
+                    bool past = false;
+                    for (int q : m.order) past = past || uint64_t(m.batch.length(q)) + m.cfg.mtp > m.cfg.cp_after;
+                    const int k = cp_kfit_cap(m.order.size(), m.cfg.cp_step_rows, m.cfg.mtp + 1, past);
+                    if (k != m.kcap) { m.batch.set_kcap(k); m.kcap = k; }
+                }
+                *ran = m.batch.round(m.order);
+            });
         }
         static int32_t t_demote(void* c) noexcept { Impl& m = of(c); return m.guard([&] { m.batch.demote(); }); }
         static int32_t t_promote(void* c, int32_t q) noexcept { Impl& m = of(c); return m.guard([&] { m.batch.promote(q); }); }

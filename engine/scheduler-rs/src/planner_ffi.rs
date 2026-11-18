@@ -675,6 +675,11 @@ pub unsafe extern "C" fn g6s2_batch_set_sess_drafts(b: *mut Planner, on: bool) {
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn g6s2_batch_set_kcap(b: *mut Planner, k: i32) {
+    (*b).b.set_kcap(k)
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn g6s2_batch_adapt(b: *mut Planner, on: bool) {
     (*b).b.set_adapt(on)
 }

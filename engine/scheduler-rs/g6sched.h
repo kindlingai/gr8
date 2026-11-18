@@ -42,7 +42,7 @@ uint64_t g6sch_cp_after(const int* bk, int nbk, int R);
 int g6sch_cp_step_rows(int64_t v, int solo, int full, int* out);   // 0, or 1 = below solo
 struct g6sch_cand { uint64_t id; bool past; };
 void g6sch_cp_pick(const g6sch_cand* cand, size_t n, const uint64_t* served, size_t n_served, uint32_t rows, uint32_t per,
-                   bool seg, bool* in_round, bool* capped, bool* fresh);
+                   bool seg, bool kfit, bool* in_round, bool* capped, bool* fresh);
 
 // scheduler.h: the Scheduler's types (the same layout as g6s2's; Quantum holds SCHED_QMAX entries whatever MAX_SESSIONS
 // is). The Scheduler calls return null or the refusal's message (a static string), and refuse before changing state,
@@ -82,6 +82,9 @@ struct g6sch_config {
     uint32_t cp_step_rows;
     uint64_t cp_after;
     bool cp_seg;
+    // GR8_CP_STEP_KFIT: a round past R whose sessions do not fit at mtp + 1 rows each, but do at 2 or more, takes every
+    // session, each verifying at most cp_step_rows / sessions - 1 drafts (cp_rows.h cp_kfit_cap, Driver's round hook)
+    bool cp_kfit;
     // R per grant: the smaller R a run may take (Request::r_rows; 0 = none). Steps switch to the CP block at one context
     // for every session (cp_after), whichever R it takes
     uint32_t r2_rows;
@@ -403,6 +406,7 @@ int32_t g6s2_batch_cancel(g6s2_batch* b, int32_t q);
 int32_t g6s2_batch_release(g6s2_batch* b, int32_t q);
 void g6s2_batch_set_mtp_sessions(g6s2_batch* b, int32_t n);
 void g6s2_batch_set_sess_drafts(g6s2_batch* b, bool on);
+void g6s2_batch_set_kcap(g6s2_batch* b, int32_t k);   // GR8_CP_STEP_KFIT: shared rounds verify at most k drafts (-1 = no cap)
 void g6s2_batch_adapt(g6s2_batch* b, bool on);
 void g6s2_batch_draft_par(g6s2_batch* b, bool on);
 void g6s2_batch_fresh_spec(g6s2_batch* b, bool on);
@@ -1129,7 +1133,7 @@ constexpr uint64_t g6sch_layout_cpp() {
     G6SCH_TYPE(g6sch_request) G6SCH_FIELD(g6sch_request, id) G6SCH_FIELD(g6sch_request, prompt_tokens) G6SCH_FIELD(g6sch_request, max_tokens) G6SCH_FIELD(g6sch_request, steering) G6SCH_FIELD(g6sch_request, r_rows) G6SCH_FIELD(g6sch_request, ckpt_at)
     G6SCH_TYPE(g6sch_run) G6SCH_FIELD(g6sch_run, first_page) G6SCH_FIELD(g6sch_run, pages) G6SCH_FIELD(g6sch_run, table_version) G6SCH_FIELD(g6sch_run, list_hash)
     G6SCH_TYPE(g6sch_slot) G6SCH_FIELD(g6sch_slot, key) G6SCH_FIELD(g6sch_slot, req) G6SCH_FIELD(g6sch_slot, run) G6SCH_FIELD(g6sch_slot, phase) G6SCH_FIELD(g6sch_slot, prefilled) G6SCH_FIELD(g6sch_slot, emitted) G6SCH_FIELD(g6sch_slot, inserted) G6SCH_FIELD(g6sch_slot, deferred) G6SCH_FIELD(g6sch_slot, packable) G6SCH_FIELD(g6sch_slot, pack_tail) G6SCH_FIELD(g6sch_slot, parked)
-    G6SCH_TYPE(g6sch_config) G6SCH_FIELD(g6sch_config, epoch) G6SCH_FIELD(g6sch_config, pool_rows) G6SCH_FIELD(g6sch_config, max_rows) G6SCH_FIELD(g6sch_config, max_sessions) G6SCH_FIELD(g6sch_config, mtp) G6SCH_FIELD(g6sch_config, guard_tokens) G6SCH_FIELD(g6sch_config, prefill_rows) G6SCH_FIELD(g6sch_config, two_lanes) G6SCH_FIELD(g6sch_config, decode_prefill_rows) G6SCH_FIELD(g6sch_config, decode_rounds) G6SCH_FIELD(g6sch_config, window_pages) G6SCH_FIELD(g6sch_config, cp_step_rows) G6SCH_FIELD(g6sch_config, cp_after) G6SCH_FIELD(g6sch_config, cp_seg) G6SCH_FIELD(g6sch_config, r2_rows) G6SCH_FIELD(g6sch_config, tail_first) G6SCH_FIELD(g6sch_config, notice_max) G6SCH_FIELD(g6sch_config, c8_pack) G6SCH_FIELD(g6sch_config, mtp_sessions) G6SCH_FIELD(g6sch_config, sess_drafts) G6SCH_FIELD(g6sch_config, park) G6SCH_FIELD(g6sch_config, cap_rows)
+    G6SCH_TYPE(g6sch_config) G6SCH_FIELD(g6sch_config, epoch) G6SCH_FIELD(g6sch_config, pool_rows) G6SCH_FIELD(g6sch_config, max_rows) G6SCH_FIELD(g6sch_config, max_sessions) G6SCH_FIELD(g6sch_config, mtp) G6SCH_FIELD(g6sch_config, guard_tokens) G6SCH_FIELD(g6sch_config, prefill_rows) G6SCH_FIELD(g6sch_config, two_lanes) G6SCH_FIELD(g6sch_config, decode_prefill_rows) G6SCH_FIELD(g6sch_config, decode_rounds) G6SCH_FIELD(g6sch_config, window_pages) G6SCH_FIELD(g6sch_config, cp_step_rows) G6SCH_FIELD(g6sch_config, cp_after) G6SCH_FIELD(g6sch_config, cp_seg) G6SCH_FIELD(g6sch_config, cp_kfit) G6SCH_FIELD(g6sch_config, r2_rows) G6SCH_FIELD(g6sch_config, tail_first) G6SCH_FIELD(g6sch_config, notice_max) G6SCH_FIELD(g6sch_config, c8_pack) G6SCH_FIELD(g6sch_config, mtp_sessions) G6SCH_FIELD(g6sch_config, sess_drafts) G6SCH_FIELD(g6sch_config, park) G6SCH_FIELD(g6sch_config, cap_rows)
     G6SCH_TYPE(g6sch_quantum) G6SCH_FIELD(g6sch_quantum, kind) G6SCH_FIELD(g6sch_quantum, boundary) G6SCH_FIELD(g6sch_quantum, keys) G6SCH_FIELD(g6sch_quantum, count) G6SCH_FIELD(g6sch_quantum, first) G6SCH_FIELD(g6sch_quantum, rows) G6SCH_FIELD(g6sch_quantum, firsts) G6SCH_FIELD(g6sch_quantum, row_counts)
     G6SCH_TYPE(g6sch_state) G6SCH_FIELD(g6sch_state, boundary) G6SCH_FIELD(g6sch_state, event) G6SCH_FIELD(g6sch_state, revision) G6SCH_FIELD(g6sch_state, last_id) G6SCH_FIELD(g6sch_state, pool) G6SCH_FIELD(g6sch_state, have_id) G6SCH_FIELD(g6sch_state, want_decode) G6SCH_FIELD(g6sch_state, busy) G6SCH_FIELD(g6sch_state, failed) G6SCH_FIELD(g6sch_state, park_seq) G6SCH_FIELD(g6sch_state, decode_run) G6SCH_FIELD(g6sch_state, work)
     G6SCH_TYPE(g6sch_grant) G6SCH_FIELD(g6sch_grant, key) G6SCH_FIELD(g6sch_grant, req) G6SCH_FIELD(g6sch_grant, run) G6SCH_FIELD(g6sch_grant, reuse) G6SCH_FIELD(g6sch_grant, restored) G6SCH_FIELD(g6sch_grant, counted)

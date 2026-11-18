@@ -700,6 +700,7 @@ pub struct Batch<E: Engine> {
     slots: usize,
     mtp_sessions: i32,
     sess_drafts: bool,
+    kcap: i32,
     adapt: bool,
     waterfill: bool,
     wf_margin: f64,
@@ -745,6 +746,7 @@ impl<E: Engine> Batch<E> {
             slots,
             mtp_sessions: 0,
             sess_drafts: false,
+            kcap: -1,
             adapt: false,
             waterfill: false,
             wf_margin: 0.0,
@@ -787,6 +789,11 @@ impl<E: Engine> Batch<E> {
     }
     pub fn set_sess_drafts(&mut self, on: bool) {
         self.sess_drafts = on;
+    }
+    /// GR8_CP_STEP_KFIT (PR #139): a shared round verifies at most k drafts a session; -1 = no cap. The driver sets it
+    /// before a round past R that takes every session (s2/driver.h t_round, s2/cp_rows.h cp_kfit_cap)
+    pub fn set_kcap(&mut self, k: i32) {
+        self.kcap = k;
     }
     /// Boot captures every width up to max_rows reachable by the shared proposal pool.
     pub fn set_waterfill(&mut self, on: bool, margin: f64) -> Res<()> {
@@ -1183,6 +1190,9 @@ impl<E: Engine> Batch<E> {
             for &q in act {
                 k = k.min(self.st[q as usize].k);
             }
+        }
+        if mtp_on && self.kcap >= 0 && act.len() > 1 {
+            k = k.min(self.kcap); // GR8_CP_STEP_KFIT
         }
         let mut kq = [k; MAX_SLOTS];
         let mut aq = [-1i32; MAX_SLOTS];
@@ -2540,6 +2550,7 @@ pub(crate) mod tests {
             slots: _, // S2N_SLOTS: the vectors' length
             mtp_sessions: _,
             sess_drafts: _,
+            kcap: _, // GR8_CP_STEP_KFIT: set before rounds past R by the driver's round hook, a logged kcap call
             adapt: _,
             waterfill: _, // agreed boot settings, recorded by the facade when enabled
             wf_margin: _,

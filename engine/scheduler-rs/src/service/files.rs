@@ -314,7 +314,13 @@ pub fn agreement(b: &Boot) -> R<Vec<u8>> {
         s += &format!(" dr {}", c.decode_rounds);
     }
     if c.cp_step_rows != 0 {
-        s += &format!(" cpsr {}{} after {}", c.cp_step_rows, if c.cp_seg { " seg" } else { "" }, c.cp_after);
+        s += &format!(
+            " cpsr {}{}{} after {}",
+            c.cp_step_rows,
+            if c.cp_seg { " seg" } else { "" },
+            if c.cp_kfit { " kfit" } else { "" },
+            c.cp_after
+        );
     }
     if c.r2_rows != 0 {
         s += &format!(" r2 {}", c.r2_rows);

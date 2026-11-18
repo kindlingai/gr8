@@ -7,6 +7,9 @@
 // session gets exactly one round. A round without a past-R session (a step below R) keeps the full batch.
 // GR8_CP_STEP_SEG=1 (needs the knob): a past-R round never takes a session below R, so a session below R never runs the CP
 // block (whose LSE merge rounds differently from the replicated path) because of a long session it shares the pool with.
+// GR8_CP_STEP_KFIT=1 (needs the knob; PR #139): a past-R round whose sessions do not fit at mtp + 1 rows each, but do at
+// 2 or more, takes every session instead of a cycle, and each verifies at most rows / sessions - 1 drafts (cp_kfit_cap,
+// applied by Driver's round hook through Batch::set_kcap). Drafts only: the target decides every token.
 // Every input is replicated state (the scheduler's decoding sessions in request-id order, the driver's grow stalls,
 // Batch lengths, boot constants), so every rank forms the same rounds without exchanging them.
 #pragma once
@@ -36,6 +39,15 @@ inline int cp_step_rows(int64_t v, int solo, int full, std::string* err)
     return -1;
 }
 struct CpCand { uint64_t id; bool past; };   // a decoding session: its immutable id, its next round may run past R
+// GR8_CP_STEP_KFIT: the drafts each of n sessions in a round verifies at most (-1 = no cap). rows = GR8_CP_STEP_ROWS, per =
+// mtp + 1, past = a session of the round may run past R. A cap only where the round would not fit at per rows a session
+// but does at 2 or more; with fewer the scheduler's pick has cycled (cp_rows.rs), so the round fits already.
+inline int cp_kfit_cap(size_t n, uint32_t rows, uint32_t per, bool past)
+{
+    if (!rows || n < 2 || !past || uint64_t(n) * per <= rows) return -1;
+    const uint64_t each = rows / n;
+    return each >= 2 ? int(each) - 1 : -1;
+}
 static_assert(sizeof(CpCand) == sizeof(g6sch_cand), "scheduler-rs layout");
 // CpPick and CpRound: m4sim.cu and the tests only; the driver picks in Rust (driver.rs)
 struct CpPick {
@@ -49,11 +61,11 @@ public:
     // The round's sessions among cand (the decoding sessions that are not stalled, in request-id order). rows = n (0 =
     // off: everyone), per = the most rows one session's verify takes (mtp + 1), seg = GR8_CP_STEP_SEG. Pure: commit()
     // records it once the round really runs.
-    CpPick pick(const std::vector<CpCand>& cand, uint32_t rows, uint32_t per, bool seg) const {
+    CpPick pick(const std::vector<CpCand>& cand, uint32_t rows, uint32_t per, bool seg, bool kfit = false) const {
         CpPick p;
         std::unique_ptr<bool[]> in(new bool[std::max<size_t>(cand.size(), 1)]);
         g6sch_cp_pick(reinterpret_cast<const g6sch_cand*>(cand.data()), cand.size(), served_.data(), served_.size(), rows, per, seg,
-                      in.get(), &p.capped, &p.fresh);
+                      kfit, in.get(), &p.capped, &p.fresh);
         p.in.assign(in.get(), in.get() + cand.size());
         return p;
     }

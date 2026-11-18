@@ -416,7 +416,8 @@ public:
     // contexts and source rows are read from S2In at launch. Call before the first launch / before connecting.
     // cp_rows (GR8_CP_STEP_ROWS, cp_rows.h; 0 = off): at a bucket whose steps run the CP block (s2_cp_bucket) no main step
     // is wider than cp_rows (Driver::step caps those rounds), so those widths are not captured; a launch of one would
-    // fail as any uncaptured key does.
+    // fail as any uncaptured key does. With GR8_CP_STEP_KFIT a round of S sessions that does not fit verifies
+    // cp_kfit_cap(S) drafts each: S (cap + 1) rows, class row_class(K+1), captured at every bucket (no wider than cp_rows).
     void capture_all(unsigned sessions, int mtp, int chunk, const s2::KStopB& kb = {}, int cp_rows = 0, int solo_kmax = 0) {
         require(g6rt::S2_ATTN_LAYOUT_FREE, "boot capture needs the layout-free S2 attention: the graphs would bake the session layout");
         require(sessions >= 1 && sessions <= unsigned(g6rt::S2N) && mtp >= 1 && chunk >= 1 && chunk <= g6rt::MX, "invalid boot capture set");
@@ -428,6 +429,11 @@ public:
         for (int S = 1; S <= N; ++S)
             for (int k = knob::s2_adapt() ? 1 : K; k <= K; ++k) mains.insert({S * (k + 1), s2::row_class(K + 1)});
         for (int M : s2::kstopb_widths(kb, N, K)) mains.insert({M, s2::row_class(K + 1)});
+        if (cp_rows && knob::cp_step_kfit())
+            for (int S = 2; S <= N; ++S) {
+                const int cap = g6s2::cp_kfit_cap(size_t(S), uint32_t(cp_rows), uint32_t(K + 1), true);
+                if (cap >= 0) mains.insert({S * (cap + 1), s2::row_class(K + 1)});
+            }
         for (int k = 1; k <= solo_kmax; ++k) mains.insert({k + 1, s2::row_class(k + 1)});   // s2_batch.h round_all, KStop::solo
         for (int M = 1; M <= N * (K + 1); ++M) drafts.insert(M);
         if (K >= 2) for (int M = 1; M <= N; ++M) chains.insert(M);

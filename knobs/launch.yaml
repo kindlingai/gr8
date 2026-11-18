@@ -789,6 +789,11 @@ options:
     doc: >-
       with CP_STEP_ROWS: 1 = a round past SHARE_LIMIT takes only sessions past it, so a shorter session never runs the
       CP attention because a long one is resident (GR8_CP_STEP_SEG)
+  CP_STEP_KFIT:
+    scope: cluster
+    doc: >-
+      with CP_STEP_ROWS: 1 = a round past SHARE_LIMIT whose sessions do not fit at MTP + 1 rows each, but do at 2 or
+      more, takes every session with its drafts capped to fit, instead of taking turns (GR8_CP_STEP_KFIT; drafts only)
   CP_ONECHAIN:
     scope: cluster
     doc: >-

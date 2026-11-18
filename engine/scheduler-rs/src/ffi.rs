@@ -179,11 +179,12 @@ pub unsafe extern "C" fn g6sch_cp_pick(
     rows: u32,
     per: u32,
     seg: bool,
+    kfit: bool,
     in_round: *mut bool,
     capped: *mut bool,
     fresh: *mut bool,
 ) {
-    let p = cp_rows::pick(slice(cand, n), slice(served, n_served), rows, per, seg);
+    let p = cp_rows::pick(slice(cand, n), slice(served, n_served), rows, per, seg, kfit);
     slice_mut(in_round, n).copy_from_slice(&p.in_round);
     *capped = p.capped;
     *fresh = p.fresh;

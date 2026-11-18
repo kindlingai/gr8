@@ -474,6 +474,7 @@ pub fn digest() -> u64 {
             cp_step_rows,
             cp_after,
             cp_seg,
+            cp_kfit,
             r2_rows,
             tail_first,
             notice_max,
