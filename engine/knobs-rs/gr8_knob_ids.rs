@@ -2,7 +2,7 @@
 // change the table, not this file. Each knob's id in the C API of gr8_knobs.h; a NAME<n> family takes n as well.
 
 /// The hash of the table these ids are from (gr8_knobs.h knob::TABLE_HASH).
-pub const TABLE_HASH: u64 = 0xd61049865588a5aa;
+pub const TABLE_HASH: u64 = 0x9a7fdb58d2337421;
 pub const ATTN_CTX2: u32 = 0;
 pub const ATTN_CTX3: u32 = 1;
 pub const ATTN_CTX3_HG: u32 = 2;
@@ -658,15 +658,16 @@ pub const TTS_CODEC_FP32: u32 = 651;
 pub const TTS_GRAPH: u32 = 652;
 pub const TTS_STREAMS: u32 = 653;
 pub const TTS_VOC_STRIDES: u32 = 654;
-pub const V2_SHARED: u32 = 655;
-pub const WARM: u32 = 656;
-pub const WEIGHT_CHECK: u32 = 657;
-pub const WEIGHT_CHECK_FLIP: u32 = 658;
-pub const WIDTHS: u32 = 659;
-pub const WORK_DIR: u32 = 660;
-pub const XGRAMMAR: u32 = 661;
-pub const XGRAMMAR_LIB: u32 = 662;
-pub const XTRACE: u32 = 663;
-pub const XTRACE_OUT: u32 = 664;
-pub const XTRACE_PF: u32 = 665;
-pub const XTRACE_QUIT: u32 = 666;
+pub const URING_PAD: u32 = 655;
+pub const V2_SHARED: u32 = 656;
+pub const WARM: u32 = 657;
+pub const WEIGHT_CHECK: u32 = 658;
+pub const WEIGHT_CHECK_FLIP: u32 = 659;
+pub const WIDTHS: u32 = 660;
+pub const WORK_DIR: u32 = 661;
+pub const XGRAMMAR: u32 = 662;
+pub const XGRAMMAR_LIB: u32 = 663;
+pub const XTRACE: u32 = 664;
+pub const XTRACE_OUT: u32 = 665;
+pub const XTRACE_PF: u32 = 666;
+pub const XTRACE_QUIT: u32 = 667;
