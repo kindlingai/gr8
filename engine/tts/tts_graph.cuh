@@ -236,6 +236,27 @@ __global__ void k_graph_scatter_hidden(
     }
 }
 
+// Gather `[M, 11]` `out_rows` and `[M]` `step_pos_bb` from persistent slot tables for deferred batched Frame-0
+// backbone execution (after per-slot immediate Frame-0 tower+codec emission).
+// Grid: (M), Block: 32.
+__global__ void k_graph_gather_bb_in(
+    const int32_t* __restrict__ slot_of_row,
+    const int32_t* __restrict__ slot_last_row,
+    const int32_t* __restrict__ slot_pos,
+    int32_t* __restrict__ out_rows,
+    int32_t* __restrict__ step_pos_bb,
+    int M, int rw) {
+    const int m = blockIdx.x;
+    if (m >= M) return;
+    const int s = slot_of_row[m];
+    if (threadIdx.x < rw) {
+        out_rows[size_t(m) * rw + threadIdx.x] = slot_last_row[size_t(s) * rw + threadIdx.x];
+    }
+    if (threadIdx.x == 0) {
+        step_pos_bb[m] = slot_pos[s];
+    }
+}
+
 // Codec graph step 1: Gather `[M, stride, 10]` codes from device code ring for `codec_slots[m]` starting at `codec_start[m]`.
 // Grid: (M * stride), Block: 32.
 __global__ void k_graph_gather_codec_codes(
@@ -320,6 +341,7 @@ struct TtsGraphRunner {
 
     // Pinned host staging (zero pageable DMA; fixed addresses for graph D2H nodes!)
     int32_t* h_slot_of_row = nullptr;   // [max_slots]
+    int32_t* h_bb_slot_of_row = nullptr; // [max_slots] dedicated staging for async deferred Frame-0 backbone
     int32_t* h_out_rows = nullptr;      // [max_slots, 11]
     uint8_t* h_out_active = nullptr;    // [total_slots]
     int32_t* h_codec_slots = nullptr;   // [max_slots]
@@ -376,7 +398,7 @@ struct TtsGraphRunner {
         freep(d_out_res_codes); freep(d_out_rows);
         freep(d_codec_slots); freep(d_codec_start); freep(d_codec_codes); freep(d_codec_pcm);
         freep(d_admit_params);
-        freeh(h_slot_of_row); freeh(h_out_rows); freeh(h_out_active);
+        freeh(h_slot_of_row); freeh(h_bb_slot_of_row); freeh(h_out_rows); freeh(h_out_active);
         freeh(h_codec_slots); freeh(h_codec_start); freeh(h_codec_pcm); freeh(h_admit_params);
         if (ev_frame) { cudaEventDestroy(ev_frame); ev_frame = nullptr; }
         if (ev_codes_ready) { cudaEventDestroy(ev_codes_ready); ev_codes_ready = nullptr; }
@@ -445,6 +467,7 @@ struct TtsGraphRunner {
         alloc_d(d_admit_params, size_t(max_slots));
 
         TTS_CK(cudaHostAlloc(&h_slot_of_row, size_t(max_slots) * sizeof(int32_t), cudaHostAllocDefault));
+        TTS_CK(cudaHostAlloc(&h_bb_slot_of_row, size_t(max_slots) * sizeof(int32_t), cudaHostAllocDefault));
         TTS_CK(cudaHostAlloc(&h_out_rows, size_t(max_slots) * rw * sizeof(int32_t), cudaHostAllocDefault));
         TTS_CK(cudaHostAlloc(&h_out_active, size_t(total_slots) * sizeof(uint8_t), cudaHostAllocDefault));
         TTS_CK(cudaHostAlloc(&h_codec_slots, size_t(max_slots) * sizeof(int32_t), cudaHostAllocDefault));
@@ -556,9 +579,16 @@ struct TtsGraphRunner {
     }
 
     // Part 2 of a frame: 40-layer backbone forward on newly sampled [M, 11] row at pos+1 -> scatter d_slot_hidden.
-    void record_frame_backbone_ops(int M, cudaStream_t stream) {
+    // When `gather_from_slots` is true (split/deferred Frame-0 backbone), gathers `d_out_rows` and `d_step_pos_bb`
+    // from persistent `d_slot_last_row` / `d_slot_pos` so arbitrary batches of newly admitted slots run in one graph.
+    void record_frame_backbone_ops(int M, bool gather_from_slots, cudaStream_t stream) {
         const auto& c = W->cfg;
         const int H = c.hidden_size;
+        const int rw = c.row_width();
+        if (gather_from_slots) {
+            k_graph_gather_bb_in<<<M, 32, 0, stream>>>(
+                d_slot_of_row, d_slot_last_row, d_slot_pos, d_out_rows, d_step_pos_bb, M, rw);
+        }
         bb->forward_device(d_out_rows, d_slot_of_row, d_step_pos_bb, M, false, false, stream);
         k_graph_scatter_hidden<<<M, 256, 0, stream>>>(d_slot_of_row, bb->d_final_bf16, d_slot_hidden, M, H);
     }
@@ -567,7 +597,7 @@ struct TtsGraphRunner {
     void record_frame_ops(int M, cudaStream_t stream) {
         const int rw = W->cfg.row_width();
         record_frame_tower_ops(M, false, stream);
-        record_frame_backbone_ops(M, stream);
+        record_frame_backbone_ops(M, false, stream);
         TTS_CK(cudaMemcpyAsync(h_out_rows, d_out_rows, size_t(M) * rw * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
         TTS_CK(cudaMemcpyAsync(h_out_active, d_slot_active, size_t(total_slots) * sizeof(uint8_t), cudaMemcpyDeviceToHost, stream));
     }
@@ -598,7 +628,7 @@ struct TtsGraphRunner {
         if (!frame_bb_exec[size_t(bi)]) {
             cudaGraph_t graph = nullptr;
             TTS_CK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-            record_frame_backbone_ops(M, stream);
+            record_frame_backbone_ops(M, true, stream);
             TTS_CK(cudaStreamEndCapture(stream, &graph));
             TTS_CK(cudaGraphInstantiate(&frame_bb_exec[size_t(bi)], graph, 0));
             TTS_CK(cudaGraphDestroy(graph));
@@ -636,16 +666,27 @@ struct TtsGraphRunner {
         return M;
     }
 
-    // Launches ONLY part 2 (40-layer backbone forward + scatter hidden) matching the preceding
-    // `step_frame_tower_only` bucket `M` (asynchronously pipelined on `stream`, zero host sync!).
-    void step_frame_backbone_only(int M, cudaStream_t stream) {
-        if (M <= 0) return;
+    // Launches ONLY part 2 (gather slot_last_row/slot_pos + 40-layer backbone forward + scatter hidden)
+    // for any batch of newly admitted slots (asynchronously pipelined on `stream`, zero host sync!).
+    // Uses dedicated `h_bb_slot_of_row` so a subsequent `step_frame_launch` cannot race with its H2D copy.
+    void step_frame_backbone_only(const std::vector<int>& slots, cudaStream_t stream) {
+        const int n_act = static_cast<int>(slots.size());
+        if (n_act <= 0) return;
         const bool run_graph = use_graph && !prof.enabled && !bb->prof.enabled && !tower->prof.enabled;
+        const int M = run_graph ? pick_graph_bucket(n_act, max_slots) : n_act;
         const int bi = bucket_index(M);
+        if (run_graph && bi >= 0) {
+            ensure_frame_split_graphs(M, stream);
+        }
+
+        for (int m = 0; m < n_act; ++m) h_bb_slot_of_row[m] = slots[size_t(m)];
+        for (int m = n_act; m < M; ++m) h_bb_slot_of_row[m] = pad_slot;
+        TTS_CK(cudaMemcpyAsync(d_slot_of_row, h_bb_slot_of_row, size_t(M) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+
         if (run_graph && bi >= 0 && frame_bb_exec[size_t(bi)] != nullptr) {
             TTS_CK(cudaGraphLaunch(frame_bb_exec[size_t(bi)], stream));
         } else {
-            record_frame_backbone_ops(M, stream);
+            record_frame_backbone_ops(M, true, stream);
         }
     }
 

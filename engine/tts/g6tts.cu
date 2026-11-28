@@ -443,7 +443,22 @@ struct TtsEngine {
                 }
             }
 
-            // 2. Admit queued speech requests into free slots (between frames, outside CUDA graph)
+            // 2. Admit queued speech requests into free slots with immediate Frame-0 emit:
+            //    - Each admitted slot runs `prefill_slot` -> `step_frame_tower_only({s})` -> stride-1 codec + send
+            //      immediately so concurrent arrivals do NOT wait behind C-1 other prefills for their first audio byte!
+            //    - Their Frame-0 backbone forward is deferred and executed once as a single batched CUDA graph
+            //      (`step_frame_backbone_only(need_frame0_bb)`) right after the admission burst.
+            //    - When steady-state streams are already running (`had_active_before`), admit at most 1 new request
+            //      per frame iteration so active streams never stall for multiple back-to-back prefills.
+            bool had_active_before = false;
+            for (int s = 0; s < S; ++s) {
+                if (slots[size_t(s)].active) {
+                    had_active_before = true;
+                    break;
+                }
+            }
+            const bool immediate_frame0 = (!voc_strides.empty() && voc_strides[0] == 1);
+            std::vector<int> need_frame0_bb;
             for (int s = 0; s < S; ++s) {
                 if (slots[size_t(s)].active) continue;
                 g6tts::SpeechRequest sreq;
@@ -471,7 +486,81 @@ struct TtsEngine {
                     queue.mark_done(id);
                     metrics.req_error.fetch_add(1);
                     safe_send(g6tts::make_finish_json(id, "error", pt, 0, -1, e.what(), 500));
+                    if (had_active_before) break;
+                    continue;
                 }
+
+                if (immediate_frame0) {
+                    SlotState& st = slots[size_t(s)];
+                    graph.step_frame_tower_only({s}, stream);
+                    if (queue.is_cancelled(st.req.id)) {
+                        graph.deactivate_slot(s, stream);
+                        st.active = false;
+                        queue.mark_done(st.req.id);
+                        metrics.req_abort.fetch_add(1);
+                        safe_send(g6tts::make_finish_json(st.req.id, "abort", st.req.num_rows, 0));
+                    } else {
+                        const int32_t* row = graph.h_out_rows;
+                        const int32_t main_tok = row[0];
+                        if (main_tok == c.eos_token_id) {
+                            const double tot_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - st.t_start).count();
+                            const double dec_s = std::max(0.0, tot_s - st.prefill_s);
+                            st.active = false;
+                            queue.mark_done(st.req.id);
+                            metrics.req_stop.fetch_add(1);
+                            metrics.prompt_tokens.fetch_add(uint64_t(st.req.num_rows));
+                            safe_send(g6tts::make_finish_json(st.req.id, "stop", st.req.num_rows, 0,
+                                                              c.eos_token_id, "", 0, st.prefill_s, dec_s));
+                        } else {
+                            for (int cb = 0; cb < g6tts::geom::NCB; ++cb) {
+                                st.pending_codes.push_back(row[1 + cb]);
+                            }
+                            ++st.frames_done;
+                            ++st.pos;
+                            ++st.ring_unflushed;
+
+                            const bool want_pcm = (st.req.emit == g6tts::EmitMode::Pcm || st.req.emit == g6tts::EmitMode::Both);
+                            if (want_pcm && codec.loaded()) {
+                                graph.decode_codec_batch_async({s}, {st.ring_read_pos}, 1, stream);
+                                pending_codec.active = true;
+                                pending_codec.stride = 1;
+                                pending_codec.slots = {s};
+                                drain_pending_codec();
+                            } else {
+                                const bool want_codes = (st.req.emit == g6tts::EmitMode::Codes || st.req.emit == g6tts::EmitMode::Both);
+                                std::vector<int16_t> zeros;
+                                if (want_pcm) zeros.assign(g6tts::geom::FRAME_SAMPLES, 0);
+                                safe_send(g6tts::make_audio_json(
+                                    st.req.id, 1,
+                                    want_pcm ? zeros.data() : nullptr,
+                                    want_codes ? st.pending_codes.data() : nullptr));
+                                st.ring_read_pos += 1;
+                                st.ring_unflushed = 0;
+                                st.pending_codes.clear();
+                                if (st.stride_idx + 1 < voc_strides.size()) ++st.stride_idx;
+                            }
+
+                            if (st.frames_done >= st.req.max_frames) {
+                                graph.deactivate_slot(s, stream);
+                                const double tot_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - st.t_start).count();
+                                const double dec_s = std::max(0.0, tot_s - st.prefill_s);
+                                st.active = false;
+                                queue.mark_done(st.req.id);
+                                metrics.req_length.fetch_add(1);
+                                metrics.prompt_tokens.fetch_add(uint64_t(st.req.num_rows));
+                                metrics.gen_frames.fetch_add(uint64_t(st.frames_done));
+                                safe_send(g6tts::make_finish_json(st.req.id, "length", st.req.num_rows, st.frames_done,
+                                                                  -1, "", 0, st.prefill_s, dec_s));
+                            } else {
+                                need_frame0_bb.push_back(s);
+                            }
+                        }
+                    }
+                }
+                if (had_active_before) break;
+            }
+            if (!need_frame0_bb.empty()) {
+                graph.step_frame_backbone_only(need_frame0_bb, stream);
             }
 
             // 3. Collect active slots
@@ -487,30 +576,11 @@ struct TtsEngine {
                 continue;
             }
 
-            // 4. Launch frame step:
-            //    - Steady-state (!all_frame0): launch next frame non-blocking on `stream`, overlap draining
-            //      any prior in-flight codec batch (GPU completion + base64 + socket send) on `codec_stream`,
-            //      then wait for `ev_frame`.
-            //    - Frame 0 (all_frame0): split into tower+sample -> stride-1 codec + send (uncontested BW for
-            //      minimum TTFA) -> pipelined backbone on `stream`.
-            bool all_frame0 = (!voc_strides.empty() && voc_strides[0] == 1);
-            if (all_frame0) {
-                for (int s : active_slots) {
-                    if (slots[size_t(s)].frames_done != 0) {
-                        all_frame0 = false;
-                        break;
-                    }
-                }
-            }
-            int step_M = 0;
-            if (all_frame0) {
-                drain_pending_codec();
-                step_M = graph.step_frame_tower_only(active_slots, stream);
-            } else {
-                step_M = graph.step_frame_launch(active_slots, stream);
-                drain_pending_codec();
-                graph.step_frame_wait();
-            }
+            // 4. Launch steady-state frame step non-blocking on `stream`, overlap draining any prior
+            //    in-flight codec batch (GPU completion + base64 + socket send) on `codec_stream`, then wait `ev_frame`.
+            graph.step_frame_launch(active_slots, stream);
+            drain_pending_codec();
+            graph.step_frame_wait();
             const int n_act = static_cast<int>(active_slots.size());
 
             // 5. Inspect pinned [n_act, 11] results; group codec-ready slots by stride in {1, 2, 4}.
@@ -612,22 +682,6 @@ struct TtsEngine {
                 metrics.gen_frames.fetch_add(uint64_t(st.frames_done));
                 safe_send(g6tts::make_finish_json(st.req.id, "length", st.req.num_rows, st.frames_done,
                                                   -1, "", 0, st.prefill_s, dec_s));
-            }
-
-            // 8. Drain & emit frame-0 audio first (uncontested GPU BW for min TTFA), then launch
-            //    pipelined frame-0 backbone forward asynchronously on `stream`.
-            if (all_frame0) {
-                drain_pending_codec();
-                bool any_still_active = false;
-                for (int s : active_slots) {
-                    if (slots[size_t(s)].active) {
-                        any_still_active = true;
-                        break;
-                    }
-                }
-                if (any_still_active) {
-                    graph.step_frame_backbone_only(step_M, stream);
-                }
             }
         }
     }
