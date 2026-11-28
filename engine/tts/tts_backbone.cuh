@@ -2365,6 +2365,21 @@ struct BackboneRunner {
         proj_f32(d_norm, LW.in_proj_b, LW.in_proj_b_nat, d_ab + size_t(M) * c.gdn_vh, M, c.gdn_vh, H, false, stream);
     }
 
+    void proj_shared_gate_only(const BackboneLayerW& LW, int M, cudaStream_t stream) {
+        const auto& c = W->cfg;
+        const int H = c.hidden_size;
+        if (H == 2048 && W->mode != WeightMode::RefF32) {
+            const bf16* wg = (W->mode == WeightMode::Native && LW.shared_expert_gate_nat.valid() &&
+                              LW.shared_expert_gate_nat.fmt == g6emb::FMT_BF16)
+                ? LW.shared_expert_gate_nat.bf16 : LW.shared_expert_gate.bf16;
+            if (wg != nullptr) {
+                k_dot_bf16_n1_h2048<<<M, 256, 0, stream>>>(d_norm, wg, d_shared_gate, M);
+                return;
+            }
+        }
+        proj_f32(d_norm, LW.shared_expert_gate, LW.shared_expert_gate_nat, d_shared_gate, M, 1, H, false, stream);
+    }
+
     void proj_shared_expert(const BackboneLayerW& LW, int M, cudaStream_t stream) {
         const auto& c = W->cfg;
         const int H = c.hidden_size;
@@ -2382,16 +2397,7 @@ struct BackboneRunner {
             k_silu_mul_bf16<<<int((sh_n + 255) / 256), 256, 0, stream>>>(d_shared_g, d_shared_u, d_shared_g, sh_n);
             proj_f32(d_shared_g, LW.shared_down_proj, LW.shared_down_nat, d_shared_out, M, H, c.shared_intermediate, false, stream);
         }
-        if (H == 2048 && W->mode != WeightMode::RefF32) {
-            const bf16* wg = (W->mode == WeightMode::Native && LW.shared_expert_gate_nat.valid() &&
-                              LW.shared_expert_gate_nat.fmt == g6emb::FMT_BF16)
-                ? LW.shared_expert_gate_nat.bf16 : LW.shared_expert_gate.bf16;
-            if (wg != nullptr) {
-                k_dot_bf16_n1_h2048<<<M, 256, 0, stream>>>(d_norm, wg, d_shared_gate, M);
-                return;
-            }
-        }
-        proj_f32(d_norm, LW.shared_expert_gate, LW.shared_expert_gate_nat, d_shared_gate, M, 1, H, false, stream);
+        proj_shared_gate_only(LW, M, stream);
     }
 
     // 100% on-GPU, zero-host-sync, CUDA-graph-capturable batched decode forward.
@@ -2539,16 +2545,22 @@ struct BackboneRunner {
 
             if (LW.tr3.valid) {
                 tts_moe_prepare_x_had(d_norm, LW.tr3, M, moe_sc, stream);
+                if (LW.tr3.has_shared) {
+                    proj_shared_gate_only(LW, M, stream);
+                } else {
+                    proj_shared_expert(LW, M, stream);
+                }
+            } else {
+                proj_shared_expert(LW, M, stream);
             }
-            proj_shared_expert(LW, M, stream);
 
             proj_f32(d_norm, LW.router_gate, LW.router_gate_nat, d_router_logits, M, c.num_experts, H, false, stream);
             k_moe_router_topk<<<M, 256, 0, stream>>>(
                 d_router_logits, d_topk_ids, d_topk_w, M, c.num_experts, c.top_k, c.norm_topk_prob);
 
             if (LW.tr3.valid) {
-                tts_moe_routed_forward(LW.tr3, d_topk_ids, d_topk_w, M, moe_sc, d_moe_routed_f32, stream);
-                k_moe_finalize_res_f32<<<M, 256, 0, stream>>>(d_moe_routed_f32, d_shared_out, d_shared_gate, d_residual, M, H);
+                tts_moe_tr3_forward_and_finalize(
+                    LW.tr3, d_topk_ids, d_topk_w, d_shared_out, d_shared_gate, M, moe_sc, d_residual, stream);
             } else {
                 run_ref_moe_and_finalize(LW, M, stream);
             }
@@ -2801,10 +2813,15 @@ struct BackboneRunner {
 
             if (LW.tr3.valid) {
                 tts_moe_prepare_x_had(d_norm, LW.tr3, M, moe_sc, stream);
+                if (LW.tr3.has_shared) {
+                    proj_shared_gate_only(LW, M, stream);
+                } else {
+                    proj_shared_expert(LW, M, stream);
+                }
+            } else {
+                // Dense/BF16 shared expert (and gate)
+                proj_shared_expert(LW, M, stream);
             }
-
-            // Shared expert (trellis shared row 256 when planned, else dense/BF16 shared expert)
-            proj_shared_expert(LW, M, stream);
 
             // Router
             proj_f32(d_norm, LW.router_gate, LW.router_gate_nat, d_router_logits, M, c.num_experts, H, false, stream);
@@ -2831,9 +2848,9 @@ struct BackboneRunner {
             }
 
             if (LW.tr3.valid) {
-                // Native grouped EXLR8 trellis routed experts (zero host sync!)
-                tts_moe_routed_forward(LW.tr3, d_topk_ids, d_topk_w, M, moe_sc, d_moe_routed_f32, stream);
-                k_moe_finalize_res_f32<<<M, 256, 0, stream>>>(d_moe_routed_f32, d_shared_out, d_shared_gate, d_residual, M, H);
+                // Native EXLR8 trellis MoE (direct zero-SMEM M<=8, grouped M>8) + fused shared/residual finalize
+                tts_moe_tr3_forward_and_finalize(
+                    LW.tr3, d_topk_ids, d_topk_w, d_shared_out, d_shared_gate, M, moe_sc, d_residual, stream);
             } else {
                 // Zero-host-sync on-GPU Ref MoE (direct fused SMEM/L1::no_allocate for M<=32, grouped for M>32)
                 run_ref_moe_and_finalize(LW, M, stream);
