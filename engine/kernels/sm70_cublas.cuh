@@ -9,12 +9,14 @@
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cublas_v2.h>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
 
 namespace gr8_sm70
 {
+#ifdef GR8_SM70
 static __global__ void k_sm70_bf16_to_f16_mat(const uint16_t* __restrict__ src, int ld_src,
                                              __half* __restrict__ dst, int rows, int cols)
 {
@@ -44,8 +46,15 @@ inline int current_cc_major()
 {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return 8;
+    static std::atomic<int> cache[64];
+    if (dev >= 0 && dev < 64)
+    {
+        const int cached = cache[dev].load(std::memory_order_relaxed);
+        if (cached > 0) return cached;
+    }
     int maj = 8;
     if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) return 8;
+    if (dev >= 0 && dev < 64) cache[dev].store(maj, std::memory_order_relaxed);
     return maj;
 }
 
@@ -96,6 +105,9 @@ struct Sm70BlasScratch
         return true;
     }
 };
+#else
+inline int current_cc_major() { return 8; }
+#endif
 
 // Drop-in replacement for cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, alpha,
 //   W[N, ldw] BF16, ldw, X[M, ldx] BF16, ldx, beta, Y[M, ldy] (F32 or BF16), ldy, CUBLAS_COMPUTE_32F, algo).
@@ -105,6 +117,11 @@ inline cublasStatus_t cublas_gemm_bf16_tn(cublasHandle_t h, int N, int M, int K,
                                           void* Y, cudaDataType_t y_type, int ldy,
                                           cublasGemmAlgo_t algo = CUBLAS_GEMM_DEFAULT)
 {
+#ifndef GR8_SM70
+    return cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, alpha,
+                        W, CUDA_R_16BF, ldw, X, CUDA_R_16BF, ldx,
+                        beta, Y, y_type, ldy, CUBLAS_COMPUTE_32F, algo);
+#else
     if (current_cc_major() >= 8)
     {
         return cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, alpha,
@@ -144,6 +161,7 @@ inline cublasStatus_t cublas_gemm_bf16_tn(cublasHandle_t h, int N, int M, int K,
             sc.c, N, static_cast<uint16_t*>(Y), ldy, M, N);
     }
     return CUBLAS_STATUS_SUCCESS;
+#endif
 }
 }   // namespace gr8_sm70
 #endif   // __CUDACC__

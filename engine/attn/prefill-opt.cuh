@@ -7,6 +7,7 @@
 //                             candidates + CUB BlockRadixSort, 2 CTAs/SM (86 regs, 0 spill)
 //   - prepass_opt<FOLD>     : vectorized INT4 KV -> FP16 [576] table prepass (37 regs, 0 spill)
 // Takes precedence over GR8_PF_ISGRT_CLEAN when both are enabled. QO core_b_half is untouched.
+#include <atomic>
 #include "../kernels/sm70_compat.cuh"
 
 namespace pf_attn_opt {
@@ -210,12 +211,19 @@ __device__ __forceinline__ uint32_t f2_e4m3x2_idx(float a, float b) {
 // E4M3-native MMA (mma.m16n8k32) is SM89+; older GPUs use the FP16 indexer variant instead.
 inline bool e4_mma_supported()
 {
-    static const bool ok = [] {
-        int mj = 0, mn = 0;
-        if (cudaDeviceGetAttribute(&mj, cudaDevAttrComputeCapabilityMajor, 0) != cudaSuccess) return false;
-        if (cudaDeviceGetAttribute(&mn, cudaDevAttrComputeCapabilityMinor, 0) != cudaSuccess) return false;
-        return (mj > 8) || (mj == 8 && mn >= 9);
-    }();
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return false;
+    static std::atomic<int> cache[64];   // 0 = unknown, 1 = no, 2 = yes
+    if (dev >= 0 && dev < 64)
+    {
+        const int cached = cache[dev].load(std::memory_order_relaxed);
+        if (cached != 0) return cached == 2;
+    }
+    int mj = 0, mn = 0;
+    if (cudaDeviceGetAttribute(&mj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) return false;
+    if (cudaDeviceGetAttribute(&mn, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) return false;
+    const bool ok = (mj > 8) || (mj == 8 && mn >= 9);
+    if (dev >= 0 && dev < 64) cache[dev].store(ok ? 2 : 1, std::memory_order_relaxed);
     return ok;
 }
 

@@ -2298,7 +2298,8 @@ struct Ink2DFlash2 {
                         rc = gr8_sm70::cublas_gemm_bf16_tn(blas, N_, M_, K_, &one, w, K_, x, K_,
                                                            &zero, y, CUDA_R_16BF, N_,
                                                            CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-                    if (rc != CUBLAS_STATUS_SUCCESS) ink2::gemm(x, w, M_, K_, N_, y, ink2::GEMM_BF16, 0, N_, st);
+                    if (rc != CUBLAS_STATUS_SUCCESS && gr8_sm70::current_cc_major() < 8)
+                        ink2::gemm(x, w, M_, K_, N_, y, ink2::GEMM_BF16, 0, N_, st);
                 };
                 bf16_gemm(ctx_taps_bf16, fc_bf16, n_acc, NT * HID, HID, ctx_fc_bf16);
                 k_df2_rmsnorm_q8<false, true, true><<<n_acc, 256, 0, st>>>(ctx_fc_bf16, hidden_norm, nullptr, ctx_norm_bf16, nullptr, nullptr, nullptr, RMS_EPS);
@@ -2430,7 +2431,7 @@ struct Ink2DFlash2 {
                                                        target_lm_bf16, HID, out_bf16, HID,
                                                        &zero, head_logits, CUDA_R_32F, valid_vocab,
                                                        CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-                if (rc != CUBLAS_STATUS_SUCCESS)
+                if (rc != CUBLAS_STATUS_SUCCESS && gr8_sm70::current_cc_major() < 8)
                     ink2::gemm(out_bf16, target_lm_bf16, MK, HID, valid_vocab, head_logits, ink2::GEMM_F32, 0, valid_vocab, st);
                 k_df2_top_sl<TOPK><<<MK, 1024, 0, st>>>(head_logits, valid_vocab, h2_cand);
                 k_df2_sort_top16_from_y<<<MK, 256, 0, st>>>(head_logits, valid_vocab, h2_cand, d_cands);

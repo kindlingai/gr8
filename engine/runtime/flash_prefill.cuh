@@ -119,9 +119,11 @@ struct FlashPrefill
     int* vis_row = nullptr;                      // [MP] device
     const __nv_bfloat16* vis_pool = nullptr;     // [pool rows][HID] device
     int vis_n = 0;
+#ifdef GR8_SM70
     cublasHandle_t sm70_kda_blas = nullptr;      // SM70: cuBLAS FP16 Tensor Core GEMM for MXFP8 KDA q/k/v
     __half* sm70_kda_w16 = nullptr;              // [nhmax * DK * HID] FP16 scratch (~16 MiB at TP=4)
     void* sm70_kda_ws = nullptr;                 // 16 MiB cuBLAS workspace
+#endif
 };
 inline bool pf_mhc_stage()
 {
@@ -435,6 +437,7 @@ inline void build_flash_prefill(Model& m, FlashPrefill& P, int MP, const g6::Fab
     {
         if (const char* e = kda::build_scratch(P.ksc, MP, g6nr::NR)) die(e);
         if (const char* e = kda::build_prefill_scratch(P.kps, MP, g6nr::NR)) die(e);
+#ifdef GR8_SM70
         if (gr8_sm70::current_cc_major() < 8)
         {
             const size_t n = static_cast<size_t>(kda::nhmax(g6nr::NR)) * kda::DK * HID;
@@ -444,6 +447,7 @@ inline void build_flash_prefill(Model& m, FlashPrefill& P, int MP, const g6::Fab
             if (cublasSetWorkspace(P.sm70_kda_blas, P.sm70_kda_ws, size_t(16) << 20) != CUBLAS_STATUS_SUCCESS)
                 die("Flash prefill: cublasSetWorkspace (sm70 kda) failed");
         }
+#endif
     }
     flash_dsa_pf::f16_prepare(m, &P, MP, st);   // GR8_GLM53F_PF_DSA_F16GEMM only: decode + cuBLAS handle at load, not in a prefill
     if (flash_dsa_f16::on()) check_headroom(f.rank, MP, false);   // F16 decoded weights and per-lane workspace now count
@@ -574,6 +578,7 @@ inline void pf_kda_tail_control(Model& m, FlashPrefill& P, const kda::KdaLayer& 
         kda::launch_proj(pa, st);
     }
 }
+#ifdef GR8_SM70
 // On-the-fly MXFP8 (E4M3 codes + UE8M0 group-32 scales) -> FP16 row-major decode for SM70 Volta cuBLAS Tensor Core GEMM.
 // Scale multiply runs in FP32 to avoid FP16 subnormal underflow on tiny E8M0 scales.
 __global__ void __launch_bounds__(256) k_sm70_mxfp8_to_f16(const uint8_t* __restrict__ codes,
@@ -608,12 +613,14 @@ __global__ void __launch_bounds__(256) k_sm70_mxfp8_to_f16(const uint8_t* __rest
         op[2 * h + 1] = make_uint4(f[4], f[5], f[6], f[7]);
     }
 }
+#endif
 
 inline void pf_kda_proj_gemm(Model& m, FlashPrefill& P, const kda::KdaLayer& w, const kda::Args& a, int M, cudaStream_t st)
 {
     bindp::Scratch& sc = flash_mlp_pf::ensure_state(m, P, nullptr, st).sc;
     const kda::PLayout pl = a.pl();
     const int ld = pl.ld(), dl = a.dl();
+#ifdef GR8_SM70
     if (!w.qt.w && P.sm70_kda_blas && P.sm70_kda_w16)
     {
         const long long ng = static_cast<long long>(dl) * (HID / 32);
@@ -629,7 +636,9 @@ inline void pf_kda_proj_gemm(Model& m, FlashPrefill& P, const kda::KdaLayer& w, 
                 die("pf_kda_proj_gemm: SM70 cuBLAS FP16 GEMM failed");
         }
     }
-    else if (!w.qt.w)                        // MXFP8 q / k / v (the published release): one FP8 quantization of x feeds all three
+    else
+#endif
+    if (!w.qt.w)                        // MXFP8 q / k / v (the published release): one FP8 quantization of x feeds all three
     {
         for (int s = 0; s < 3; ++s)
         {
