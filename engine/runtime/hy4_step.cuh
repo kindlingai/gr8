@@ -752,7 +752,7 @@ struct Engine {
                             rl.dsa_kv.kv_pool, n_kv_b, 0x9abcdef0u + uint32_t(l * 31 + i));
                     }
                 } else {
-                    const size_t n_sw = size_t(o.slots) * geom::SWA_RING * geom::KVA;
+                    const size_t n_sw = size_t(o.slots) * size_t(rl.swa_kv.ring_len) * geom::KVA;
                     k_hy4_bench_seed_bf16<<<static_cast<unsigned>((n_sw + 255) / 256), 256, 0, stream>>>(
                         rl.swa_kv.ring, n_sw, 0x55aa33ccu + uint32_t(l * 13 + i));
                 }
@@ -956,6 +956,7 @@ struct Engine {
                     ar.reserve(geom::QA, geom::HID);
                     ar.reserve(nh_loc * geom::QK_HEAD, geom::QA);
                     ar.reserve(geom::KVA, geom::HID);
+                    ar.reserve(nh_loc * geom::QK_NOPE, geom::KV_LORA); // w_uk (expanded FA256 prefill)
                     ar.reserve(nh_loc * geom::KV_LORA, geom::QK_NOPE);
                     ar.reserve(nh_loc * geom::V_HEAD, geom::KV_LORA);
                     ar.reserve(nh_loc * geom::V_HEAD, geom::HID);
@@ -997,10 +998,14 @@ struct Engine {
                 rl.attn_w.gate_proj = bind_w(dim.get<__nv_bfloat16>(lname(l, "attn.linear_gate")), nh_loc * geom::V_HEAD, geom::HID);
                 rl.attn_w.o_proj    = bind_w(dim.get<__nv_bfloat16>(lname(l, "attn.o_proj")), geom::HID, nh_loc * geom::V_HEAD);
 
-                // Unpack kv_b_proj [nh_loc, 448, 512] -> w_uk_t + w_uv (in-place in dim, then quantize if MX8!)
+                // Unpack kv_b_proj [nh_loc, 448, 512] -> w_uk (MX8) + w_uk_t + w_uv (in-place in dim, zero extra staging!)
                 __nv_bfloat16* kv_b = dim.get_mut<__nv_bfloat16>(lname(l, "attn.kv_b_proj"));
                 const size_t kv_b_el = static_cast<size_t>(nh_loc) * geom::KVB_HEAD * geom::KV_LORA;
                 HY4_CK(cudaMemcpyAsync(kv_b_tmp, kv_b, kv_b_el * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream));
+                if (o.mx8_dense) {
+                    hy4::k_hy4_pack_w_uk<<<nh_loc * geom::QK_NOPE, 256, 0, stream>>>(kv_b_tmp, kv_b, nh_loc);
+                    rl.attn_w.w_uk = bind_w(kv_b, nh_loc * geom::QK_NOPE, geom::KV_LORA);
+                }
                 __nv_bfloat16* w_uk_t = kv_b;
                 __nv_bfloat16* w_uv   = kv_b + static_cast<size_t>(nh_loc) * geom::KV_LORA * geom::QK_NOPE;
                 hy4::k_hy4_unpack_kv_b<<<nh_loc * geom::KVB_HEAD, 256, 0, stream>>>(kv_b_tmp, w_uk_t, w_uv, nh_loc);
@@ -1175,7 +1180,9 @@ struct Engine {
         const size_t idx_grp_b = (o.kv_fmt == hy4::KvFmt::BF16) ? (geom::IDX_DIM * 2) : (geom::IDX_DIM + 4 * 2); // 256B or 136B
         const size_t dsa_kv_per_page = size_t(geom::KV_PAGE) * kv_tok_b + size_t(16) * idx_grp_b;
         const size_t tot_dsa_bytes = size_t(geom::N_DSA) * size_t(pool_pages) * dsa_kv_per_page * size_t(o.nloc);
-        const size_t tot_swa_bytes = size_t(geom::N_SWA) * size_t(o.slots) * geom::SWA_RING * geom::KVA * 2 * size_t(o.nloc);
+        int swa_ring = geom::SWA_RING;
+        while (swa_ring < geom::SWA_WINDOW + o.max_rows) swa_ring <<= 1;
+        const size_t tot_swa_bytes = size_t(geom::N_SWA) * size_t(o.slots) * size_t(swa_ring) * geom::KVA * 2 * size_t(o.nloc);
         std::fprintf(stderr, "# hy4 KV pool [%s]: cap=%d (max_pps=%d), pool_pages=%d (%d tok), slots=%d | DSA=%.2f GiB + SWA=%.3f GiB\n",
                      kv_fmt_name(o.kv_fmt), o.cap, max_pps, pool_pages, pool_pages * geom::KV_PAGE, o.slots,
                      tot_dsa_bytes / double(1ull << 30), tot_swa_bytes / double(1ull << 30));
@@ -1196,7 +1203,8 @@ struct Engine {
                     rl.dsa_kv.idx_raw = dalloc<__nv_bfloat16>(size_t(o.slots) * 4 * geom::IDX_DIM);
                     rl.dsa_kv.idx_raw_thw = dalloc<int3>(size_t(o.slots));
                 } else {
-                    rl.swa_kv.ring = dalloc<__nv_bfloat16>(size_t(o.slots) * geom::SWA_RING * geom::KVA);
+                    rl.swa_kv.ring_len = swa_ring;
+                    rl.swa_kv.ring = dalloc<__nv_bfloat16>(size_t(o.slots) * size_t(swa_ring) * geom::KVA);
                 }
             }
         }
@@ -1244,6 +1252,8 @@ struct Engine {
         eng_sc.main_sig = dalloc<__nv_bfloat16>(size_t(Mmax) * geom::HID);
         eng_sc.key      = dalloc<__nv_bfloat16>(size_t(geom::HC) * Mmax * geom::HID);
 
+        attn_sc.max_M    = Mmax;
+        attn_sc.max_nh   = max_nh;
         attn_sc.q_a      = dalloc<__nv_bfloat16>(size_t(Mmax) * geom::QA);
         attn_sc.q_resid  = dalloc<__nv_bfloat16>(size_t(Mmax) * geom::QA);
         attn_sc.q_raw    = dalloc<__nv_bfloat16>(size_t(Mmax) * max_nh * geom::QK_HEAD);
@@ -1280,6 +1290,7 @@ struct Engine {
         moe_sc.d_n_groups    = dalloc<int>(1);
         moe_sc.grp_exp       = dalloc<int>(size_t(Mmax) * geom::TOPK);
         moe_sc.grp_cnt       = dalloc<int>(size_t(Mmax) * geom::TOPK);
+        moe_sc.grp_off       = dalloc<int>(size_t(Mmax) * geom::TOPK);
         moe_sc.grp_routes    = dalloc<int>((size_t(Mmax) * geom::TOPK + geom::NEXP) * 16);
         moe_sc.x_had_r       = dalloc<__half>(size_t(Mmax) * geom::EHB * 128);
         moe_sc.x_had_s       = dalloc<__half>(size_t(Mmax) * geom::HB * 128);

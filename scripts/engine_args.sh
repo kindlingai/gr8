@@ -811,7 +811,7 @@ engine_args() {
   fi
   # Tencent Hy4-flash: exlr8 v2 indexed release (--packs), width manifest (--widths), lossless FP8 Engram (--engram).
   if [ "$_engine_profile" = hy4 ]; then
-    a="--packs ${V2_DENSE:-${V2:-$rp}} ${V2_WIDTHS:+--widths $V2_WIDTHS} ${ENGRAM_DIR:+--engram $ENGRAM_DIR} ${ENGRAM_CACHE_MB:+--engram-cache-mb $ENGRAM_CACHE_MB} --top-p-cands 256 --chunk $CHUNK --prefill ${PREFILL:-512} --temp ${TEMP:-0.7} --cap $CAP ${POOL_ROWS:+--pool-rows $POOL_ROWS} --serve $home/s2 --s2-port $S2PORT --s2-sessions $SESS --s2-epoch $epoch"
+    a="--packs ${V2_DENSE:-${V2:-$rp}} ${V2_WIDTHS:+--widths $V2_WIDTHS} ${ENGRAM_DIR:+--engram $ENGRAM_DIR} ${ENGRAM_CACHE_MB:+--engram-cache-mb $ENGRAM_CACHE_MB} --top-p-cands 256 --chunk $CHUNK --prefill ${PREFILL:-2048} --temp ${TEMP:-0.7} --cap $CAP ${POOL_ROWS:+--pool-rows $POOL_ROWS} --serve $home/s2 --s2-port $S2PORT --s2-sessions $SESS --s2-epoch $epoch"
     [ "${EAGER:-0}" = 1 ] && a="$a --no-graph"
     [ -n "${SET_ID:-}" ] && a="$a --set-id $SET_ID"
     a="$a ${EXTRA_ARGS:-}"

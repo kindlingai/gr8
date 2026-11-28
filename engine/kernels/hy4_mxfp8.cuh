@@ -11,7 +11,9 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
+#include <cublasLt.h>
 #include <cstdint>
+#include <unordered_map>
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
@@ -25,8 +27,9 @@ namespace mx8 {
 constexpr int MX8_REC = 528; // 16 rows x 32 k: 512 B E4M3 A-fragments (32 lanes x 16 B) + 16 B UE8M0 row scales
 
 struct Mx8Mat {
-    uint8_t* q  = nullptr; // [N, K] E4M3
-    uint8_t* sc = nullptr; // [N, K / 32] UE8M0
+    uint8_t* q     = nullptr; // [N, K] E4M3
+    uint8_t* sc    = nullptr; // [N, K / 32] linear UE8M0 (small-M GEMV)
+    uint8_t* sc_lt = nullptr; // [N_pad, S_pad] 128x4 swizzled UE8M0 (cublasLt TMA MXFP8!)
     int N = 0;
     int K = 0;
     bool ready() const { return q != nullptr && sc != nullptr && N > 0 && K > 0; }
@@ -49,8 +52,22 @@ struct LinW {
     }
 };
 
+inline size_t align256_mx8(size_t x) { return (x + 255ull) & ~255ull; }
+
+inline size_t lt_sc_bytes(int rows, int K) {
+    const size_t r_pad = static_cast<size_t>((rows + 127) / 128) * 128ull;
+    const size_t s_pad = static_cast<size_t>(((K >> 5) + 3) / 4) * 4ull;
+    return align256_mx8(r_pad * s_pad);
+}
+
+inline bool use_lt_mx8_m(int M) {
+    return (M >= 64) && ((M & 15) == 0);
+}
+
 inline size_t x8_bytes(int M, int K) {
-    return static_cast<size_t>((M + 15) / 16) * static_cast<size_t>((K + 31) / 32) * MX8_REC;
+    const size_t rec = static_cast<size_t>((M + 15) / 16) * static_cast<size_t>((K + 31) / 32) * MX8_REC;
+    const size_t lt  = align256_mx8(static_cast<size_t>(M) * K) + lt_sc_bytes(M, K);
+    return (lt > rec) ? lt : rec;
 }
 
 struct Mx8Scratch {
@@ -178,10 +195,88 @@ __global__ void __launch_bounds__(256) k_hy4_bf16_to_mx8_w(
     q[base] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(w * inv, __NV_SATFINITE, __NV_E4M3));
 }
 
+__device__ __forceinline__ size_t mx8_lt_swizzle_off(int r, int s, int n_sb) {
+    const size_t rb = static_cast<size_t>(r >> 7);
+    const size_t sb = static_cast<size_t>(s >> 2);
+    const int r_in  = r & 127;
+    const int r_sub = r_in & 31;
+    const int r_grp = r_in >> 5;
+    const int s_in  = s & 3;
+    return (rb * static_cast<size_t>(n_sb) + sb) * 512ull +
+           static_cast<size_t>(r_sub * 16 + r_grp * 4 + s_in);
+}
+
+__global__ void __launch_bounds__(256) k_hy4_swizzle_sc_lt(
+    const uint8_t* __restrict__ sc_lin,
+    uint8_t* __restrict__ sc_lt,
+    int R, int S, int R_pad, int S_pad) {
+    const size_t idx = static_cast<size_t>(blockIdx.x) * 256 + threadIdx.x;
+    const size_t tot = static_cast<size_t>(R_pad) * S_pad;
+    if (idx >= tot) return;
+    const int r = static_cast<int>(idx / S_pad);
+    const int s = static_cast<int>(idx - static_cast<size_t>(r) * S_pad);
+    const uint8_t v = (r < R && s < S) ? sc_lin[static_cast<size_t>(r) * S + s] : 127u;
+    sc_lt[mx8_lt_swizzle_off(r, s, S_pad >> 2)] = v;
+}
+
 inline void quantize_w(const __nv_bfloat16* W, Mx8Mat& dst, int N, int K, cudaStream_t st = 0) {
     dst.N = N; dst.K = K;
-    const size_t total = static_cast<size_t>(N) * (K >> 5);
+    const int S = K >> 5;
+    const size_t total = static_cast<size_t>(N) * S;
     k_hy4_bf16_to_mx8_w<<<static_cast<unsigned>((total + 7) / 8), 256, 0, st>>>(W, dst.q, dst.sc, N, K);
+    if (dst.sc_lt != nullptr) {
+        const int N_pad = ((N + 127) / 128) * 128;
+        const int S_pad = ((S + 3) / 4) * 4;
+        const size_t sw_tot = static_cast<size_t>(N_pad) * S_pad;
+        k_hy4_swizzle_sc_lt<<<static_cast<unsigned>((sw_tot + 255) / 256), 256, 0, st>>>(
+            dst.sc, dst.sc_lt, N, S, N_pad, S_pad);
+    }
+}
+
+// Direct BF16 [M, K] -> row-major E4M3 a_q [M, K] + 128x4 swizzled UE8M0 a_sc [M_pad, S_pad] for cublasLt MXFP8!
+__global__ void __launch_bounds__(256) k_hy4_bf16_to_mx8_a_lt(
+    const __nv_bfloat16* __restrict__ src,
+    uint8_t* __restrict__ a_q,
+    uint8_t* __restrict__ a_sc,
+    int M, int K, int M_pad, int S_pad) {
+    const size_t idx = static_cast<size_t>(blockIdx.x) * 256 + threadIdx.x;
+    const size_t tot = static_cast<size_t>(M_pad) * S_pad;
+    if (idx >= tot) return;
+    const int S = K >> 5;
+    const int r = static_cast<int>(idx / S_pad);
+    const int s = static_cast<int>(idx - static_cast<size_t>(r) * S_pad);
+    const size_t sc_off = mx8_lt_swizzle_off(r, s, S_pad >> 2);
+    if (r >= M || s >= S) {
+        a_sc[sc_off] = 127u;
+        return;
+    }
+    const uint4* p = reinterpret_cast<const uint4*>(src + static_cast<size_t>(r) * K + (s << 5));
+    const uint4 q0 = p[0], q1 = p[1], q2 = p[2], q3 = p[3];
+    float2 f[16];
+    const uint4 qs[4] = {q0, q1, q2, q3};
+    float amax = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const __nv_bfloat162* bp = reinterpret_cast<const __nv_bfloat162*>(&qs[j]);
+        f[4 * j + 0] = __bfloat1622float2(bp[0]);
+        f[4 * j + 1] = __bfloat1622float2(bp[1]);
+        f[4 * j + 2] = __bfloat1622float2(bp[2]);
+        f[4 * j + 3] = __bfloat1622float2(bp[3]);
+    }
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) amax = fmaxf(amax, fmaxf(fabsf(f[j].x), fabsf(f[j].y)));
+    float inv;
+    const uint32_t code = scale_ue8m0(amax, inv);
+    a_sc[sc_off] = static_cast<uint8_t>(code);
+    uint32_t c[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        c[j] = f2_e4m3x2(f[2 * j].x * inv, f[2 * j].y * inv) |
+               (f2_e4m3x2(f[2 * j + 1].x * inv, f[2 * j + 1].y * inv) << 16);
+    }
+    uint4* dst4 = reinterpret_cast<uint4*>(a_q + static_cast<size_t>(r) * K + (s << 5));
+    dst4[0] = make_uint4(c[0], c[1], c[2], c[3]);
+    dst4[1] = make_uint4(c[4], c[5], c[6], c[7]);
 }
 
 // ------------------------------------------------------------------------------------------- Activation Quantization
@@ -243,7 +338,18 @@ __global__ void __launch_bounds__(256) k_hy4_bf16_to_mx8_a(
     for (int i = threadIdx.x; i < nv; i += 256) d[i] = v[i];
 }
 
-inline void bf16_to_mx8_a(const __nv_bfloat16* src, uint8_t* dst, int M, int K, cudaStream_t st) {
+inline void bf16_to_mx8_a(const __nv_bfloat16* src, uint8_t* dst, int M, int K, cudaStream_t st, bool allow_lt = true) {
+    if (allow_lt && use_lt_mx8_m(M) && ((K & 31) == 0)) {
+        const int S = K >> 5;
+        const int M_pad = ((M + 127) / 128) * 128;
+        const int S_pad = ((S + 3) / 4) * 4;
+        uint8_t* a_q  = dst;
+        uint8_t* a_sc = dst + align256_mx8(static_cast<size_t>(M) * K);
+        const size_t tot = static_cast<size_t>(M_pad) * S_pad;
+        k_hy4_bf16_to_mx8_a_lt<<<static_cast<unsigned>((tot + 255) / 256), 256, 0, st>>>(
+            src, a_q, a_sc, M, K, M_pad, S_pad);
+        return;
+    }
     const int RB = (M + 15) >> 4;
     const int ST = ((K >> 5) + 15) >> 4;
     k_hy4_bf16_to_mx8_a<<<RB * ST, 256, 0, st>>>(src, dst, M, K);
@@ -608,6 +714,81 @@ inline void gemm_mx8_impl(const __nv_bfloat16* X, const uint8_t* x8, const Mx8Ma
         }
         return;
     }
+    if constexpr (!OUT_F32 && !HAS_BIAS) {
+        if (B.sc_lt != nullptr && use_lt_mx8_m(M) && ((B.N & 15) == 0) && ((B.K & 31) == 0)) {
+            struct LtCtx {
+                cublasLtHandle_t lt = nullptr;
+                void* ws = nullptr;
+                size_t ws_sz = 32ull << 20;
+                std::unordered_map<uint64_t, cublasLtMatmulAlgo_t> algos;
+                std::unordered_map<uint64_t, bool> failed;
+                LtCtx() {
+                    cublasLtCreate(&lt);
+                    if (cudaMalloc(&ws, ws_sz) != cudaSuccess) { ws = nullptr; ws_sz = 0; }
+                }
+            };
+            static LtCtx ctx;
+            if (ctx.lt != nullptr) {
+                const uint64_t key = (static_cast<uint64_t>(M) << 36) ^
+                                     (static_cast<uint64_t>(B.N) << 18) ^
+                                     static_cast<uint64_t>(B.K);
+                if (!ctx.failed[key]) {
+                    const uint8_t* a_q  = x8;
+                    const uint8_t* a_sc = x8 + align256_mx8(static_cast<size_t>(M) * B.K);
+                    cublasLtMatmulDesc_t desc;
+                    cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
+                    cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
+                    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
+                    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
+                    cublasLtMatmulMatrixScale_t sm = CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
+                    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sm, sizeof(sm));
+                    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sm, sizeof(sm));
+                    const void* a_scale_ptr = B.sc_lt;
+                    const void* b_scale_ptr = a_sc;
+                    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &a_scale_ptr, sizeof(a_scale_ptr));
+                    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &b_scale_ptr, sizeof(b_scale_ptr));
+
+                    cublasLtMatrixLayout_t layA, layB, layC;
+                    cublasLtMatrixLayoutCreate(&layA, CUDA_R_8F_E4M3, B.K, B.N, B.K);
+                    cublasLtMatrixLayoutCreate(&layB, CUDA_R_8F_E4M3, B.K, M,   B.K);
+                    cublasLtMatrixLayoutCreate(&layC, CUDA_R_16BF,    B.N, M,   B.N);
+
+                    auto it = ctx.algos.find(key);
+                    bool ok = (it != ctx.algos.end());
+                    cublasLtMatmulAlgo_t algo{};
+                    if (ok) {
+                        algo = it->second;
+                    } else {
+                        cublasLtMatmulPreference_t pref;
+                        cublasLtMatmulPreferenceCreate(&pref);
+                        cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ctx.ws_sz, sizeof(ctx.ws_sz));
+                        cublasLtMatmulHeuristicResult_t res{};
+                        int found = 0;
+                        if (cublasLtMatmulAlgoGetHeuristic(ctx.lt, desc, layA, layB, layC, layC, pref, 1, &res, &found) == CUBLAS_STATUS_SUCCESS && found > 0 && res.state == CUBLAS_STATUS_SUCCESS) {
+                            algo = res.algo;
+                            ctx.algos[key] = algo;
+                            ok = true;
+                        } else {
+                            ctx.failed[key] = true;
+                        }
+                        cublasLtMatmulPreferenceDestroy(pref);
+                    }
+                    bool ran = false;
+                    if (ok) {
+                        float alpha = 1.0f, beta = 0.0f;
+                        if (cublasLtMatmul(ctx.lt, desc, &alpha, B.q, layA, a_q, layB, &beta, C, layC, C, layC, &algo, ctx.ws, ctx.ws_sz, st) == CUBLAS_STATUS_SUCCESS) {
+                            ran = true;
+                        }
+                    }
+                    cublasLtMatrixLayoutDestroy(layA);
+                    cublasLtMatrixLayoutDestroy(layB);
+                    cublasLtMatrixLayoutDestroy(layC);
+                    cublasLtMatmulDescDestroy(desc);
+                    if (ran) return;
+                }
+            }
+        }
+    }
     const int RB = (M + 15) >> 4;
     if (M <= 16) {
         k_hy4_gemm_mx8_small<1, OUT_F32, HAS_BIAS><<<dim3((B.N + 63) / 64, RB), 128, 0, st>>>(x8, B.q, B.sc, bias, C, M, B.N, B.K);
@@ -630,7 +811,7 @@ inline void linear_w(cublasHandle_t blas, const __nv_bfloat16* A, const LinW& W,
     if (W.is_mx8()) {
         const uint8_t* x8 = prequant_x8;
         if (M >= 16 && x8 == nullptr) {
-            bf16_to_mx8_a(A, x8_scratch, M, K, st);
+            bf16_to_mx8_a(A, x8_scratch, M, K, st, /*allow_lt=*/(bias == nullptr && W.mx8.sc_lt != nullptr));
             x8 = x8_scratch;
         }
         if (bias) gemm_mx8_impl<false, true> (A, x8, W.mx8, bias, C, M, st);
@@ -646,7 +827,7 @@ inline void linear_w_f32(cublasHandle_t blas, const __nv_bfloat16* A, const LinW
     if (W.is_mx8()) {
         const uint8_t* x8 = prequant_x8;
         if (M >= 16 && x8 == nullptr) {
-            bf16_to_mx8_a(A, x8_scratch, M, K, st);
+            bf16_to_mx8_a(A, x8_scratch, M, K, st, /*allow_lt=*/false);
             x8 = x8_scratch;
         }
         gemm_mx8_impl<true, false>(A, x8, W.mx8, nullptr, C, M, st);
@@ -702,7 +883,9 @@ struct Mx8Arena {
 
     static size_t align256(size_t x) { return (x + 255ull) & ~255ull; }
     static size_t mat_bytes(int N, int K) {
-        return align256(static_cast<size_t>(N) * K) + align256(static_cast<size_t>(N) * (K >> 5));
+        return align256(static_cast<size_t>(N) * K) +
+               align256(static_cast<size_t>(N) * (K >> 5)) +
+               lt_sc_bytes(N, K);
     }
 
     void reserve(int N, int K) { total_bytes += mat_bytes(N, K); }
@@ -720,6 +903,8 @@ struct Mx8Arena {
         cursor += align256(static_cast<size_t>(N) * K);
         m.sc = base + cursor;
         cursor += align256(static_cast<size_t>(N) * (K >> 5));
+        m.sc_lt = base + cursor;
+        cursor += lt_sc_bytes(N, K);
         quantize_w(W_bf16, m, N, K, st);
         return m;
     }

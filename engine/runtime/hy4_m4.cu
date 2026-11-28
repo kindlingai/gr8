@@ -358,7 +358,7 @@ int main(int argc, char** argv) {
     int bench_ctx = 0, bench_kv_pos = 0, dfly_tokens = 5;
     size_t engram_cache_mb = 0;
     bool engram_cache_set = false;
-    int cap = 1048576, pool_rows = 0, chunk = 8, prefill = 1024, gen = 16, nc = 256;
+    int cap = 1048576, pool_rows = 0, chunk = 8, prefill = 2048, gen = 16, nc = 256;
     float temp = 0.0f, top_p = 1.0f;
     uint32_t seed = 42;
     bool profile = false, no_engram = false;

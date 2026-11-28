@@ -218,7 +218,7 @@ inline void engram_forward(cublasHandle_t blas, const EngramWeights& w, EngramSc
 
     const uint8_t* emb_x8 = nullptr;
     if (M >= 16 && w.value_w.is_mx8() && x8_scratch != nullptr) {
-        mx8::bf16_to_mx8_a(sc.emb, x8_scratch, M, geom::ENGRAM_DIM, st);
+        mx8::bf16_to_mx8_a(sc.emb, x8_scratch, M, geom::ENGRAM_DIM, st, /*allow_lt=*/false);
         emb_x8 = x8_scratch;
     }
     mx8::linear_w(blas, sc.emb, w.value_w, sc.val, M, geom::HID, geom::ENGRAM_DIM, x8_scratch, emb_x8, st, w.value_b);
