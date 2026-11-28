@@ -30,7 +30,8 @@ __global__ void __launch_bounds__(ACT) k_ink2_attn_core_fast(AttnCoreArgs a, con
     const int sp = blockIdx.y;
     const int p = a.rw.pos[row];
     const int lo = attn_lo(a.global != 0, a.window, p);
-    const int ns = attn_splits(a.global != 0, a.window, p);
+    const int span = attn_eff_span(a);
+    const int ns = attn_splits(a.global != 0, a.window, p, span);
     if (sp >= ns) return;
 
     const float tq = a.global ? attn_tau(p, a.base) : 1.0f;
@@ -75,10 +76,11 @@ __global__ void __launch_bounds__(ACT) k_ink2_attn_core_fast(AttnCoreArgs a, con
     const float r1 = (lane + 32 < rd) ? rs[lane + 32] : 0.0f;
 
     const int lkv = (a.q0 + lq) / a.gqa - a.kv0;
-    const int k0 = lo + sp * ATTN_SPAN;
-    const int k1 = min(k0 + ATTN_SPAN, p + 1);
+    const int k0 = lo + sp * span;
+    const int k1 = min(k0 + span, p + 1);
     const int rel_win = a.rel_win;
     const uint16_t* rel_proj = a.rel_proj;
+    const size_t slot = static_cast<size_t>(a.rw.slot[row]);
 
     float m_w = -INFINITY;
     float d_w = 0.0f;
@@ -87,11 +89,25 @@ __global__ void __launch_bounds__(ACT) k_ink2_attn_core_fast(AttnCoreArgs a, con
     // 3. Coalesced warp-stride key/value loop — zero __syncthreads()!
     for (int kpos = k0 + warp; kpos < k1; kpos += 4)
     {
-        size_t voff;
-        const uint16_t* kr = attn_key(a, row, kpos, lkv, voff);
-        const uint2 kv = __ldg(reinterpret_cast<const uint2*>(kr + lane * 4));
-        const float2 kf0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&kv.x));
-        const float2 kf1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&kv.y));
+        float2 kf0, kf1, vf0, vf1;
+        if (a.global && a.kv_fmt != KV_BF16)
+        {
+            const size_t pg = static_cast<size_t>(a.page_table[slot * a.max_pps + kpos / KV_PAGE_TOKENS]);
+            const int tok = kpos % KV_PAGE_TOKENS;
+            attn_load_kv4_global_f32(a, pg, tok, lkv, 0, lane * 4, kf0, kf1);
+            attn_load_kv4_global_f32(a, pg, tok, lkv, 1, lane * 4, vf0, vf1);
+        }
+        else
+        {
+            size_t voff;
+            const uint16_t* kr = attn_key(a, row, kpos, lkv, voff);
+            const uint2 kv = __ldg(reinterpret_cast<const uint2*>(kr + lane * 4));
+            kf0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&kv.x));
+            kf1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&kv.y));
+            const uint2 vv = __ldg(reinterpret_cast<const uint2*>(kr + voff + lane * 4));
+            vf0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&vv.x));
+            vf1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&vv.y));
+        }
         float z = fmaf(q0, kf0.x, fmaf(q1, kf0.y, fmaf(q2, kf1.x, q3 * kf1.y)));
         z = dec_warp_sum(z);
 
@@ -115,10 +131,6 @@ __global__ void __launch_bounds__(ACT) k_ink2_attn_core_fast(AttnCoreArgs a, con
             }
             z += dec_warp_sum(b);
         }
-
-        const uint2 vv = __ldg(reinterpret_cast<const uint2*>(kr + voff + lane * 4));
-        const float2 vf0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&vv.x));
-        const float2 vf1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&vv.y));
 
         const float mn = fmaxf(m_w, z);
         const float s_old = (d_w > 0.0f) ? __expf(m_w - mn) : 0.0f;

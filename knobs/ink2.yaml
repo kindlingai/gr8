@@ -391,3 +391,22 @@ knobs:
     doc: >-
       Optional 6-float override (main0,main_row,draft0,draft_sess,chain0,chain_sess) for the GR8_S2_ADAPT=1
       speculative cost model in Inkling-2 builds. Every rank must agree.
+  GR8_INK2_KV_FMT:
+    scope: agree
+    kind: text
+    default: "bf16"
+    values: "bf16|0|fp8|1|int4|2|int4a|3"
+    legacy: []
+    doc: >-
+      Global-attention KV cache storage format for Inkling-2: bf16 (or 0, the default), fp8 (or 1),
+      int4 (or 2), or int4a (or 3, asymmetric per-head-group INT4 with 10 KiB/tok; int4/int4a require
+      head_dim % 32 == 0). Every rank must agree.
+  GR8_INK2_GLOB_SPAN:
+    scope: local
+    kind: int
+    unset: "2048 when --cap >= 524288, 1024 when --cap >= 262144, else 256"
+    values: "64.."
+    legacy: []
+    doc: >-
+      Split-K key-value span in tokens (must be a positive multiple of 64) used by Inkling-2 global-attention
+      decode and verify kernels.

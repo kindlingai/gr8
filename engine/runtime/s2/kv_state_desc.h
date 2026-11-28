@@ -625,18 +625,24 @@ struct Ink2KvLayer {
 inline KvStateDesc ink2_kv_state(const std::vector<Ink2KvLayer>& layers, uint32_t slots, uint32_t max_pages_per_slot,
                                  uint32_t nk, uint32_t hidden, uint32_t window, uint32_t max_nk = 0,
                                  const std::vector<Ink2KvLayer>& mtp = {}, uint32_t mtp_window = 0,
-                                 uint8_t* last_taps = nullptr, uint32_t ntaps = 0) {
+                                 uint8_t* last_taps = nullptr, uint32_t ntaps = 0, uint64_t glob_page_bytes = 0,
+                                 uint64_t max_glob_page_bytes = 0) {
     KvStateDesc d;
     d.model_tag = "ink2";
     d.max_slots = slots;
     d.max_pages_per_slot = max_pages_per_slot;
     d.allow_partial_pages = false;
-    const uint64_t cell = 2, page = uint64_t(2) * KV_STATE_PAGE_TOKENS * nk * cell;
+    const uint64_t cell = 2;
+    const uint64_t mtp_page = uint64_t(2) * KV_STATE_PAGE_TOKENS * nk * cell;
+    const uint64_t page = glob_page_bytes ? glob_page_bytes : mtp_page;
+    if (page % KV_STATE_PAGE_TOKENS != 0)
+        throw std::invalid_argument("ink2_kv_state: glob_page_bytes must be a multiple of KV_STATE_PAGE_TOKENS");
+    const uint32_t row_b = uint32_t(page / KV_STATE_PAGE_TOKENS);
     size_t n_glob = 0, n_loc = 0;
     for (const auto& y : layers) {
         if (y.global) {
             ++n_glob;
-            d.page_planes.push_back(KvPagePlane{y.pages, uint64_t(max_pages_per_slot) * page, KV_STATE_PAGE_TOKENS, uint32_t(2 * nk * cell), 1});
+            d.page_planes.push_back(KvPagePlane{y.pages, uint64_t(max_pages_per_slot) * page, KV_STATE_PAGE_TOKENS, row_b, 1});
             d.tail_extents.push_back(KvTailExtent{y.staging, page, page});
         } else {
             ++n_loc;
@@ -652,8 +658,8 @@ inline KvStateDesc ink2_kv_state(const std::vector<Ink2KvLayer>& layers, uint32_
     for (const auto& y : mtp) {
         if (y.global) {
             ++m_glob;
-            d.page_planes.push_back(KvPagePlane{y.pages, uint64_t(max_pages_per_slot) * page, KV_STATE_PAGE_TOKENS, uint32_t(2 * nk * cell), 1});
-            d.tail_extents.push_back(KvTailExtent{y.staging, page, page});
+            d.page_planes.push_back(KvPagePlane{y.pages, uint64_t(max_pages_per_slot) * mtp_page, KV_STATE_PAGE_TOKENS, uint32_t(2 * nk * cell), 1});
+            d.tail_extents.push_back(KvTailExtent{y.staging, mtp_page, mtp_page});
         } else {
             ++m_loc;
             const uint64_t ring = uint64_t(2) * mtp_window * nk * cell;
@@ -663,14 +669,22 @@ inline KvStateDesc ink2_kv_state(const std::vector<Ink2KvLayer>& layers, uint32_
     const uint64_t taps = uint64_t(ntaps) * hidden * cell;
     if (!mtp.empty()) d.tail_extents.push_back(KvTailExtent{last_taps, taps, taps});
     if (max_nk > nk) {
-        const size_t max_page = size_t(2) * KV_STATE_PAGE_TOKENS * max_nk * cell;
-        const size_t max_pb = (n_glob + m_glob) * max_page;
+        const size_t max_mtp_page = size_t(2) * KV_STATE_PAGE_TOKENS * max_nk * cell;
+        size_t max_glob_page = max_mtp_page;
+        if (max_glob_page_bytes) {
+            max_glob_page = size_t(max_glob_page_bytes);
+        } else if (glob_page_bytes) {
+            if (nk == 0 || (glob_page_bytes * uint64_t(max_nk)) % nk != 0)
+                throw std::invalid_argument("ink2_kv_state: pass max_glob_page_bytes when glob_page_bytes does not scale linearly with nk");
+            max_glob_page = size_t((glob_page_bytes * uint64_t(max_nk)) / nk);
+        }
+        const size_t max_pb = n_glob * max_glob_page + m_glob * max_mtp_page;
         const size_t max_raw = max_pb ? max_pb : size_t(4096);
         const size_t max_slot = (max_raw + 4095u) / 4096u * 4096u;
         const size_t max_cap = max_slot - sizeof(KvStateHeader32);
-        const size_t max_tail = n_glob * max_page + n_loc * (size_t(2) * window * max_nk * cell) +
+        const size_t max_tail = n_glob * max_glob_page + n_loc * (size_t(2) * window * max_nk * cell) +
                                 layers.size() * (size_t(6) * max_nk * cell + size_t(6) * hidden * cell) +
-                                m_glob * max_page + m_loc * (size_t(2) * mtp_window * max_nk * cell) +
+                                m_glob * max_mtp_page + m_loc * (size_t(2) * mtp_window * max_nk * cell) +
                                 (mtp.empty() ? size_t(0) : size_t(taps));
         d.min_block_bytes = max_raw;
         d.min_state_blocks = max_tail ? uint32_t((max_tail + max_cap - 1) / max_cap) : 0u;

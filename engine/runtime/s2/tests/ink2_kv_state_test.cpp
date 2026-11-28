@@ -2,6 +2,7 @@
 // with the model's layer pattern (every sixth layer full attention), and a round trip of a slot's pages and state
 // blocks through the host pack / unpack into another slot.
 #include "s2/kv_state_desc.h"
+#include "../attn/ink2_attn.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -138,6 +139,46 @@ int main() {
     bs.add_mtp(NK / 2);
     const KvStateDesc dm_small = ink2_kv_state(bs.layers, SLOTS, MAX_PAGES, NK / 2, H, WINDOW, NK, bs.mtp, MTP_WINDOW, bs.taps, NTAPS);
     CHECK(dm_small.slot_bytes() == dm.slot_bytes() && dm_small.state_blocks() == dm.state_blocks());
+
+    // Head-dim validation: BF16/FP8 allow multiples of 16 (including miniature hd=16); INT4/INT4A require hd % 32 == 0.
+    CHECK(ink2::kv_fmt_hd_ok(ink2::KV_BF16, 16) && ink2::kv_fmt_hd_ok(ink2::KV_FP8, 16));
+    CHECK(!ink2::kv_fmt_hd_ok(ink2::KV_INT4, 16) && !ink2::kv_fmt_hd_ok(ink2::KV_INT4A, 16));
+    CHECK(ink2::kv_fmt_hd_ok(ink2::KV_INT4, 32) && ink2::kv_fmt_hd_ok(ink2::KV_INT4A, 32));
+    CHECK(ink2::kv_fmt_hd_ok(ink2::KV_INT4, 128) && ink2::kv_fmt_hd_ok(ink2::KV_INT4A, 128));
+    CHECK(!ink2::kv_fmt_hd_ok(ink2::KV_INT4, 48) && !ink2::kv_fmt_hd_ok(ink2::KV_INT4A, 48));
+
+    // Verify existing FNV-1a payload checksum catches structured BF16 sign flips (+1 -> -1 at two positions).
+    {
+        std::vector<uint16_t> a(64, 0x3f80u), b2_flip = a;
+        b2_flip[3] = b2_flip[19] = 0xbf80u;
+        CHECK(kv_fnv1a_bytes(a.data(), 128) != kv_fnv1a_bytes(b2_flip.data(), 128));
+    }
+
+    // uneven TP=4 ranks across ALL global KV formats (BF16, FP8, INT4, INT4A), with and without MTP
+    for (int fmt : {ink2::KV_BF16, ink2::KV_FP8, ink2::KV_INT4, ink2::KV_INT4A}) {
+        constexpr uint32_t HD = 128;
+        const uint64_t big_pb = ink2::kv_page_bytes(fmt, int(NK), int(HD));
+        const uint64_t sml_pb = ink2::kv_page_bytes(fmt, int(NK / 2), int(HD));
+        const KvStateDesc q_big = ink2_kv_state(b.layers, SLOTS, MAX_PAGES, NK, H, WINDOW, NK, {}, 0, nullptr, 0, big_pb, big_pb);
+        const KvStateDesc q_sml = ink2_kv_state(bs.layers, SLOTS, MAX_PAGES, NK / 2, H, WINDOW, NK, {}, 0, nullptr, 0, sml_pb, big_pb);
+        const KvStateDesc q_sml_auto = ink2_kv_state(bs.layers, SLOTS, MAX_PAGES, NK / 2, H, WINDOW, NK, {}, 0, nullptr, 0, sml_pb);
+        CHECK(q_sml.raw_block_bytes() == q_big.raw_block_bytes());
+        CHECK(q_sml.slot_bytes() == q_big.slot_bytes());
+        CHECK(q_sml.state_blocks() == q_big.state_blocks());
+        CHECK(q_sml_auto.slot_bytes() == q_big.slot_bytes() && q_sml_auto.state_blocks() == q_big.state_blocks());
+
+        // With MTP: trunk uses quantized pages while MTP stays BF16; uneven ranks still match identically.
+        const KvStateDesc qm_big = ink2_kv_state(bm.layers, SLOTS, MAX_PAGES, NK, H, WINDOW, NK, bm.mtp, MTP_WINDOW, bm.taps, NTAPS, big_pb, big_pb);
+        const KvStateDesc qm_sml = ink2_kv_state(bs.layers, SLOTS, MAX_PAGES, NK / 2, H, WINDOW, NK, bs.mtp, MTP_WINDOW, bs.taps, NTAPS, sml_pb, big_pb);
+        CHECK(qm_sml.raw_block_bytes() == qm_big.raw_block_bytes());
+        CHECK(qm_sml.slot_bytes() == qm_big.slot_bytes());
+        CHECK(qm_sml.state_blocks() == qm_big.state_blocks());
+        // Verify MTP page plane retained BF16 row width while trunk global planes used quantized row width
+        CHECK(qm_big.page_planes.size() == 9);
+        CHECK(qm_big.page_planes[0].page_bytes() == big_pb);
+        CHECK(qm_big.page_planes.back().page_bytes() == uint64_t(2) * 64 * NK * 2);
+    }
+
     std::printf("ink2_kv_state_test: PASS (%zu page planes, %zu tail extents, %u state blocks of %zu bytes)\n", d.page_planes.size(),
                 d.tail_extents.size(), d.state_blocks(), d.slot_bytes());
     return 0;

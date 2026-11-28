@@ -661,6 +661,7 @@ struct Options
     int mtp = 0;         // drafts of a round (0 = no drafter: no taps, no drafter state)
     std::string layers = "all";
     std::string variant; // exlr8 width-manifest variant (empty = auto / GR8_INK2_VARIANT)
+    std::string kv_fmt;  // global KV cache format override (empty = GR8_INK2_KV_FMT)
     bool whole_image = false;
     bool vision = false; // run the vision tower when the checkpoint has one (image input)
     bool need_full_logits = false; // true only when copy_logits_valid() reads >64 rows (e.g. --eval-inkl)
@@ -769,6 +770,20 @@ public:
         ink2::fast_res_enabled() = knob::ink2_fast_res();
         ink2::msg_bf16_enabled() = knob::ink2_msg_bf16();
         ink2::mx8::mx8_tc_min_m_ref() = static_cast<int>(knob::ink2_mx8_tc_min_m());
+        {
+            const std::string kf = o.kv_fmt.empty() ? std::string(knob::ink2_kv_fmt()) : o.kv_fmt;
+            kv_fmt = ink2::KV_BF16;
+            if (kf == "fp8" || kf == "1") kv_fmt = ink2::KV_FP8;
+            else if (kf == "int4" || kf == "2") kv_fmt = ink2::KV_INT4;
+            else if (kf == "int4a" || kf == "3") kv_fmt = ink2::KV_INT4A;
+            else if (!kf.empty() && kf != "bf16" && kf != "0") die(std::string("GR8_INK2_KV_FMT / --kv-fmt: unknown format ") + kf);
+            if (!ink2::kv_fmt_hd_ok(kv_fmt, c.hd))
+                die("GR8_INK2_KV_FMT / --kv-fmt: int4 and int4a require head_dim % 32 == 0 (got head_dim=" + std::to_string(c.hd) + ")");
+            const int default_span = (o.cap >= 524288) ? 2048 : ((o.cap >= 262144) ? 1024 : ink2::ATTN_SPAN);
+            const auto gs = knob::ink2_glob_span();
+            glob_span = gs ? static_cast<int>(*gs) : default_span;
+            if (glob_span < 64 || (glob_span % 64) != 0) die("GR8_INK2_GLOB_SPAN must be a positive multiple of 64");
+        }
         const size_t mh = static_cast<size_t>(o.max_rows) * c.H;
         keep_rows = std::min(o.max_rows, std::max(64, o.slots * (o.mtp + 1)));
         kv_keep_rows = std::min(o.max_rows, std::max(keep_rows, c.window));
@@ -787,7 +802,11 @@ public:
             size_t pf = loc_pf;
             if (any_glob_layer)
             {
-                const size_t glob_spans = static_cast<size_t>(o.cap + ink2::ATTN_SPAN - 1) / ink2::ATTN_SPAN + 1;
+                const int cap_pos = std::max(0, o.cap - 1);
+                const int sub64k_pos = std::min(cap_pos, 65535);
+                const int sp_cap = ink2::attn_splits(true, c.window, cap_pos, ink2::attn_effective_glob_span(glob_span, cap_pos));
+                const int sp_sub = ink2::attn_splits(true, c.window, sub64k_pos, ink2::attn_effective_glob_span(glob_span, sub64k_pos));
+                const size_t glob_spans = static_cast<size_t>(std::max(sp_cap, sp_sub)) + 1;
                 const size_t glob_pf = std::min<size_t>(16, static_cast<size_t>(o.max_rows)) * g.nh_q * glob_spans * (g.hd + 2);
                 if (glob_pf > pf) pf = glob_pf;
             }
@@ -1009,7 +1028,11 @@ public:
                 INK2RT_CK(cudaMemset(x.as.hist_k + s * 3 * nk, 0, 3 * nk * 2));
                 INK2RT_CK(cudaMemset(x.as.hist_v + s * 3 * nk, 0, 3 * nk * 2));
                 if (!x.g.global) INK2RT_CK(cudaMemset(x.as.ring + s * 2 * x.g.window * nk, 0, static_cast<size_t>(2) * x.g.window * nk * 2));
-                else INK2RT_CK(cudaMemset(x.staging + s * 2 * ink2::KV_PAGE_TOKENS * nk, 0, static_cast<size_t>(2) * ink2::KV_PAGE_TOKENS * nk * 2));
+                else
+                {
+                    const size_t pb = ink2::kv_page_bytes(x.as.kv_fmt, static_cast<int>(nk), x.g.hd);
+                    INK2RT_CK(cudaMemset(reinterpret_cast<uint8_t*>(x.staging) + s * pb, 0, pb));
+                }
             }
         }
         if (o.mtp < 1) return;
@@ -1246,7 +1269,7 @@ public:
                     }
                     float* part_out = (T == 1) ? nullptr : (parts + static_cast<size_t>(o.rank0 + i) * n);
                     ink2::attn_forward(x.g, x.aw, x.as, wk_run, rw, rh.max_pos, qi, split_kv ? ki : qi, split_kv ? vi : qi, M, T == 1 ? att_dst : nullptr,
-                                       part_out, st, tc, pf, T == 1 ? &x.mx8_aw : nullptr);
+                                       part_out, st, tc, pf, T == 1 ? &x.mx8_aw : nullptr, glob_span);
                 }
                 if (T > 1)
                 {
@@ -1429,10 +1452,11 @@ public:
 
         if (graph_ok)
         {
+            const int eff_glob_span = ink2::attn_effective_glob_span(glob_span, rh.max_pos);
             const int sm_loc = ink2::attn_splits(false, c.window, rh.max_pos);
-            const int sm_glb = ink2::attn_splits(true, c.window, rh.max_pos);
+            const int sm_glb = ink2::attn_splits(true, c.window, rh.max_pos, eff_glob_span);
             const int loc_flag = (rh.max_pos < c.window) ? 1 : 0;
-            const FwdGraphKey gk{M, sm_loc, sm_glb, loc_flag, head_mode};
+            const FwdGraphKey gk{M, sm_loc, sm_glb, eff_glob_span, loc_flag, head_mode};
             cudaGraphExec_t exec = fwd_graphs.find_touch(gk);
             if (!exec)
             {
@@ -1925,6 +1949,9 @@ public:
         return m;
     }
     int max_pages_per_slot() const { return max_pps; }
+    int global_kv_fmt() const { return kv_fmt; }
+    size_t global_kv_page_bytes(int i = 0) const { return ink2::kv_page_bytes(kv_fmt, rank_nk(i), c.hd); }
+    size_t max_global_kv_page_bytes() const { return ink2::kv_page_bytes(kv_fmt, max_rank_nk(), c.hd); }
     bool gpu_head_pack_active() const { return use_ghp; }
     bool cublas_prefill_active() const { return use_blas && blas != nullptr; }
 
@@ -1967,15 +1994,15 @@ public:
             if (!y.glob) continue;
             RankPart& x = y.rk[static_cast<size_t>(i)];
             const size_t nk = static_cast<size_t>(x.g.nh_kv) * x.g.hd;
-            const size_t elems = static_cast<size_t>(2) * ink2::KV_PAGE_TOKENS * nk;
-            uint16_t* stg = x.staging + static_cast<size_t>(slot) * elems;
+            const size_t pb = ink2::kv_page_bytes(x.as.kv_fmt, static_cast<int>(nk), x.g.hd);
+            uint8_t* stg = reinterpret_cast<uint8_t*>(x.staging) + static_cast<size_t>(slot) * pb;
             if (rem > 0 && p < static_cast<uint32_t>(max_pps))
             {
-                uint16_t* pg = x.as.pages + (static_cast<size_t>(slot) * max_pps + p) * elems;
-                if (to_staging) INK2RT_CK(cudaMemcpy(stg, pg, elems * sizeof(uint16_t), cudaMemcpyDeviceToDevice));
-                else INK2RT_CK(cudaMemcpy(pg, stg, elems * sizeof(uint16_t), cudaMemcpyDeviceToDevice));
+                uint8_t* pg = reinterpret_cast<uint8_t*>(x.as.pages) + (static_cast<size_t>(slot) * max_pps + p) * pb;
+                if (to_staging) INK2RT_CK(cudaMemcpy(stg, pg, pb, cudaMemcpyDeviceToDevice));
+                else INK2RT_CK(cudaMemcpy(pg, stg, pb, cudaMemcpyDeviceToDevice));
             }
-            else if (to_staging) INK2RT_CK(cudaMemset(stg, 0, elems * sizeof(uint16_t)));
+            else if (to_staging) INK2RT_CK(cudaMemset(stg, 0, pb));
         }
         for (MtpLayer& y : ML)
         {
@@ -2148,10 +2175,12 @@ private:
                 for (int p = 0; p < total; ++p) table[p] = p;
                 int* t = dalloc<int>(static_cast<size_t>(total));
                 INK2RT_CK(cudaMemcpy(t, table.data(), sizeof(int) * total, cudaMemcpyHostToDevice));
-                x.as.pages = dalloc<uint16_t>(static_cast<size_t>(total) * 2 * ink2::KV_PAGE_TOKENS * nk);
-                x.staging = dalloc<uint16_t>(sl * 2 * ink2::KV_PAGE_TOKENS * nk);
+                const size_t pb = ink2::kv_page_bytes(kv_fmt, static_cast<int>(nk), x.g.hd);
+                x.as.pages = reinterpret_cast<uint16_t*>(dalloc<uint8_t>(static_cast<size_t>(total) * pb));
+                x.staging = reinterpret_cast<uint16_t*>(dalloc<uint8_t>(sl * pb));
                 x.as.page_table = t;
                 x.as.max_pps = max_pps;
+                x.as.kv_fmt = kv_fmt;
             }
             // Alias ephemeral attention work buffers & split-partials to per-rank shared_aw[i]; keep only compact per-layer commit buffers.
             x.wk = shared_aw[static_cast<size_t>(i)];
@@ -2841,7 +2870,7 @@ private:
     bool use_graph = false;
     size_t max_graphs = 64;
     bool graph_oom_warned = false;
-    using FwdGraphKey = std::tuple<int, int, int, int, int>;
+    using FwdGraphKey = std::tuple<int, int, int, int, int, int>;
     using MtpGraphKey = std::tuple<int, int, int, int>;
     GraphLruCache<FwdGraphKey, cudaGraphExec_t> fwd_graphs;
     GraphLruCache<MtpGraphKey, cudaGraphExec_t> mtp_graphs;
@@ -2856,6 +2885,8 @@ private:
     cudaStream_t mx8_unpack_stream = nullptr;
     cudaEvent_t mx8_ready_ev[2] = {};
     cudaEvent_t mx8_done_ev[2] = {};
+    int kv_fmt = ink2::KV_BF16;
+    int glob_span = ink2::ATTN_SPAN;
     int first_tr3_layer = -1;
     std::vector<int> next_tr3_layer;
     int keep_rows = 0, kv_keep_rows = 0, head_cap_rows = 0;

@@ -141,7 +141,7 @@ std::vector<std::string> split(const std::string& s)
 int main(int argc, char** argv)
 {
     using namespace ink2rt;
-    std::string dir, layers = "all", variant, tokens, s2dir, set_id, ips, ips2, kv_keep = "all", eval_inkl;
+    std::string dir, layers = "all", variant, kv_fmt, tokens, s2dir, set_id, ips, ips2, kv_keep = "all", eval_inkl;
     int eval_rows = 40;
     std::vector<std::string> kv_tiers;
     int rank = -1, proxy_cpu = -1, gen = 16, chunk = 8, prefill = 512, nc = 256, cap = 262144, mtp = 0, s2port = 7341, s2sess = 1, s2epoch = 0, kv_sys_after = 2, graph_opt = -1;
@@ -164,6 +164,7 @@ int main(int argc, char** argv)
         else if (a == "--manifest" || a == "--pack") val();   // a pack build's flags: the checkpoint is the model here
         else if (a == "--layers") layers = val();
         else if (a == "--variant") variant = val();
+        else if (a == "--kv-fmt") kv_fmt = val();
         else if (a == "--tokens") tokens = val();
         else if (a == "--gen") gen = atoi(val().c_str());
         else if (a == "--chunk") chunk = atoi(val().c_str());
@@ -219,6 +220,7 @@ int main(int argc, char** argv)
     o.nc = std::max(nc, 1);
     o.layers = layers;
     o.variant = variant;
+    o.kv_fmt = kv_fmt;
     o.whole_image = true;
     o.use_graph = graph_opt;
     o.need_full_logits = !eval_inkl.empty();
@@ -308,7 +310,7 @@ int main(int argc, char** argv)
         bc.port = static_cast<uint16_t>(s2port);
         bc.timeout = static_cast<unsigned>(knob::s2_timeout());
         bc.runtime_signature = "ink2|tp" + std::to_string(nr) + "|cap" + std::to_string(o.cap) + "|sess" + std::to_string(s2sess) + "|layers " + layers + "|chunk" + std::to_string(chunk) +
-                               "|pf" + std::to_string(prefill) + "|reuse" + std::to_string(reuse ? 1 : 0) + "|nc" + std::to_string(o.nc) + "|mtp" + std::to_string(mtp) + "|set " + set_id + "|" + knob::signature() +
+                               "|pf" + std::to_string(prefill) + "|reuse" + std::to_string(reuse ? 1 : 0) + "|nc" + std::to_string(o.nc) + "|mtp" + std::to_string(mtp) + "|kvfmt" + std::to_string(e.global_kv_fmt()) + "|set " + set_id + "|" + knob::signature() +
                                g6vis::signature(e.vision_ready(), e.vision_id());
         fprintf(stderr, "# rank %d: s2 pool %u logical pages of %d rows, %d sessions, cap %d, max_rows %u, prefill %d\n",
                 rank, sc.pool_rows / 64, 64, s2sess, o.cap, sc.max_rows, o.max_rows);
