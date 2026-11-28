@@ -81,6 +81,17 @@ knobs:
     doc: >-
       1 (the default) = on TP=1, capture and replay CUDA graphs for decode, verify, and MTP draft steps.
       0 = launch kernels directly on the stream without CUDA graph capture.
+  GR8_INK2_MAX_GRAPHS:
+    scope: local
+    kind: int
+    default: "64"
+    values: "0.."
+    legacy: []
+    doc: >-
+      Maximum number of instantiated CUDA graph executables kept in each Inkling-2 LRU graph cache
+      (forward and MTP draft) when GR8_INK2_GRAPH=1. Older executables are destroyed via cudaGraphExecDestroy
+      before capturing new shapes so VRAM stays bounded across long multi-concurrency runs. 0 disables the
+      proactive LRU cap (OOM eviction and eager fallback still apply).
   GR8_INK2_PROFILE:
     scope: local
     kind: flag
