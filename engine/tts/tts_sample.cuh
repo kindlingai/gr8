@@ -100,23 +100,38 @@ __device__ __forceinline__ void block_argmax256(float val, int idx,
 }
 
 // Draws one index in [0, V) from `logits[V]` under (temperature, top_k, top_p) using Philox4x32-10.
-// Matches `tower.py:sample_top_k_top_p`:
+// Matches `tower.py:sample_top_k_top_p` bit-for-bit:
 //   - temperature <= 1e-5 -> greedy argmax
-//   - top_k in [1..128] -> exact top-K extraction, drop rank where cumsum > top_p (keep rank 0), exp-race draw
+//   - top_k in [1..128] -> single-pass register-cached warp-level exact top-K + 8-way warp-0 merge (1 barrier total!),
+//     drop rank where cumsum > top_p (keep rank 0), Philox4x32-10 exponential-race draw
 //   - top_k <= 0 or > 128 -> exact binary-searched top_p threshold (or full vocab if top_p >= 1.0), exp-race draw
 __device__ int device_sample_row(const float* __restrict__ logits, int V,
                                  float temperature, int top_k, float top_p,
                                  uint64_t seed, uint32_t frame, uint32_t cb_tag,
                                  float* s_val, int* s_idx, float* red,
-                                 float* s_top_l, int* s_top_i) {
+                                 float* s_top_l, int* s_top_i,
+                                 float* s_cand_v, int* s_cand_i) {
+    constexpr int MAX_REG = 17; // 17 * 256 = 4352 >= 4097 (main) and 1024 (residual)
     const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const bool use_reg = (V <= MAX_REG * 256);
 
-    // 1. Find global max & argmax
-    float lmax = -1e30f;
+    float reg_v[MAX_REG];
+    int reg_i[MAX_REG];
+    int cnt = 0;
+
+    // 1. Single global read pass: load logits into registers (when V <= 4352) + find global max & argmax
+    float lmax = -3.402823466e+38f;
     int larg = 0x7fffffff;
     for (int i = tid; i < V; i += 256) {
         const float v = logits[i];
-        if (v > lmax || (v == lmax && i < larg)) {
+        if (use_reg) {
+            reg_v[cnt] = v;
+            reg_i[cnt] = i;
+            ++cnt;
+        }
+        if (larg == 0x7fffffff || v > lmax || (v == lmax && i < larg)) {
             lmax = v;
             larg = i;
         }
@@ -131,10 +146,16 @@ __device__ int device_sample_row(const float* __restrict__ logits, int V,
 
     const float inv_t = 1.0f / temperature;
 
-    // 2. Compute softmax denominator over all V candidates
+    // 2. Compute softmax denominator over all V candidates (from registers when use_reg)
     float sum_e = 0.0f;
-    for (int i = tid; i < V; i += 256) {
-        sum_e += __expf((logits[i] - gmax) * inv_t);
+    if (use_reg) {
+        for (int j = 0; j < cnt; ++j) {
+            sum_e += __expf((reg_v[j] - gmax) * inv_t);
+        }
+    } else {
+        for (int i = tid; i < V; i += 256) {
+            sum_e += __expf((logits[i] - gmax) * inv_t);
+        }
     }
     const float tot_e = tts_block_sum256(sum_e, red);
     if (!(tot_e > 0.0f) || !isfinite(tot_e)) return garg;
@@ -142,31 +163,118 @@ __device__ int device_sample_row(const float* __restrict__ logits, int V,
     // 3a. Exact top-K path (covers default top_k=30 and RAS top_k=30)
     if (top_k > 0 && top_k <= 128) {
         const int K = min(top_k, V);
-        // Extract K largest logits iteratively (exact descending order, lowest-index tie-break)
-        for (int k = 0; k < K; ++k) {
-            float bv = -1e30f;
-            int bi = 0x7fffffff;
-            for (int i = tid; i < V; i += 256) {
-                bool taken = false;
-                for (int j = 0; j < k; ++j) {
-                    if (s_top_i[j] == i) { taken = true; break; }
+        if (use_reg) {
+            // Fast path: each of the 8 warps extracts its exact top-K in registers (0 barriers!),
+            // then 1 barrier + 8-way merge in warp 0 (0 barriers!) produces exact descending global top-K.
+            uint32_t alive = (cnt > 0) ? ((1u << cnt) - 1u) : 0u;
+            float cur_v = -3.402823466e+38f;
+            int cur_i = 0x7fffffff;
+            int cur_slot = -1;
+            for (int j = 0; j < cnt; ++j) {
+                const float v = reg_v[j];
+                const int idx = reg_i[j];
+                if (cur_slot < 0 || v > cur_v || (v == cur_v && idx < cur_i)) {
+                    cur_v = v;
+                    cur_i = idx;
+                    cur_slot = j;
                 }
-                if (!taken) {
-                    const float v = logits[i];
-                    if (v > bv || (v == bv && i < bi)) {
-                        bv = v;
-                        bi = i;
+            }
+            for (int k = 0; k < K; ++k) {
+                float wv = cur_v;
+                int wi = cur_i;
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    const float ov = __shfl_xor_sync(0xffffffffu, wv, off);
+                    const int oi = __shfl_xor_sync(0xffffffffu, wi, off);
+                    if (oi != 0x7fffffff && (wi == 0x7fffffff || ov > wv || (ov == wv && oi < wi))) {
+                        wv = ov;
+                        wi = oi;
+                    }
+                }
+                if (lane == 0) {
+                    s_cand_v[warp * K + k] = wv;
+                    s_cand_i[warp * K + k] = wi;
+                }
+                if (wi != 0x7fffffff && cur_slot >= 0 && cur_i == wi) {
+                    alive &= ~(1u << cur_slot);
+                    cur_v = -3.402823466e+38f;
+                    cur_i = 0x7fffffff;
+                    cur_slot = -1;
+                    uint32_t m = alive;
+                    while (m) {
+                        const int j = __ffs(m) - 1;
+                        m &= (m - 1u);
+                        const float v = reg_v[j];
+                        const int idx = reg_i[j];
+                        if (cur_slot < 0 || v > cur_v || (v == cur_v && idx < cur_i)) {
+                            cur_v = v;
+                            cur_i = idx;
+                            cur_slot = j;
+                        }
                     }
                 }
             }
-            float kv = 0.0f;
-            int ki = 0;
-            block_argmax256(bv, bi, s_val, s_idx, kv, ki);
-            if (tid == 0) {
-                s_top_l[k] = kv;
-                s_top_i[k] = ki;
-            }
             __syncthreads();
+
+            if (warp == 0) {
+                int ptr = 0;
+                float cv = (lane < 8) ? s_cand_v[lane * K] : -3.402823466e+38f;
+                int ci = (lane < 8) ? s_cand_i[lane * K] : 0x7fffffff;
+                for (int k = 0; k < K; ++k) {
+                    float gv = cv;
+                    int gi = ci;
+                    #pragma unroll
+                    for (int off = 4; off > 0; off >>= 1) {
+                        const float ov = __shfl_xor_sync(0xffffffffu, gv, off);
+                        const int oi = __shfl_xor_sync(0xffffffffu, gi, off);
+                        if (oi != 0x7fffffff && (gi == 0x7fffffff || ov > gv || (ov == gv && oi < gi))) {
+                            gv = ov;
+                            gi = oi;
+                        }
+                    }
+                    if (lane == 0) {
+                        s_top_l[k] = gv;
+                        s_top_i[k] = gi;
+                    }
+                    if (lane < 8 && ci != 0x7fffffff && ci == gi) {
+                        ++ptr;
+                        if (ptr < K) {
+                            cv = s_cand_v[lane * K + ptr];
+                            ci = s_cand_i[lane * K + ptr];
+                        } else {
+                            cv = -3.402823466e+38f;
+                            ci = 0x7fffffff;
+                        }
+                    }
+                }
+            }
+        } else {
+            // General fallback for V > 4352
+            for (int k = 0; k < K; ++k) {
+                float bv = -3.402823466e+38f;
+                int bi = 0x7fffffff;
+                for (int i = tid; i < V; i += 256) {
+                    bool taken = false;
+                    for (int j = 0; j < k; ++j) {
+                        if (s_top_i[j] == i) { taken = true; break; }
+                    }
+                    if (!taken) {
+                        const float v = logits[i];
+                        if (bi == 0x7fffffff || v > bv || (v == bv && i < bi)) {
+                            bv = v;
+                            bi = i;
+                        }
+                    }
+                }
+                float kv = 0.0f;
+                int ki = 0;
+                block_argmax256(bv, bi, s_val, s_idx, kv, ki);
+                if (tid == 0) {
+                    s_top_l[k] = kv;
+                    s_top_i[k] = ki;
+                }
+                __syncthreads();
+            }
         }
         if (tid == 0) {
             float cum = 0.0f;
@@ -202,15 +310,21 @@ __device__ int device_sample_row(const float* __restrict__ logits, int V,
     }
 
     // 3b. Uncapped or large top_k path: find top_p cutoff threshold (if top_p < 1.0) and run exp-race over all V
-    float cutoff = -1e30f;
+    float cutoff = -3.402823466e+38f;
     if (top_p < 1.0f) {
         float lo = gmax - 40.0f * temperature;
         float hi = gmax;
         for (int it = 0; it < 20; ++it) {
             const float mid = 0.5f * (lo + hi);
             float part = 0.0f;
-            for (int i = tid; i < V; i += 256) {
-                if (logits[i] >= mid) part += __expf((logits[i] - gmax) * inv_t);
+            if (use_reg) {
+                for (int j = 0; j < cnt; ++j) {
+                    if (reg_v[j] >= mid) part += __expf((reg_v[j] - gmax) * inv_t);
+                }
+            } else {
+                for (int i = tid; i < V; i += 256) {
+                    if (logits[i] >= mid) part += __expf((logits[i] - gmax) * inv_t);
+                }
             }
             const float mass = tts_block_sum256(part, red) / tot_e;
             if (mass > top_p) lo = mid;
@@ -221,14 +335,29 @@ __device__ int device_sample_row(const float* __restrict__ logits, int V,
 
     float best_sc = -1.0f;
     int best_id = garg;
-    for (int i = tid; i < V; i += 256) {
-        if (i == garg || logits[i] >= cutoff) {
-            const float p = __expf((logits[i] - gmax) * inv_t) / tot_e;
-            const float e1 = philox_exp1(seed, frame, cb_tag, uint32_t(i));
-            const float sc = p / e1;
-            if (sc > best_sc || (sc == best_sc && i < best_id)) {
-                best_sc = sc;
-                best_id = i;
+    if (use_reg) {
+        for (int j = 0; j < cnt; ++j) {
+            const int i = reg_i[j];
+            if (i == garg || reg_v[j] >= cutoff) {
+                const float p = __expf((reg_v[j] - gmax) * inv_t) / tot_e;
+                const float e1 = philox_exp1(seed, frame, cb_tag, uint32_t(i));
+                const float sc = p / e1;
+                if (sc > best_sc || (sc == best_sc && i < best_id)) {
+                    best_sc = sc;
+                    best_id = i;
+                }
+            }
+        }
+    } else {
+        for (int i = tid; i < V; i += 256) {
+            if (i == garg || logits[i] >= cutoff) {
+                const float p = __expf((logits[i] - gmax) * inv_t) / tot_e;
+                const float e1 = philox_exp1(seed, frame, cb_tag, uint32_t(i));
+                const float sc = p / e1;
+                if (sc > best_sc || (sc == best_sc && i < best_id)) {
+                    best_sc = sc;
+                    best_id = i;
+                }
             }
         }
     }
@@ -245,7 +374,7 @@ __device__ int device_sample_row(const float* __restrict__ logits, int V,
 //   - `d_out_sem[M]`:  1 if semantic else 0
 // Also updates `d_ras_ring[slot, 0..15]` and `d_ras_len[slot]`.
 // Grid: (M), Block: 256.
-__global__ void k_sample_main_ras(const float* __restrict__ main_logits,
+__global__ void __launch_bounds__(256) k_sample_main_ras(const float* __restrict__ main_logits,
                                   const int32_t* __restrict__ cand_ids,
                                   int32_t* __restrict__ d_ras_ring,
                                   int32_t* __restrict__ d_ras_pos,
@@ -264,6 +393,8 @@ __global__ void k_sample_main_ras(const float* __restrict__ main_logits,
     __shared__ float red[8];
     __shared__ float s_top_l[128];
     __shared__ int s_top_i[128];
+    __shared__ float s_cand_v[8 * 128];
+    __shared__ int s_cand_i[8 * 128];
 
     const int m = blockIdx.x;
     if (m >= M) return;
@@ -276,7 +407,7 @@ __global__ void k_sample_main_ras(const float* __restrict__ main_logits,
     const int slot = d_slots[m];
 
     const int c1 = device_sample_row(row, n_cand, temp, tk, tp, seed, frame, 0u,
-                                     s_val, s_idx, red, s_top_l, s_top_i);
+                                     s_val, s_idx, red, s_top_l, s_top_i, s_cand_v, s_cand_i);
     int tok = cand_ids[c1];
 
     // RAS check: if first draw is semantic and present in the last 16 main tokens, redraw at 1.0 / 30 / 0.95
@@ -290,7 +421,7 @@ __global__ void k_sample_main_ras(const float* __restrict__ main_logits,
     }
     if (repeated) {
         const int c2 = device_sample_row(row, n_cand, geom::RAS_TEMPERATURE, geom::RAS_TOP_K, geom::RAS_TOP_P,
-                                         seed, frame, 0x100u, s_val, s_idx, red, s_top_l, s_top_i);
+                                         seed, frame, 0x100u, s_val, s_idx, red, s_top_l, s_top_i, s_cand_v, s_cand_i);
         tok = cand_ids[c2];
     }
 
@@ -308,7 +439,7 @@ __global__ void k_sample_main_ras(const float* __restrict__ main_logits,
 
 // Samples residual codebook `cb_idx` (1..9) over ids `0..1023` with `top_k = min(top_k, 30)`.
 // Grid: (M), Block: 256.
-__global__ void k_sample_residual(const float* __restrict__ head_logits,
+__global__ void __launch_bounds__(256) k_sample_residual(const float* __restrict__ head_logits,
                                   const float* __restrict__ d_temp,
                                   const float* __restrict__ d_top_p,
                                   const int32_t* __restrict__ d_top_k,
@@ -321,6 +452,8 @@ __global__ void k_sample_residual(const float* __restrict__ head_logits,
     __shared__ float red[8];
     __shared__ float s_top_l[128];
     __shared__ int s_top_i[128];
+    __shared__ float s_cand_v[8 * 32];
+    __shared__ int s_cand_i[8 * 32];
 
     const int m = blockIdx.x;
     if (m >= M) return;
@@ -329,7 +462,7 @@ __global__ void k_sample_residual(const float* __restrict__ head_logits,
     const int eff_tk = (raw_tk > 0) ? min(raw_tk, 30) : 30;
     const int code = device_sample_row(row, geom::RES_CB_SIZE, d_temp[m], eff_tk, d_top_p[m],
                                        d_seed[m], d_frame[m], uint32_t(cb_idx),
-                                       s_val, s_idx, red, s_top_l, s_top_i);
+                                       s_val, s_idx, red, s_top_l, s_top_i, s_cand_v, s_cand_i);
     if (threadIdx.x == 0) d_out_code[m] = code;
 }
 
