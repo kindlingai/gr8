@@ -165,6 +165,81 @@ __global__ void k_tower_qk_norm_rope_kv(const bf16* __restrict__ wqkv_out,
     }
 }
 
+// TowerAttention Q/K ZeroCenteredRMSNorm + INTERLEAVED-PAIR partial RoPE + FP8 E4M3 KV cache append.
+// Quantizes K and V per-(slot, pos, kv_head) into FP8 E4M3 (`uint8_t`) + FP32 absmax/448 scale.
+// Grid: (M, nq + nkv), Block: 256 (1 thread per head_dim element for hd=256).
+__global__ void k_tower_qk_norm_rope_kv_fp8(const bf16* __restrict__ wqkv_out,
+                                            const float* __restrict__ q_norm_w,
+                                            const float* __restrict__ k_norm_w,
+                                            bf16* __restrict__ q_out,
+                                            uint8_t* __restrict__ k_cache_fp8,
+                                            uint8_t* __restrict__ v_cache_fp8,
+                                            float* __restrict__ k_scales,
+                                            float* __restrict__ v_scales,
+                                            const int* __restrict__ d_slots,
+                                            const int* __restrict__ d_pos,
+                                            int M, int nq, int nkv, int hd, int rotary_dim,
+                                            float eps, float rope_base, int cap) {
+    __shared__ float red[8];
+    __shared__ float s_buf[256];
+    const int m = blockIdx.x;
+    const int h_glob = blockIdx.y;
+    const int d = threadIdx.x;
+    if (m >= M || h_glob >= nq + nkv || d >= hd) return;
+
+    const int q_width = nq * hd;
+    const int kv_width = nkv * hd;
+    const int total_w = 2 * q_width + 2 * kv_width;
+
+    const bool is_k = (h_glob >= nq);
+    const int h = is_k ? (h_glob - nq) : h_glob;
+    const int slot = d_slots[m];
+    const int pos = d_pos[m];
+
+    const bf16* row = wqkv_out + size_t(m) * total_w;
+    const bf16* src = is_k
+        ? (row + 2 * q_width + size_t(h) * hd)
+        : (row + size_t(h) * hd);
+    const float* nw = is_k ? k_norm_w : q_norm_w;
+
+    const float xv = __bfloat162float(src[d]);
+    const float rs = rsqrtf(tts_block_sum256(xv * xv, red) / float(hd) + eps);
+    const float normed = tts_rbf16(xv * rs * (1.0f + nw[d]));
+    s_buf[d] = normed;
+    __syncthreads();
+
+    float out_v = normed;
+    if (d < rotary_dim) {
+        const int j = d >> 1;
+        const float inv_freq = 1.0f / powf(rope_base, float(2 * j) / float(rotary_dim));
+        float sn, cs;
+        sincosf(float(pos) * inv_freq, &sn, &cs);
+        const float even = s_buf[2 * j];
+        const float odd = s_buf[2 * j + 1];
+        out_v = ((d & 1) == 0) ? (even * cs - odd * sn) : (odd * cs + even * sn);
+    }
+
+    if (is_k) {
+        const float vv = __bfloat162float(row[2 * q_width + kv_width + size_t(h) * hd + d]);
+        const float k_max = tts_block_max256(fabsf(out_v), red);
+        const float v_max = tts_block_max256(fabsf(vv), red);
+        const float k_sc = (k_max > 0.0f) ? (k_max * (1.0f / 448.0f)) : 1.0f;
+        const float v_sc = (v_max > 0.0f) ? (v_max * (1.0f / 448.0f)) : 1.0f;
+        const float k_inv = (k_max > 0.0f) ? (448.0f / k_max) : 1.0f;
+        const float v_inv = (v_max > 0.0f) ? (448.0f / v_max) : 1.0f;
+        const size_t sc_off = (size_t(slot) * cap + pos) * nkv + h;
+        const size_t kv_off = sc_off * hd + d;
+        k_cache_fp8[kv_off] = tts_f32_to_e4m3(out_v * k_inv);
+        v_cache_fp8[kv_off] = tts_f32_to_e4m3(vv * v_inv);
+        if (d == 0) {
+            k_scales[sc_off] = k_sc;
+            v_scales[sc_off] = v_sc;
+        }
+    } else {
+        q_out[(size_t(m) * nq + h) * hd + d] = __float2bfloat16_rn(out_v);
+    }
+}
+
 // ------------------------------------------------------------------------------------------------ Tower runner
 
 struct TowerProfile {
@@ -209,9 +284,18 @@ struct TowerRunner {
     int cap = 4096;
     int max_chunk = 128;
 
-    // 13 per-layer KV caches: [0..3] shared, [4..12] residual; each [max_slots, cap, 2, 256] BF16
+    // 13 per-layer KV caches: [0..3] shared, [4..12] residual; BF16 (Ref) or FP8 E4M3 + scales (Native)
+    bool use_fp8_kv = false;
+    int max_split_M = 16;
     std::vector<bf16*> k_caches;
     std::vector<bf16*> v_caches;
+    std::vector<uint8_t*> k_caches_fp8;
+    std::vector<uint8_t*> v_caches_fp8;
+    std::vector<float*> k_scales;
+    std::vector<float*> v_scales;
+    float* d_attn_part_o = nullptr;
+    float* d_attn_part_m = nullptr;
+    float* d_attn_part_l = nullptr;
 
     // Scratch buffers
     float* d_unseen = nullptr;      // [max_chunk, H]
@@ -265,7 +349,15 @@ struct TowerRunner {
         auto freeh = [](auto*& p) { if (p) { cudaFreeHost(p); p = nullptr; } };
         for (auto*& p : k_caches) freep(p);
         for (auto*& p : v_caches) freep(p);
+        for (auto*& p : k_caches_fp8) freep(p);
+        for (auto*& p : v_caches_fp8) freep(p);
+        for (auto*& p : k_scales) freep(p);
+        for (auto*& p : v_scales) freep(p);
         k_caches.clear(); v_caches.clear();
+        k_caches_fp8.clear(); v_caches_fp8.clear();
+        k_scales.clear(); v_scales.clear();
+        freep(d_attn_part_o); freep(d_attn_part_m); freep(d_attn_part_l);
+        use_fp8_kv = false;
         freep(d_unseen); freep(d_hid_a); freep(d_hid_b); freep(d_eh_cat);
         freep(d_res_f32); freep(d_res_delta); freep(d_ref_x_f32); freep(d_ref_y_f32); freep(d_norm); freep(d_wqkv); freep(d_q_ready);
         freep(d_attn_out); freep(d_ffn_1); freep(d_ffn_3); freep(d_head_logits);
@@ -297,16 +389,37 @@ struct TowerRunner {
 
         const auto& c = W->cfg;
         const int n_tot = c.tower_shared + c.tower_res;
+        use_fp8_kv = (W->mode == WeightMode::Native && c.tower_head_dim == 256 && c.tower_heads == c.tower_kv_heads * 8);
         k_caches.assign(size_t(n_tot), nullptr);
         v_caches.assign(size_t(n_tot), nullptr);
+        k_caches_fp8.assign(size_t(n_tot), nullptr);
+        v_caches_fp8.assign(size_t(n_tot), nullptr);
+        k_scales.assign(size_t(n_tot), nullptr);
+        v_scales.assign(size_t(n_tot), nullptr);
         state_bytes = 0;
-        const size_t kv_b = size_t(max_slots) * cap * c.tower_kv_heads * c.tower_head_dim * sizeof(bf16);
-        for (int i = 0; i < n_tot; ++i) {
-            TTS_CK(cudaMalloc(&k_caches[size_t(i)], kv_b));
-            TTS_CK(cudaMalloc(&v_caches[size_t(i)], kv_b));
-            TTS_CK(cudaMemset(k_caches[size_t(i)], 0, kv_b));
-            TTS_CK(cudaMemset(v_caches[size_t(i)], 0, kv_b));
-            state_bytes += 2 * kv_b;
+        if (use_fp8_kv) {
+            const size_t kv_b = size_t(max_slots) * cap * c.tower_kv_heads * c.tower_head_dim * sizeof(uint8_t);
+            const size_t sc_b = size_t(max_slots) * cap * c.tower_kv_heads * sizeof(float);
+            for (int i = 0; i < n_tot; ++i) {
+                TTS_CK(cudaMalloc(&k_caches_fp8[size_t(i)], kv_b));
+                TTS_CK(cudaMalloc(&v_caches_fp8[size_t(i)], kv_b));
+                TTS_CK(cudaMalloc(&k_scales[size_t(i)], sc_b));
+                TTS_CK(cudaMalloc(&v_scales[size_t(i)], sc_b));
+                TTS_CK(cudaMemset(k_caches_fp8[size_t(i)], 0, kv_b));
+                TTS_CK(cudaMemset(v_caches_fp8[size_t(i)], 0, kv_b));
+                TTS_CK(cudaMemset(k_scales[size_t(i)], 0, sc_b));
+                TTS_CK(cudaMemset(v_scales[size_t(i)], 0, sc_b));
+                state_bytes += 2 * (kv_b + sc_b);
+            }
+        } else {
+            const size_t kv_b = size_t(max_slots) * cap * c.tower_kv_heads * c.tower_head_dim * sizeof(bf16);
+            for (int i = 0; i < n_tot; ++i) {
+                TTS_CK(cudaMalloc(&k_caches[size_t(i)], kv_b));
+                TTS_CK(cudaMalloc(&v_caches[size_t(i)], kv_b));
+                TTS_CK(cudaMemset(k_caches[size_t(i)], 0, kv_b));
+                TTS_CK(cudaMemset(v_caches[size_t(i)], 0, kv_b));
+                state_bytes += 2 * kv_b;
+            }
         }
 
         const int H = c.hidden_size;
@@ -339,6 +452,13 @@ struct TowerRunner {
         alloc_d(d_frames, size_t(max_chunk) * c.row_width());
         alloc_d(d_slots, size_t(max_chunk));
         alloc_d(d_pos, size_t(max_chunk));
+        max_split_M = std::min(max_chunk, std::max(16, max_slots));
+        if (use_fp8_kv) {
+            const size_t split_slots = size_t(max_split_M) * size_t(c.tower_heads) * 8;
+            alloc_d(d_attn_part_o, split_slots * 256);
+            alloc_d(d_attn_part_m, split_slots);
+            alloc_d(d_attn_part_l, split_slots);
+        }
 
         TTS_CK(cudaHostAlloc(&h_slots, size_t(max_chunk) * sizeof(int32_t), cudaHostAllocDefault));
         TTS_CK(cudaHostAlloc(&h_pos, size_t(max_chunk) * sizeof(int32_t), cudaHostAllocDefault));
@@ -429,17 +549,42 @@ struct TowerRunner {
         proj_bf16(d_norm, TW.wqkv, TW.wqkv_nat, d_wqkv, M, wqkv_dim, H, stream);
 
         dim3 qk_grid(M, c.tower_heads + c.tower_kv_heads);
-        k_tower_qk_norm_rope_kv<<<qk_grid, 256, 0, stream>>>(
-            d_wqkv, TW.q_norm, TW.k_norm, d_q_ready,
-            k_caches[size_t(kv_idx)], v_caches[size_t(kv_idx)],
-            dev_slots, dev_pos, M, c.tower_heads, c.tower_kv_heads, c.tower_head_dim,
-            c.tower_rotary_dim, c.tower_norm_eps, c.tower_rope_base, cap);
+        if (use_fp8_kv) {
+            k_tower_qk_norm_rope_kv_fp8<<<qk_grid, 256, 0, stream>>>(
+                d_wqkv, TW.q_norm, TW.k_norm, d_q_ready,
+                k_caches_fp8[size_t(kv_idx)], v_caches_fp8[size_t(kv_idx)],
+                k_scales[size_t(kv_idx)], v_scales[size_t(kv_idx)],
+                dev_slots, dev_pos, M, c.tower_heads, c.tower_kv_heads, c.tower_head_dim,
+                c.tower_rotary_dim, c.tower_norm_eps, c.tower_rope_base, cap);
+            if (M <= 8 && M <= max_split_M) {
+                const int n_splits = (M <= 4) ? 8 : 4;
+                k_gqa_flash_fp8_split<<<dim3(M, c.tower_kv_heads, n_splits), 256, 0, stream>>>(
+                    d_q_ready, k_caches_fp8[size_t(kv_idx)], v_caches_fp8[size_t(kv_idx)],
+                    k_scales[size_t(kv_idx)], v_scales[size_t(kv_idx)],
+                    d_attn_part_o, d_attn_part_m, d_attn_part_l,
+                    dev_slots, dev_pos, M, c.tower_heads, c.tower_kv_heads, cap, n_splits);
+                k_gqa_flash_combine_gated<<<dim3(M, c.tower_heads), 256, 0, stream>>>(
+                    d_attn_part_o, d_attn_part_m, d_attn_part_l, d_wqkv, d_attn_out,
+                    M, c.tower_heads, n_splits, false, wqkv_dim, qw);
+            } else {
+                k_gqa_flash_fp8_single<<<dim3(M, c.tower_kv_heads), 256, 0, stream>>>(
+                    d_q_ready, d_wqkv, k_caches_fp8[size_t(kv_idx)], v_caches_fp8[size_t(kv_idx)],
+                    k_scales[size_t(kv_idx)], v_scales[size_t(kv_idx)], d_attn_out,
+                    dev_slots, dev_pos, M, c.tower_heads, c.tower_kv_heads, cap, false, wqkv_dim, qw);
+            }
+        } else {
+            k_tower_qk_norm_rope_kv<<<qk_grid, 256, 0, stream>>>(
+                d_wqkv, TW.q_norm, TW.k_norm, d_q_ready,
+                k_caches[size_t(kv_idx)], v_caches[size_t(kv_idx)],
+                dev_slots, dev_pos, M, c.tower_heads, c.tower_kv_heads, c.tower_head_dim,
+                c.tower_rotary_dim, c.tower_norm_eps, c.tower_rope_base, cap);
 
-        dim3 attn_grid(M, c.tower_heads);
-        k_gqa_attn_gated<<<attn_grid, 256, 0, stream>>>(
-            d_q_ready, d_wqkv, k_caches[size_t(kv_idx)], v_caches[size_t(kv_idx)], d_attn_out,
-            dev_slots, dev_pos, M, c.tower_heads, c.tower_kv_heads, c.tower_head_dim, cap,
-            false, wqkv_dim, qw);
+            dim3 attn_grid(M, c.tower_heads);
+            k_gqa_attn_gated<<<attn_grid, 256, 0, stream>>>(
+                d_q_ready, d_wqkv, k_caches[size_t(kv_idx)], v_caches[size_t(kv_idx)], d_attn_out,
+                dev_slots, dev_pos, M, c.tower_heads, c.tower_kv_heads, c.tower_head_dim, cap,
+                false, wqkv_dim, qw);
+        }
 
         // wo accumulates into FP32 residual
         proj_f32(d_attn_out, TW.wo, TW.wo_nat, d_res_f32, M, H, qw, true, stream);

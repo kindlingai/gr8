@@ -109,27 +109,47 @@ struct PrefixCacheEntry {
     int kv_cap = 0;
     uint64_t lru_tick = 0;
 
-    std::vector<__nv_bfloat16*> bb_k; // [n_bb_attn], each [kv_cap, bb_kvw]
+    bool fp8_kv = false;
+    std::vector<__nv_bfloat16*> bb_k; // [n_bb_attn], each [kv_cap, bb_kvw] when !fp8_kv
     std::vector<__nv_bfloat16*> bb_v; // [n_bb_attn]
+    std::vector<uint8_t*> bb_k_fp8;   // [n_bb_attn], each [kv_cap, bb_kvw] when fp8_kv
+    std::vector<uint8_t*> bb_v_fp8;   // [n_bb_attn]
+    std::vector<float*> bb_ks;        // [n_bb_attn], each [kv_cap, num_kv_heads]
+    std::vector<float*> bb_vs;        // [n_bb_attn]
     std::vector<float*> gdn_S;        // [n_gdn], each [gdn_vh * gdn_kd * gdn_vd]
     std::vector<float*> gdn_conv;     // [n_gdn], each [gdn_conv * qkv_dim] (4-slot ring)
-    std::vector<__nv_bfloat16*> tw_k; // [n_tw], each [kv_cap, tw_kvw]
+    std::vector<__nv_bfloat16*> tw_k; // [n_tw], each [kv_cap, tw_kvw] when !fp8_kv
     std::vector<__nv_bfloat16*> tw_v; // [n_tw]
+    std::vector<uint8_t*> tw_k_fp8;   // [n_tw], each [kv_cap, tw_kvw] when fp8_kv
+    std::vector<uint8_t*> tw_v_fp8;   // [n_tw]
+    std::vector<float*> tw_ks;        // [n_tw], each [kv_cap, tower_kv_heads]
+    std::vector<float*> tw_vs;        // [n_tw]
     __nv_bfloat16* last_hid = nullptr; // [H]
 
     void release() {
         auto freep = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
         for (auto*& p : bb_k) freep(p);
         for (auto*& p : bb_v) freep(p);
+        for (auto*& p : bb_k_fp8) freep(p);
+        for (auto*& p : bb_v_fp8) freep(p);
+        for (auto*& p : bb_ks) freep(p);
+        for (auto*& p : bb_vs) freep(p);
         for (auto*& p : gdn_S) freep(p);
         for (auto*& p : gdn_conv) freep(p);
         for (auto*& p : tw_k) freep(p);
         for (auto*& p : tw_v) freep(p);
+        for (auto*& p : tw_k_fp8) freep(p);
+        for (auto*& p : tw_v_fp8) freep(p);
+        for (auto*& p : tw_ks) freep(p);
+        for (auto*& p : tw_vs) freep(p);
         bb_k.clear(); bb_v.clear();
+        bb_k_fp8.clear(); bb_v_fp8.clear(); bb_ks.clear(); bb_vs.clear();
         gdn_S.clear(); gdn_conv.clear();
         tw_k.clear(); tw_v.clear();
+        tw_k_fp8.clear(); tw_v_fp8.clear(); tw_ks.clear(); tw_vs.clear();
         freep(last_hid);
         valid = false;
+        fp8_kv = false;
         prefix_len = 0;
         kv_cap = 0;
     }
@@ -183,7 +203,7 @@ struct TtsPrefixCache {
         return std::min(c, max_cap);
     }
 
-    void ensure_entry_alloc(PrefixCacheEntry& e, int need_len, int max_cap) {
+    void ensure_entry_alloc(PrefixCacheEntry& e, int need_len, int max_cap, bool use_fp8) {
         const size_t n_att = bb_attn_layers.size();
         const size_t n_gdn = gdn_layers.size();
         const size_t n_tw = static_cast<size_t>(n_tw_layers);
@@ -191,7 +211,11 @@ struct TtsPrefixCache {
         const size_t s_bytes = size_t(cfg.gdn_vh) * cfg.gdn_kd * cfg.gdn_vd * sizeof(float);
         const size_t cv_bytes = size_t(cfg.gdn_conv) * qkv_dim * sizeof(float);
 
+        if (e.last_hid && e.fp8_kv != use_fp8) {
+            e.release();
+        }
         if (!e.last_hid) {
+            e.fp8_kv = use_fp8;
             TTS_CK(cudaMalloc(&e.last_hid, size_t(cfg.hidden_size) * sizeof(__nv_bfloat16)));
             e.gdn_S.assign(n_gdn, nullptr);
             e.gdn_conv.assign(n_gdn, nullptr);
@@ -199,27 +223,59 @@ struct TtsPrefixCache {
                 TTS_CK(cudaMalloc(&e.gdn_S[i], s_bytes));
                 TTS_CK(cudaMalloc(&e.gdn_conv[i], cv_bytes));
             }
-            e.bb_k.assign(n_att, nullptr);
-            e.bb_v.assign(n_att, nullptr);
-            e.tw_k.assign(n_tw, nullptr);
-            e.tw_v.assign(n_tw, nullptr);
+            if (use_fp8) {
+                e.bb_k_fp8.assign(n_att, nullptr); e.bb_v_fp8.assign(n_att, nullptr);
+                e.bb_ks.assign(n_att, nullptr); e.bb_vs.assign(n_att, nullptr);
+                e.tw_k_fp8.assign(n_tw, nullptr); e.tw_v_fp8.assign(n_tw, nullptr);
+                e.tw_ks.assign(n_tw, nullptr); e.tw_vs.assign(n_tw, nullptr);
+            } else {
+                e.bb_k.assign(n_att, nullptr); e.bb_v.assign(n_att, nullptr);
+                e.tw_k.assign(n_tw, nullptr); e.tw_v.assign(n_tw, nullptr);
+            }
         }
 
         if (e.kv_cap < need_len) {
             const int new_cap = next_kv_cap(need_len, max_cap);
-            const size_t bb_kv_b = size_t(new_cap) * cfg.num_kv_heads * cfg.head_dim * sizeof(__nv_bfloat16);
-            const size_t tw_kv_b = size_t(new_cap) * cfg.tower_kv_heads * cfg.tower_head_dim * sizeof(__nv_bfloat16);
-            for (size_t i = 0; i < n_att; ++i) {
-                if (e.bb_k[i]) cudaFree(e.bb_k[i]);
-                if (e.bb_v[i]) cudaFree(e.bb_v[i]);
-                TTS_CK(cudaMalloc(&e.bb_k[i], bb_kv_b));
-                TTS_CK(cudaMalloc(&e.bb_v[i], bb_kv_b));
-            }
-            for (size_t i = 0; i < n_tw; ++i) {
-                if (e.tw_k[i]) cudaFree(e.tw_k[i]);
-                if (e.tw_v[i]) cudaFree(e.tw_v[i]);
-                TTS_CK(cudaMalloc(&e.tw_k[i], tw_kv_b));
-                TTS_CK(cudaMalloc(&e.tw_v[i], tw_kv_b));
+            if (use_fp8) {
+                const size_t bb_kv_b = size_t(new_cap) * cfg.num_kv_heads * cfg.head_dim * sizeof(uint8_t);
+                const size_t bb_sc_b = size_t(new_cap) * cfg.num_kv_heads * sizeof(float);
+                const size_t tw_kv_b = size_t(new_cap) * cfg.tower_kv_heads * cfg.tower_head_dim * sizeof(uint8_t);
+                const size_t tw_sc_b = size_t(new_cap) * cfg.tower_kv_heads * sizeof(float);
+                for (size_t i = 0; i < n_att; ++i) {
+                    if (e.bb_k_fp8[i]) cudaFree(e.bb_k_fp8[i]);
+                    if (e.bb_v_fp8[i]) cudaFree(e.bb_v_fp8[i]);
+                    if (e.bb_ks[i]) cudaFree(e.bb_ks[i]);
+                    if (e.bb_vs[i]) cudaFree(e.bb_vs[i]);
+                    TTS_CK(cudaMalloc(&e.bb_k_fp8[i], bb_kv_b));
+                    TTS_CK(cudaMalloc(&e.bb_v_fp8[i], bb_kv_b));
+                    TTS_CK(cudaMalloc(&e.bb_ks[i], bb_sc_b));
+                    TTS_CK(cudaMalloc(&e.bb_vs[i], bb_sc_b));
+                }
+                for (size_t i = 0; i < n_tw; ++i) {
+                    if (e.tw_k_fp8[i]) cudaFree(e.tw_k_fp8[i]);
+                    if (e.tw_v_fp8[i]) cudaFree(e.tw_v_fp8[i]);
+                    if (e.tw_ks[i]) cudaFree(e.tw_ks[i]);
+                    if (e.tw_vs[i]) cudaFree(e.tw_vs[i]);
+                    TTS_CK(cudaMalloc(&e.tw_k_fp8[i], tw_kv_b));
+                    TTS_CK(cudaMalloc(&e.tw_v_fp8[i], tw_kv_b));
+                    TTS_CK(cudaMalloc(&e.tw_ks[i], tw_sc_b));
+                    TTS_CK(cudaMalloc(&e.tw_vs[i], tw_sc_b));
+                }
+            } else {
+                const size_t bb_kv_b = size_t(new_cap) * cfg.num_kv_heads * cfg.head_dim * sizeof(__nv_bfloat16);
+                const size_t tw_kv_b = size_t(new_cap) * cfg.tower_kv_heads * cfg.tower_head_dim * sizeof(__nv_bfloat16);
+                for (size_t i = 0; i < n_att; ++i) {
+                    if (e.bb_k[i]) cudaFree(e.bb_k[i]);
+                    if (e.bb_v[i]) cudaFree(e.bb_v[i]);
+                    TTS_CK(cudaMalloc(&e.bb_k[i], bb_kv_b));
+                    TTS_CK(cudaMalloc(&e.bb_v[i], bb_kv_b));
+                }
+                for (size_t i = 0; i < n_tw; ++i) {
+                    if (e.tw_k[i]) cudaFree(e.tw_k[i]);
+                    if (e.tw_v[i]) cudaFree(e.tw_v[i]);
+                    TTS_CK(cudaMalloc(&e.tw_k[i], tw_kv_b));
+                    TTS_CK(cudaMalloc(&e.tw_v[i], tw_kv_b));
+                }
             }
             e.kv_cap = new_cap;
         }
@@ -296,17 +352,26 @@ struct TtsPrefixCache {
         const int P = e.prefix_len;
         const size_t bb_kvw = size_t(cfg.num_kv_heads) * cfg.head_dim;
         const size_t tw_kvw = size_t(cfg.tower_kv_heads) * cfg.tower_head_dim;
-        const size_t bb_kv_b = size_t(P) * bb_kvw * sizeof(__nv_bfloat16);
-        const size_t tw_kv_b = size_t(std::max(0, P - 1)) * tw_kvw * sizeof(__nv_bfloat16);
+        const int tw_P = std::max(0, P - 1);
         const int qkv_dim = (2 * cfg.gdn_kh + cfg.gdn_vh) * cfg.gdn_kd;
         const size_t s_elems = size_t(cfg.gdn_vh) * cfg.gdn_kd * cfg.gdn_vd;
         const size_t cv_elems = size_t(cfg.gdn_conv) * qkv_dim;
 
         for (size_t i = 0; i < bb_attn_layers.size(); ++i) {
             const int l = bb_attn_layers[i];
-            const size_t off = size_t(slot) * bb.cap * bb_kvw;
-            TTS_CK(cudaMemcpyAsync(bb.k_caches[size_t(l)] + off, e.bb_k[i], bb_kv_b, cudaMemcpyDeviceToDevice, stream));
-            TTS_CK(cudaMemcpyAsync(bb.v_caches[size_t(l)] + off, e.bb_v[i], bb_kv_b, cudaMemcpyDeviceToDevice, stream));
+            if (bb.use_fp8_kv) {
+                const size_t off = size_t(slot) * bb.cap * bb_kvw;
+                const size_t soff = size_t(slot) * bb.cap * cfg.num_kv_heads;
+                TTS_CK(cudaMemcpyAsync(bb.k_caches_fp8[size_t(l)] + off, e.bb_k_fp8[i], size_t(P) * bb_kvw, cudaMemcpyDeviceToDevice, stream));
+                TTS_CK(cudaMemcpyAsync(bb.v_caches_fp8[size_t(l)] + off, e.bb_v_fp8[i], size_t(P) * bb_kvw, cudaMemcpyDeviceToDevice, stream));
+                TTS_CK(cudaMemcpyAsync(bb.k_scales[size_t(l)] + soff, e.bb_ks[i], size_t(P) * cfg.num_kv_heads * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+                TTS_CK(cudaMemcpyAsync(bb.v_scales[size_t(l)] + soff, e.bb_vs[i], size_t(P) * cfg.num_kv_heads * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+            } else {
+                const size_t off = size_t(slot) * bb.cap * bb_kvw;
+                const size_t bb_kv_b = size_t(P) * bb_kvw * sizeof(__nv_bfloat16);
+                TTS_CK(cudaMemcpyAsync(bb.k_caches[size_t(l)] + off, e.bb_k[i], bb_kv_b, cudaMemcpyDeviceToDevice, stream));
+                TTS_CK(cudaMemcpyAsync(bb.v_caches[size_t(l)] + off, e.bb_v[i], bb_kv_b, cudaMemcpyDeviceToDevice, stream));
+            }
         }
         for (size_t i = 0; i < gdn_layers.size(); ++i) {
             const int l = gdn_layers[i];
@@ -315,13 +380,21 @@ struct TtsPrefixCache {
             TTS_CK(cudaMemcpyAsync(bb.gdn_conv[size_t(l)] + size_t(slot) * cv_elems, e.gdn_conv[i],
                                    cv_elems * sizeof(float), cudaMemcpyDeviceToDevice, stream));
         }
-        if (tw_kv_b > 0) {
+        if (tw_P > 0) {
             for (int i = 0; i < n_tw_layers; ++i) {
-                const size_t off = size_t(slot) * tower.cap * tw_kvw;
-                TTS_CK(cudaMemcpyAsync(tower.k_caches[size_t(i)] + off, e.tw_k[size_t(i)], tw_kv_b,
-                                       cudaMemcpyDeviceToDevice, stream));
-                TTS_CK(cudaMemcpyAsync(tower.v_caches[size_t(i)] + off, e.tw_v[size_t(i)], tw_kv_b,
-                                       cudaMemcpyDeviceToDevice, stream));
+                if (tower.use_fp8_kv) {
+                    const size_t off = size_t(slot) * tower.cap * tw_kvw;
+                    const size_t soff = size_t(slot) * tower.cap * cfg.tower_kv_heads;
+                    TTS_CK(cudaMemcpyAsync(tower.k_caches_fp8[size_t(i)] + off, e.tw_k_fp8[size_t(i)], size_t(tw_P) * tw_kvw, cudaMemcpyDeviceToDevice, stream));
+                    TTS_CK(cudaMemcpyAsync(tower.v_caches_fp8[size_t(i)] + off, e.tw_v_fp8[size_t(i)], size_t(tw_P) * tw_kvw, cudaMemcpyDeviceToDevice, stream));
+                    TTS_CK(cudaMemcpyAsync(tower.k_scales[size_t(i)] + soff, e.tw_ks[size_t(i)], size_t(tw_P) * cfg.tower_kv_heads * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+                    TTS_CK(cudaMemcpyAsync(tower.v_scales[size_t(i)] + soff, e.tw_vs[size_t(i)], size_t(tw_P) * cfg.tower_kv_heads * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+                } else {
+                    const size_t off = size_t(slot) * tower.cap * tw_kvw;
+                    const size_t tw_kv_b = size_t(tw_P) * tw_kvw * sizeof(__nv_bfloat16);
+                    TTS_CK(cudaMemcpyAsync(tower.k_caches[size_t(i)] + off, e.tw_k[size_t(i)], tw_kv_b, cudaMemcpyDeviceToDevice, stream));
+                    TTS_CK(cudaMemcpyAsync(tower.v_caches[size_t(i)] + off, e.tw_v[size_t(i)], tw_kv_b, cudaMemcpyDeviceToDevice, stream));
+                }
             }
         }
         TTS_CK(cudaMemcpyAsync(d_last_hid_out, e.last_hid,
@@ -359,21 +432,30 @@ struct TtsPrefixCache {
         }
 
         auto& e = entries[victim];
-        ensure_entry_alloc(e, P, bb.cap);
+        ensure_entry_alloc(e, P, bb.cap, bb.use_fp8_kv);
 
         const size_t bb_kvw = size_t(cfg.num_kv_heads) * cfg.head_dim;
         const size_t tw_kvw = size_t(cfg.tower_kv_heads) * cfg.tower_head_dim;
-        const size_t bb_kv_b = size_t(P) * bb_kvw * sizeof(__nv_bfloat16);
-        const size_t tw_kv_b = size_t(std::max(0, P - 1)) * tw_kvw * sizeof(__nv_bfloat16);
+        const int tw_P = std::max(0, P - 1);
         const int qkv_dim = (2 * cfg.gdn_kh + cfg.gdn_vh) * cfg.gdn_kd;
         const size_t s_elems = size_t(cfg.gdn_vh) * cfg.gdn_kd * cfg.gdn_vd;
         const size_t cv_elems = size_t(cfg.gdn_conv) * qkv_dim;
 
         for (size_t i = 0; i < bb_attn_layers.size(); ++i) {
             const int l = bb_attn_layers[i];
-            const size_t off = size_t(slot) * bb.cap * bb_kvw;
-            TTS_CK(cudaMemcpyAsync(e.bb_k[i], bb.k_caches[size_t(l)] + off, bb_kv_b, cudaMemcpyDeviceToDevice, stream));
-            TTS_CK(cudaMemcpyAsync(e.bb_v[i], bb.v_caches[size_t(l)] + off, bb_kv_b, cudaMemcpyDeviceToDevice, stream));
+            if (bb.use_fp8_kv) {
+                const size_t off = size_t(slot) * bb.cap * bb_kvw;
+                const size_t soff = size_t(slot) * bb.cap * cfg.num_kv_heads;
+                TTS_CK(cudaMemcpyAsync(e.bb_k_fp8[i], bb.k_caches_fp8[size_t(l)] + off, size_t(P) * bb_kvw, cudaMemcpyDeviceToDevice, stream));
+                TTS_CK(cudaMemcpyAsync(e.bb_v_fp8[i], bb.v_caches_fp8[size_t(l)] + off, size_t(P) * bb_kvw, cudaMemcpyDeviceToDevice, stream));
+                TTS_CK(cudaMemcpyAsync(e.bb_ks[i], bb.k_scales[size_t(l)] + soff, size_t(P) * cfg.num_kv_heads * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+                TTS_CK(cudaMemcpyAsync(e.bb_vs[i], bb.v_scales[size_t(l)] + soff, size_t(P) * cfg.num_kv_heads * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+            } else {
+                const size_t off = size_t(slot) * bb.cap * bb_kvw;
+                const size_t bb_kv_b = size_t(P) * bb_kvw * sizeof(__nv_bfloat16);
+                TTS_CK(cudaMemcpyAsync(e.bb_k[i], bb.k_caches[size_t(l)] + off, bb_kv_b, cudaMemcpyDeviceToDevice, stream));
+                TTS_CK(cudaMemcpyAsync(e.bb_v[i], bb.v_caches[size_t(l)] + off, bb_kv_b, cudaMemcpyDeviceToDevice, stream));
+            }
         }
         for (size_t i = 0; i < gdn_layers.size(); ++i) {
             const int l = gdn_layers[i];
@@ -382,13 +464,21 @@ struct TtsPrefixCache {
             TTS_CK(cudaMemcpyAsync(e.gdn_conv[i], bb.gdn_conv[size_t(l)] + size_t(slot) * cv_elems,
                                    cv_elems * sizeof(float), cudaMemcpyDeviceToDevice, stream));
         }
-        if (tw_kv_b > 0) {
+        if (tw_P > 0) {
             for (int i = 0; i < n_tw_layers; ++i) {
-                const size_t off = size_t(slot) * tower.cap * tw_kvw;
-                TTS_CK(cudaMemcpyAsync(e.tw_k[size_t(i)], tower.k_caches[size_t(i)] + off, tw_kv_b,
-                                       cudaMemcpyDeviceToDevice, stream));
-                TTS_CK(cudaMemcpyAsync(e.tw_v[size_t(i)], tower.v_caches[size_t(i)] + off, tw_kv_b,
-                                       cudaMemcpyDeviceToDevice, stream));
+                if (tower.use_fp8_kv) {
+                    const size_t off = size_t(slot) * tower.cap * tw_kvw;
+                    const size_t soff = size_t(slot) * tower.cap * cfg.tower_kv_heads;
+                    TTS_CK(cudaMemcpyAsync(e.tw_k_fp8[size_t(i)], tower.k_caches_fp8[size_t(i)] + off, size_t(tw_P) * tw_kvw, cudaMemcpyDeviceToDevice, stream));
+                    TTS_CK(cudaMemcpyAsync(e.tw_v_fp8[size_t(i)], tower.v_caches_fp8[size_t(i)] + off, size_t(tw_P) * tw_kvw, cudaMemcpyDeviceToDevice, stream));
+                    TTS_CK(cudaMemcpyAsync(e.tw_ks[size_t(i)], tower.k_scales[size_t(i)] + soff, size_t(tw_P) * cfg.tower_kv_heads * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+                    TTS_CK(cudaMemcpyAsync(e.tw_vs[size_t(i)], tower.v_scales[size_t(i)] + soff, size_t(tw_P) * cfg.tower_kv_heads * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+                } else {
+                    const size_t off = size_t(slot) * tower.cap * tw_kvw;
+                    const size_t tw_kv_b = size_t(tw_P) * tw_kvw * sizeof(__nv_bfloat16);
+                    TTS_CK(cudaMemcpyAsync(e.tw_k[size_t(i)], tower.k_caches[size_t(i)] + off, tw_kv_b, cudaMemcpyDeviceToDevice, stream));
+                    TTS_CK(cudaMemcpyAsync(e.tw_v[size_t(i)], tower.v_caches[size_t(i)] + off, tw_kv_b, cudaMemcpyDeviceToDevice, stream));
+                }
             }
         }
         TTS_CK(cudaMemcpyAsync(e.last_hid, d_last_hid_in,
