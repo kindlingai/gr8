@@ -2,9 +2,9 @@
 //
 // Architecture (fish-speech @ 0f8a12e8, modded_dac_vq.yaml, exlr8-codec-v1 safetensors):
 //   - Sample rate: 44.1 kHz, hop 512 x quantizer factor 4 = 2048 samples/frame (21.533 Hz), zero lookahead.
-//   - Decoder (W16A32 deterministic warp-tiled GEMMs on bandwidth-bound stages post_module/upsample/dec_in/b0.trans
-//     + fused single-pass channels-last Snake+Conv1d(k=7) & in-place residual add in IEEE fp32 on b0.res..b3, preserving
-//     streaming strides 1,1,2,4 within <= 1 LSB of s16; optional all-fp16 GEMM mode via init(..., fp32_decoder=false)):
+//   - Decoder (zero-cuBLAS deterministic pipeline: W16A32 warp-tiled GEMMs on post_module/upsample/dec_in/b0.trans
+//     + zero-im2col implicit-GEMM fixed-K TensorCore FP16->FP32 conv7+Snake1 / conv1+res / transconv on b0.res..b3
+//     + coalesced SMEM-tiled fp32 final conv, preserving streaming strides 1,1,2,4 bit-exact / <= 1 LSB of s16):
 //       10-codebook projected table sum -> 8-layer causal window-128 transformer (post_module, bf16-rounded RoPE)
 //       -> 2x [CausalTransConv1d(k=2,s=2) + ConvNeXtBlock(dwconv k=7, LN eps=1e-6, exact GELU, gamma)]
 //       -> CausalConv1d(k=7, 1024->1536)
@@ -840,7 +840,7 @@ __global__ void __launch_bounds__(256) k_w16a32_gemm(
 
     const __half* brow = B + size_t(n) * size_t(K);
     for (int k = lane * 8; k < K; k += 256) {
-        const float4 bw = *reinterpret_cast<const float4*>(brow + k);
+        const float4 bw = __ldcs(reinterpret_cast<const float4*>(brow + k));
         const __half2* h2 = reinterpret_cast<const __half2*>(&bw);
         const float2 w01 = __half22float2(h2[0]);
         const float2 w23 = __half22float2(h2[1]);
@@ -886,8 +886,336 @@ inline void launch_w16a32_gemm(const float* A, const __half* B, float* C, int R,
         k_w16a32_gemm<2><<<dim3(gx, 1), 256, 0, s>>>(A, B, C, R, N, K);
     } else if (R <= 4) {
         k_w16a32_gemm<4><<<dim3(gx, 1), 256, 0, s>>>(A, B, C, R, N, K);
+    } else if (R <= 8) {
+        k_w16a32_gemm<8><<<dim3(gx, 1), 256, 0, s>>>(A, B, C, R, N, K);
     } else {
-        k_w16a32_gemm<8><<<dim3(gx, (R + 7) / 8), 256, 0, s>>>(A, B, C, R, N, K);
+        k_w16a32_gemm<16><<<dim3(gx, (R + 15) / 16), 256, 0, s>>>(A, B, C, R, N, K);
+    }
+}
+
+__device__ __forceinline__ void codec_mma_f16_m16n8k16(
+    float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+    (void)d; (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;
+#endif
+}
+
+// Prepend exact FP32 causal conv context [pad, C] + Snake0(x) -> pad_f16[M, T + pad, C] (half bandwidth!),
+// and when ctx_tail_f32 != nullptr, save exact FP32 last `pad` frames (t >= T) into ctx_tail_f32[M, pad, C].
+__global__ void __launch_bounds__(256) k_conv_prepend_ctx_f16(
+    const float* __restrict__ x,
+    const float* __restrict__ snake_alpha,
+    const float* __restrict__ slot_ctx_arena,
+    const int* __restrict__ d_slots,
+    size_t slot_stride_elems,
+    size_t ctx_off,
+    __half* __restrict__ pad_f16,
+    float* __restrict__ ctx_tail_f32,
+    int M, int T, int pad, int C) {
+    const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t Tpad = size_t(T + pad);
+    const size_t total = size_t(M) * Tpad * size_t(C);
+    if (idx >= total) return;
+
+    const size_t c = idx % size_t(C);
+    const size_t rem = idx / size_t(C);
+    const size_t t = rem % Tpad;
+    const int m = static_cast<int>(rem / Tpad);
+
+    float v = 0.0f;
+    if (t < size_t(pad)) {
+        if (slot_ctx_arena) {
+            const int slot = d_slots[m];
+            v = slot_ctx_arena[size_t(slot) * slot_stride_elems + ctx_off + t * size_t(C) + c];
+        }
+    } else {
+        v = x[(size_t(m) * size_t(T) + (t - size_t(pad))) * size_t(C) + c];
+        if (snake_alpha) {
+            const float a = snake_alpha[c];
+            const float s = sinf(a * v);
+            v = v + (s * s) / (a + 1e-9f);
+        }
+    }
+    pad_f16[idx] = __float2half_rn(v);
+    if (ctx_tail_f32 && t >= size_t(T)) {
+        ctx_tail_f32[(size_t(m) * size_t(pad) + (t - size_t(T))) * size_t(C) + c] = v;
+    }
+}
+
+// Copy exact FP32 tail ctx_tail_f32[M, pad, C] -> slot_ctx_arena[d_slots[m], ctx_off ..] (race-free even when T < pad).
+__global__ void __launch_bounds__(256) k_conv_save_ctx_tail(
+    const float* __restrict__ ctx_tail_f32,
+    float* __restrict__ slot_ctx_arena,
+    const int* __restrict__ d_slots,
+    size_t slot_stride_elems,
+    size_t ctx_off,
+    int M, int pad, int C) {
+    const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t total = size_t(M) * size_t(pad) * size_t(C);
+    if (idx >= total) return;
+    const size_t c = idx % size_t(C);
+    const size_t rem = idx / size_t(C);
+    const size_t p = rem % size_t(pad);
+    const int m = static_cast<int>(rem / size_t(pad));
+    const int slot = d_slots[m];
+    slot_ctx_arena[size_t(slot) * slot_stride_elems + ctx_off + p * size_t(C) + c] = ctx_tail_f32[idx];
+}
+
+// Zero-im2col deterministic implicit-GEMM TensorCore dilated causal Conv1d (k=7, s=1) + fused bias + Snake1d.
+// Fixed K-reduction order (tap=0..6, k0=0,32,..) independent of M & T guarantees 0-LSB streaming == whole-sequence!
+// Requires C_in % 32 == 0, C_out % 32 == 0, T % BM == 0 (all decoder blocks b0..b3 satisfy this).
+// x_pad_f16: [M, T + 6*d, C_in], w_f16: [7, C_out, C_in] (tap-major), out_f16: [M * T, C_out].
+// Grid: (C_out / 32, (M * T) / BM), Block: 128 (4 warps = 2 M-warps x 2 N-warps).
+template <int BM>
+__global__ void __launch_bounds__(128) k_tc_conv7_bias_snake(
+    const __half* __restrict__ x_pad_f16,
+    const __half* __restrict__ w_f16,
+    const float* __restrict__ bias,
+    const float* __restrict__ snake1,
+    __half* __restrict__ out_f16,
+    int M, int T, int C_in, int C_out, int dilation) {
+    constexpr int M_SUB = BM / 32;
+    const int n0 = int(blockIdx.x) * 32;
+    const int mt0 = int(blockIdx.y) * BM;
+    const int m = mt0 / T;
+    const int t0 = mt0 - m * T;
+    if (m >= M || n0 >= C_out) return;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;   // 0..3
+    const int lane = tid & 31;   // 0..31
+    const int wm = warp >> 1;    // 0..1
+    const int wn = warp & 1;     // 0..1
+    const int row0 = lane >> 2;  // 0..7
+    const int col = lane & 3;    // 0..3
+
+    __shared__ __align__(16) uint16_t As[BM][40];
+    __shared__ __align__(16) uint16_t Bs[32][40];
+
+    float acc[M_SUB][2][4];
+    #pragma unroll
+    for (int ms = 0; ms < M_SUB; ++ms) {
+        #pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+            acc[ms][nt][0] = 0.0f;
+            acc[ms][nt][1] = 0.0f;
+            acc[ms][nt][2] = 0.0f;
+            acc[ms][nt][3] = 0.0f;
+        }
+    }
+
+    const int Tpad = T + 6 * dilation;
+    const __half* x_batch = x_pad_f16 + size_t(m) * size_t(Tpad) * size_t(C_in);
+    const int lr = tid >> 2;         // 0..31
+    const int lc8 = (tid & 3) << 3;  // 0, 8, 16, 24
+
+    for (int tap = 0; tap < 7; ++tap) {
+        const __half* w_tap = w_f16 + (size_t(tap) * size_t(C_out) + size_t(n0)) * size_t(C_in);
+        const int t_tap = t0 + tap * dilation;
+        for (int k0 = 0; k0 < C_in; k0 += 32) {
+            #pragma unroll
+            for (int ms = 0; ms < M_SUB; ++ms) {
+                const int r = ms * 32 + lr;
+                *reinterpret_cast<uint4*>(As[r] + lc8) =
+                    *reinterpret_cast<const uint4*>(x_batch + size_t(t_tap + r) * size_t(C_in) + k0 + lc8);
+            }
+            *reinterpret_cast<uint4*>(Bs[lr] + lc8) =
+                __ldg(reinterpret_cast<const uint4*>(w_tap + size_t(lr) * size_t(C_in) + k0 + lc8));
+            __syncthreads();
+
+            #pragma unroll
+            for (int kp = 0; kp < 2; ++kp) {
+                const int ko = kp * 16 + 2 * col;
+                uint32_t b0[2], b1[2];
+                #pragma unroll
+                for (int nt = 0; nt < 2; ++nt) {
+                    const int nr = wn * 16 + nt * 8 + row0;
+                    b0[nt] = *reinterpret_cast<const uint32_t*>(Bs[nr] + ko);
+                    b1[nt] = *reinterpret_cast<const uint32_t*>(Bs[nr] + ko + 8);
+                }
+                #pragma unroll
+                for (int ms = 0; ms < M_SUB; ++ms) {
+                    const int mr0 = (wm * M_SUB + ms) * 16 + row0;
+                    const int mr1 = mr0 + 8;
+                    const uint32_t a0 = *reinterpret_cast<const uint32_t*>(As[mr0] + ko);
+                    const uint32_t a1 = *reinterpret_cast<const uint32_t*>(As[mr1] + ko);
+                    const uint32_t a2 = *reinterpret_cast<const uint32_t*>(As[mr0] + ko + 8);
+                    const uint32_t a3 = *reinterpret_cast<const uint32_t*>(As[mr1] + ko + 8);
+                    #pragma unroll
+                    for (int nt = 0; nt < 2; ++nt) {
+                        codec_mma_f16_m16n8k16(acc[ms][nt], a0, a1, a2, a3, b0[nt], b1[nt]);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    // Fused bias + Snake1d in FP32 -> coalesced __half2 output store
+    #pragma unroll
+    for (int nt = 0; nt < 2; ++nt) {
+        const int gc0 = n0 + wn * 16 + nt * 8 + 2 * col;
+        const int gc1 = gc0 + 1;
+        const float bi0 = bias[gc0];
+        const float bi1 = bias[gc1];
+        const float al0 = snake1[gc0];
+        const float al1 = snake1[gc1];
+        const float inv0 = 1.0f / (al0 + 1e-9f);
+        const float inv1 = 1.0f / (al1 + 1e-9f);
+        #pragma unroll
+        for (int ms = 0; ms < M_SUB; ++ms) {
+            const int gr0 = mt0 + (wm * M_SUB + ms) * 16 + row0;
+            const int gr1 = gr0 + 8;
+            float v0 = acc[ms][nt][0] + bi0;
+            float v1 = acc[ms][nt][1] + bi1;
+            float v2 = acc[ms][nt][2] + bi0;
+            float v3 = acc[ms][nt][3] + bi1;
+            const float s0 = sinf(al0 * v0);
+            const float s1 = sinf(al1 * v1);
+            const float s2 = sinf(al0 * v2);
+            const float s3 = sinf(al1 * v3);
+            v0 = fmaf(s0 * s0, inv0, v0);
+            v1 = fmaf(s1 * s1, inv1, v1);
+            v2 = fmaf(s2 * s2, inv0, v2);
+            v3 = fmaf(s3 * s3, inv1, v3);
+            *reinterpret_cast<__half2*>(out_f16 + size_t(gr0) * size_t(C_out) + gc0) = __floats2half2_rn(v0, v1);
+            *reinterpret_cast<__half2*>(out_f16 + size_t(gr1) * size_t(C_out) + gc0) = __floats2half2_rn(v2, v3);
+        }
+    }
+}
+
+// Deterministic fixed-K-order TensorCore GEMM: C_f32[R, N] = A_f16[R, K] @ B_f16[N, K]^T,
+// optionally fused with in-place residual+bias update `C_f32[r, n] += out + bias[n]`.
+// Requires K % 32 == 0 and N % 32 == 0. Grid: (N / 32, (R + BM - 1) / BM), Block: 128.
+template <int BM, bool FUSE_BIAS_RES>
+__global__ void __launch_bounds__(128) k_tc_gemm_f16(
+    const __half* __restrict__ A_f16,
+    const __half* __restrict__ B_f16,
+    const float* __restrict__ bias,
+    float* __restrict__ C_f32,
+    int R, int N, int K) {
+    constexpr int M_SUB = BM / 32;
+    const int n0 = int(blockIdx.x) * 32;
+    const int r0 = int(blockIdx.y) * BM;
+    if (r0 >= R || n0 >= N) return;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int wm = warp >> 1;
+    const int wn = warp & 1;
+    const int row0 = lane >> 2;
+    const int col = lane & 3;
+
+    __shared__ __align__(16) uint16_t As[BM][40];
+    __shared__ __align__(16) uint16_t Bs[32][40];
+
+    float acc[M_SUB][2][4];
+    #pragma unroll
+    for (int ms = 0; ms < M_SUB; ++ms) {
+        #pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+            acc[ms][nt][0] = 0.0f;
+            acc[ms][nt][1] = 0.0f;
+            acc[ms][nt][2] = 0.0f;
+            acc[ms][nt][3] = 0.0f;
+        }
+    }
+
+    const int lr = tid >> 2;
+    const int lc8 = (tid & 3) << 3;
+    const __half* B_tile = B_f16 + size_t(n0) * size_t(K);
+
+    for (int k0 = 0; k0 < K; k0 += 32) {
+        #pragma unroll
+        for (int ms = 0; ms < M_SUB; ++ms) {
+            const int r = ms * 32 + lr;
+            const int gr = r0 + r;
+            uint4 av = {0, 0, 0, 0};
+            if (gr < R) {
+                av = *reinterpret_cast<const uint4*>(A_f16 + size_t(gr) * size_t(K) + k0 + lc8);
+            }
+            *reinterpret_cast<uint4*>(As[r] + lc8) = av;
+        }
+        *reinterpret_cast<uint4*>(Bs[lr] + lc8) =
+            __ldg(reinterpret_cast<const uint4*>(B_tile + size_t(lr) * size_t(K) + k0 + lc8));
+        __syncthreads();
+
+        #pragma unroll
+        for (int kp = 0; kp < 2; ++kp) {
+            const int ko = kp * 16 + 2 * col;
+            uint32_t b0[2], b1[2];
+            #pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+                const int nr = wn * 16 + nt * 8 + row0;
+                b0[nt] = *reinterpret_cast<const uint32_t*>(Bs[nr] + ko);
+                b1[nt] = *reinterpret_cast<const uint32_t*>(Bs[nr] + ko + 8);
+            }
+            #pragma unroll
+            for (int ms = 0; ms < M_SUB; ++ms) {
+                const int mr0 = (wm * M_SUB + ms) * 16 + row0;
+                const int mr1 = mr0 + 8;
+                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(As[mr0] + ko);
+                const uint32_t a1 = *reinterpret_cast<const uint32_t*>(As[mr1] + ko);
+                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(As[mr0] + ko + 8);
+                const uint32_t a3 = *reinterpret_cast<const uint32_t*>(As[mr1] + ko + 8);
+                #pragma unroll
+                for (int nt = 0; nt < 2; ++nt) {
+                    codec_mma_f16_m16n8k16(acc[ms][nt], a0, a1, a2, a3, b0[nt], b1[nt]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int nt = 0; nt < 2; ++nt) {
+        const int gc0 = n0 + wn * 16 + nt * 8 + 2 * col;
+        float bi0 = 0.0f, bi1 = 0.0f;
+        if constexpr (FUSE_BIAS_RES) {
+            bi0 = bias[gc0];
+            bi1 = bias[gc0 + 1];
+        }
+        #pragma unroll
+        for (int ms = 0; ms < M_SUB; ++ms) {
+            const int gr0 = r0 + (wm * M_SUB + ms) * 16 + row0;
+            const int gr1 = gr0 + 8;
+            if (gr0 < R) {
+                float2* dst0 = reinterpret_cast<float2*>(C_f32 + size_t(gr0) * size_t(N) + gc0);
+                if constexpr (FUSE_BIAS_RES) {
+                    const float2 prev = *dst0;
+                    *dst0 = make_float2(prev.x + acc[ms][nt][0] + bi0, prev.y + acc[ms][nt][1] + bi1);
+                } else {
+                    *dst0 = make_float2(acc[ms][nt][0], acc[ms][nt][1]);
+                }
+            }
+            if (gr1 < R) {
+                float2* dst1 = reinterpret_cast<float2*>(C_f32 + size_t(gr1) * size_t(N) + gc0);
+                if constexpr (FUSE_BIAS_RES) {
+                    const float2 prev = *dst1;
+                    *dst1 = make_float2(prev.x + acc[ms][nt][2] + bi0, prev.y + acc[ms][nt][3] + bi1);
+                } else {
+                    *dst1 = make_float2(acc[ms][nt][2], acc[ms][nt][3]);
+                }
+            }
+        }
+    }
+}
+
+template <bool FUSE_BIAS_RES>
+inline void launch_tc_gemm_f16(const __half* A, const __half* B, const float* bias, float* C,
+                               int R, int N, int K, cudaStream_t s) {
+    const int gx = N / 32;
+    if (R <= 32) {
+        k_tc_gemm_f16<32, FUSE_BIAS_RES><<<dim3(gx, 1), 128, 0, s>>>(A, B, bias, C, R, N, K);
+    } else {
+        k_tc_gemm_f16<64, FUSE_BIAS_RES><<<dim3(gx, (R + 63) / 64), 128, 0, s>>>(A, B, bias, C, R, N, K);
     }
 }
 
@@ -1085,43 +1413,63 @@ __global__ void __launch_bounds__(256) k_transconv_save_carry(
     slot_carry_arena[size_t(slot) * carry_stride_elems + carry_off + size_t(r) * size_t(C_out) + o] = gemm[src];
 }
 
-// Final decoder conv1d (C_in=96 -> 1, k=7, s=1, d=1) + bias + Tanh -> int16 PCM in fp32 (shared weights + float4).
-// x_pad: [M, T + 6, 96], w: [7, 96], bias: [1], out_s16: [M, T].
+// Final decoder conv1d (C_in=96 -> 1, k=7, s=1, d=1) + bias + Tanh -> int16 PCM in fp32.
+// Coalesced SMEM-tiled: 32 output timesteps per 256-thread block (8 threads/sample, 100% coalesced float4 loads,
+// fixed 8-way warp-shuffle reduction order -> 0-LSB streaming == whole-sequence).
+// Requires T % 32 == 0 (T = 2048 * stride). Grid: (T / 32, M), Block: 256.
 __global__ void __launch_bounds__(256) k_dec_final_conv_tanh_s16(
     const float* __restrict__ x_pad,
     const float* __restrict__ w,
     const float* __restrict__ bias,
     int16_t* __restrict__ out_s16,
     int M, int T) {
-    __shared__ float sw[7 * 96];
-    for (int i = threadIdx.x; i < 7 * 96; i += blockDim.x) sw[i] = w[i];
+    const int t0 = int(blockIdx.x) * 32;
+    const int m = int(blockIdx.y);
+    if (m >= M || t0 >= T) return;
+
+    __shared__ __align__(16) float sw[7 * 96];
+    __shared__ __align__(16) float sx[38 * 96];
+
+    const int tid = threadIdx.x;
+    if (tid < 168) {
+        reinterpret_cast<float4*>(sw)[tid] = reinterpret_cast<const float4*>(w)[tid];
+    }
+    const float* xbase = x_pad + (size_t(m) * size_t(T + 6) + size_t(t0)) * 96u;
+    #pragma unroll
+    for (int i = tid; i < 912; i += 256) {
+        reinterpret_cast<float4*>(sx)[i] = reinterpret_cast<const float4*>(xbase)[i];
+    }
     const float b0 = bias[0];
     __syncthreads();
 
-    const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    const size_t total = size_t(M) * size_t(T);
-    if (idx >= total) return;
+    const int s_idx = tid >> 3;   // 0..31
+    const int lane8 = tid & 7;    // 0..7 (each handles 12 channels = 3 float4s)
+    const int c4_base = lane8 * 3;
 
-    const int t = static_cast<int>(idx % size_t(T));
-    const int m = static_cast<int>(idx / size_t(T));
-    const float* xp = x_pad + (size_t(m) * size_t(T + 6) + size_t(t)) * 96u;
-    float acc = b0;
+    float acc = 0.0f;
+    #pragma unroll
     for (int k = 0; k < 7; ++k) {
-        const float4* xk4 = reinterpret_cast<const float4*>(xp + size_t(k) * 96u);
-        const float4* wk4 = reinterpret_cast<const float4*>(sw + size_t(k) * 96u);
+        const float4* xk4 = reinterpret_cast<const float4*>(sx + size_t(s_idx + k) * 96u) + c4_base;
+        const float4* wk4 = reinterpret_cast<const float4*>(sw + size_t(k) * 96u) + c4_base;
         #pragma unroll
-        for (int c4 = 0; c4 < 24; ++c4) {
-            const float4 xv = xk4[c4];
-            const float4 wv = wk4[c4];
+        for (int j = 0; j < 3; ++j) {
+            const float4 xv = xk4[j];
+            const float4 wv = wk4[j];
             acc = fmaf(xv.x, wv.x, acc);
             acc = fmaf(xv.y, wv.y, acc);
             acc = fmaf(xv.z, wv.z, acc);
             acc = fmaf(xv.w, wv.w, acc);
         }
     }
-    const float y = tanhf(acc);
-    const float scaled = fmaxf(-1.0f, fminf(1.0f, y)) * 32767.0f;
-    out_s16[idx] = static_cast<int16_t>(lrintf(scaled));
+    acc += __shfl_xor_sync(0xffffffffu, acc, 4);
+    acc += __shfl_xor_sync(0xffffffffu, acc, 2);
+    acc += __shfl_xor_sync(0xffffffffu, acc, 1);
+
+    if (lane8 == 0) {
+        const float y = tanhf(acc + b0);
+        const float scaled = fmaxf(-1.0f, fminf(1.0f, y)) * 32767.0f;
+        out_s16[size_t(m) * size_t(T) + size_t(t0 + s_idx)] = static_cast<int16_t>(lrintf(scaled));
+    }
 }
 
 // Encoder first conv1d (C_in=1 -> 64, k=7, s=1, d=1, pad_left=6) in fp32.
@@ -1385,6 +1733,7 @@ struct TtsCodec {
         dec_buf_tmp_f16_ = o.dec_buf_tmp_f16_;
         dec_buf_im2col_f32_ = o.dec_buf_im2col_f32_;
         dec_buf_im2col_f16_ = o.dec_buf_im2col_f16_;
+        dec_buf_ctx_tail_f32_ = o.dec_buf_ctx_tail_f32_;
         dec_buf_qrot_f32_ = o.dec_buf_qrot_f32_;
         return *this;
     }
@@ -1478,21 +1827,6 @@ struct TtsCodec {
             u.bytes.resize(src.size() * sizeof(__half));
             auto* hp = reinterpret_cast<__half*>(u.bytes.data());
             for (size_t i = 0; i < src.size(); ++i) hp[i] = __float2half_rn(src[i]);
-            u.dst_ptr = const_cast<void**>(dst);
-            u.arena_off = DeviceArena::align256(total_w_bytes);
-            total_w_bytes = u.arena_off + u.bytes.size();
-            uploads.push_back(std::move(u));
-        };
-        auto stage_dec_mat = [&](const std::vector<float>& src, const void** dst) {
-            UploadItem u;
-            if (fp32_decoder_) {
-                u.bytes.resize(src.size() * sizeof(float));
-                std::memcpy(u.bytes.data(), src.data(), u.bytes.size());
-            } else {
-                u.bytes.resize(src.size() * sizeof(__half));
-                auto* hp = reinterpret_cast<__half*>(u.bytes.data());
-                for (size_t i = 0; i < src.size(); ++i) hp[i] = __float2half_rn(src[i]);
-            }
             u.dst_ptr = const_cast<void**>(dst);
             u.arena_off = DeviceArena::align256(total_w_bytes);
             total_w_bytes = u.arena_off + u.bytes.size();
@@ -1608,14 +1942,14 @@ struct TtsCodec {
         auto load_resunit = [&](const std::string& pfx, int C, bool is_dec, ResUnitW& rw) {
             stage_f32(read_f32(pfx + ".0.alpha", {1, C, 1}), &rw.snake0);
             auto raw_c7 = read_f32(pfx + ".1.conv.weight", {C, C, 7});
-            auto c7 = is_dec ? pack_conv1d_k_inner(raw_c7, C, C, 7) : pack_conv1d(raw_c7, C, C, 7);
+            auto c7 = pack_conv1d(raw_c7, C, C, 7);  // tap-major [7, C, C] for both dec TC implicit-GEMM & enc
             stage_f32(read_f32(pfx + ".1.conv.bias", {C}), &rw.conv7_b);
             stage_f32(read_f32(pfx + ".2.alpha", {1, C, 1}), &rw.snake1);
             auto c1 = read_f32(pfx + ".3.conv.weight", {C, C, 1});
             stage_f32(read_f32(pfx + ".3.conv.bias", {C}), &rw.conv1_b);
             if (is_dec) {
-                stage_dec_mat(c7, &rw.conv7_w);
-                stage_dec_mat(c1, &rw.conv1_w);
+                stage_w16_mat(c7, &rw.conv7_w);
+                stage_w16_mat(c1, &rw.conv1_w);
             } else {
                 stage_enc_mat(c7, &rw.conv7_w);
                 stage_enc_mat(c1, &rw.conv1_w);
@@ -1664,8 +1998,7 @@ struct TtsCodec {
             const int ic = DEC_IN_CH[b], oc = DEC_OUT_CH[b], k = 2 * DEC_STRIDES[b];
             stage_f32(read_f32(p + ".0.alpha", {1, ic, 1}), &dec_blk_[b].snake0);
             auto tw = pack_transconv1d(read_f32(p + ".1.conv.weight", {ic, oc, k}), ic, oc, k);
-            if (b == 0) stage_w16_mat(tw, &dec_blk_[b].trans_w);
-            else stage_dec_mat(tw, &dec_blk_[b].trans_w);
+            stage_w16_mat(tw, &dec_blk_[b].trans_w);
             stage_f32(read_f32(p + ".1.conv.bias", {oc}), &dec_blk_[b].trans_b);
             for (int r = 0; r < 3; ++r) {
                 load_resunit(p + "." + std::to_string(r + 2) + ".block", oc, true, dec_blk_[b].res[r]);
@@ -1768,38 +2101,43 @@ struct TtsCodec {
         const size_t MS = size_t(max_slots_) * size_t(max_decode_stride_);
         const size_t max_act = MS * 196608u;      // 2048 * 96 == 1024 * 192
         const size_t max_gemm = MS * 393216u;     // 2 * 2048 * 96
-        const size_t max_pad = size_t(max_slots_) * std::max({
+        const size_t max_pad_f32 = size_t(max_slots_) * std::max({
+            (4u * size_t(max_decode_stride_) + 6u) * 1024u,
+            (2048u * size_t(max_decode_stride_) + 6u) * 96u,
+        });
+        const size_t max_pad_f16 = size_t(max_slots_) * std::max({
             (4u * size_t(max_decode_stride_) + 6u) * 1024u,
             (32u * size_t(max_decode_stride_) + 54u) * 768u,
             (256u * size_t(max_decode_stride_) + 54u) * 384u,
             (1024u * size_t(max_decode_stride_) + 54u) * 192u,
             (2048u * size_t(max_decode_stride_) + 54u) * 96u,
         });
-        const size_t max_tmp = std::max(max_act, MS * 16384u);  // covers ConvNeXt 4*S*4096 and post_module S*6144
-        const size_t max_im2col = MS * 1376256u;                 // 7 * 2048 * 96 == 7 * 1024 * 192
+        const size_t max_tmp_f16 = std::max(max_act, MS * 16384u);
+        const size_t max_im2col = MS * 28672u;    // dec_in only: 4 * 7 * 1024 (b0..b3 are zero-im2col TC!)
+        const size_t max_ctx_tail = size_t(max_slots_) * 54u * 768u;
         const size_t qrot_elems = MS * CODEC_LATENT_DIM;
-        const size_t f16_pad_bytes = fp32_decoder_ ? 0u : DeviceArena::align256(max_pad * sizeof(__half));
-        const size_t f16_tmp_bytes = fp32_decoder_ ? 0u : DeviceArena::align256(max_tmp * sizeof(__half));
         const size_t f32_im2col_bytes = fp32_decoder_ ? DeviceArena::align256(max_im2col * sizeof(float)) : 0u;
         const size_t f16_im2col_bytes = fp32_decoder_ ? 0u : DeviceArena::align256(max_im2col * sizeof(__half));
         const size_t sc_total =
             DeviceArena::align256(max_act * sizeof(float)) * 2u +
             DeviceArena::align256(max_gemm * sizeof(float)) +
-            DeviceArena::align256(max_pad * sizeof(float)) +
-            f16_pad_bytes +
-            f16_tmp_bytes +
+            DeviceArena::align256(max_pad_f32 * sizeof(float)) +
+            DeviceArena::align256(max_pad_f16 * sizeof(__half)) +
+            DeviceArena::align256(max_tmp_f16 * sizeof(__half)) +
             f32_im2col_bytes +
             f16_im2col_bytes +
+            DeviceArena::align256(max_ctx_tail * sizeof(float)) +
             DeviceArena::align256(qrot_elems * sizeof(float));
         scratch_arena_.alloc_bytes(sc_total);
         dec_buf_a_f32_ = static_cast<float*>(scratch_arena_.reserve(max_act * sizeof(float)));
         dec_buf_b_f32_ = static_cast<float*>(scratch_arena_.reserve(max_act * sizeof(float)));
         dec_buf_gemm_f32_ = static_cast<float*>(scratch_arena_.reserve(max_gemm * sizeof(float)));
-        dec_buf_pad_f32_ = static_cast<float*>(scratch_arena_.reserve(max_pad * sizeof(float)));
-        dec_buf_pad_f16_ = fp32_decoder_ ? nullptr : static_cast<__half*>(scratch_arena_.reserve(max_pad * sizeof(__half)));
-        dec_buf_tmp_f16_ = fp32_decoder_ ? nullptr : static_cast<__half*>(scratch_arena_.reserve(max_tmp * sizeof(__half)));
+        dec_buf_pad_f32_ = static_cast<float*>(scratch_arena_.reserve(max_pad_f32 * sizeof(float)));
+        dec_buf_pad_f16_ = static_cast<__half*>(scratch_arena_.reserve(max_pad_f16 * sizeof(__half)));
+        dec_buf_tmp_f16_ = static_cast<__half*>(scratch_arena_.reserve(max_tmp_f16 * sizeof(__half)));
         dec_buf_im2col_f32_ = fp32_decoder_ ? static_cast<float*>(scratch_arena_.reserve(max_im2col * sizeof(float))) : nullptr;
         dec_buf_im2col_f16_ = fp32_decoder_ ? nullptr : static_cast<__half*>(scratch_arena_.reserve(max_im2col * sizeof(__half)));
+        dec_buf_ctx_tail_f32_ = static_cast<float*>(scratch_arena_.reserve(max_ctx_tail * sizeof(float)));
         dec_buf_qrot_f32_ = static_cast<float*>(scratch_arena_.reserve(qrot_elems * sizeof(float)));
 
         // 10. Create cuBLAS handle with fixed pre-allocated workspace (CUDA-graph-safe!)
@@ -1837,7 +2175,7 @@ struct TtsCodec {
         if (M > max_slots_ || stride > max_decode_stride_) {
             throw std::runtime_error("tts_codec: decode_frames exceeds preallocated (max_slots, max_decode_stride)");
         }
-        G6TTS_CUBLAS_CK(cublasSetStream(cublas_, s));
+        if (!fp32_decoder_) G6TTS_CUBLAS_CK(cublasSetStream(cublas_, s));
 
         const int MS = M * stride;
         const size_t ctx_stride = dec_ctx_total_elems();
@@ -1943,17 +2281,18 @@ struct TtsCodec {
         for (int b = 0; b < 4; ++b) {
             const int ic = DEC_IN_CH[b], oc = DEC_OUT_CH[b], st = DEC_STRIDES[b], k = 2 * st;
             const int MT_in = M * T;
-            // Snake0 -> fp16 (or fp32)
-            k_snake1d<<<(size_t(MT_in) * size_t(ic) + 255) / 256, 256, 0, s>>>(
-                cur, dec_blk_[b].snake0,
-                fp32_decoder_ ? alt : nullptr,
-                fp32_decoder_ ? nullptr : dec_buf_tmp_f16_,
-                MT_in, ic);
-            // TransConv GEMM: [MT_in, ic] @ [k*oc, ic]^T -> dec_buf_gemm_f32_ [M, T, k, oc]
             if (b == 0) {
+                k_snake1d<<<(size_t(MT_in) * size_t(ic) + 255) / 256, 256, 0, s>>>(
+                    cur, dec_blk_[b].snake0,
+                    fp32_decoder_ ? alt : nullptr,
+                    fp32_decoder_ ? nullptr : dec_buf_tmp_f16_,
+                    MT_in, ic);
                 w16a32_gemm(dec_buf_tmp_f16_, alt, dec_blk_[b].trans_w, dec_buf_gemm_f32_, MT_in, k * oc, ic, s);
             } else {
-                dec_gemm(dec_buf_tmp_f16_, alt, dec_blk_[b].trans_w, dec_buf_gemm_f32_, MT_in, k * oc, ic, 0.0f);
+                k_snake1d<<<(size_t(MT_in) * size_t(ic) + 255) / 256, 256, 0, s>>>(
+                    cur, dec_blk_[b].snake0, nullptr, dec_buf_tmp_f16_, MT_in, ic);
+                launch_tc_gemm_f16<false>(dec_buf_tmp_f16_, static_cast<const __half*>(dec_blk_[b].trans_w),
+                                          nullptr, dec_buf_gemm_f32_, MT_in, k * oc, ic, s);
             }
             const size_t carry_off = dec_carry_offset(b);
             k_transconv_overlap_add<<<(size_t(MT_in) * size_t(st) * size_t(oc) + 255) / 256, 256, 0, s>>>(
@@ -1962,35 +2301,24 @@ struct TtsCodec {
             k_transconv_save_carry<<<(size_t(M) * size_t(st) * size_t(oc) + 255) / 256, 256, 0, s>>>(
                 dec_buf_gemm_f32_, d_slot_carry_, d_slots, carry_stride, carry_off, M, T, st, oc);
             T *= st;
-            const int MT_out = M * T;
 
-            // 3 ResidualUnits (dilations 1, 3, 9): fused Snake0+ctx+im2col+conv7 -> fused bias+Snake1 -> conv1 -> in-place res
+            // 3 ResidualUnits (dilations 1, 3, 9): zero-im2col implicit-GEMM TC conv7+bias+Snake1 -> fused TC conv1+res
             for (int r = 0; r < 3; ++r) {
                 const int d = RES_DILATIONS[r];
                 const int ctx_id = CTX_DEC_B0_R0 + b * 3 + r;
-                dec_causal_conv7_fused(cur, dec_blk_[b].res[r].snake0,
-                                       dec_blk_[b].res[r].conv7_w, dec_blk_[b].res[r].conv7_b,
-                                       dec_blk_[b].res[r].snake1,
-                                       fp32_decoder_ ? alt : dec_buf_gemm_f32_,
-                                       fp32_decoder_ ? nullptr : dec_buf_tmp_f16_,
-                                       M, T, oc, oc, d, false,
-                                       d_slot_conv_ctx_, d_slots, ctx_stride, dec_ctx_offset(ctx_id),
-                                       dec_buf_pad_f32_, dec_buf_pad_f16_, dec_buf_im2col_f32_, dec_buf_im2col_f16_, s);
-                // Conv1x1 -> dec_buf_gemm_f32_, then fused in-place cur += gemm + bias (zero cudaMemcpyAsync!)
-                dec_gemm(dec_buf_tmp_f16_, alt, dec_blk_[b].res[r].conv1_w, dec_buf_gemm_f32_, MT_out, oc, oc, 0.0f);
-                k_add_bias_into_res<<<(size_t(MT_out) * size_t(oc) + 255) / 256, 256, 0, s>>>(
-                    cur, dec_buf_gemm_f32_, dec_blk_[b].res[r].conv1_b, MT_out, oc);
+                dec_resunit_tc(cur, dec_blk_[b].res[r], M, T, oc, d,
+                               d_slot_conv_ctx_, d_slots, ctx_stride, dec_ctx_offset(ctx_id),
+                               dec_buf_pad_f16_, dec_buf_ctx_tail_f32_, dec_buf_tmp_f16_, s);
             }
         }
 
         // 6. decoder.model.5 (Snake 96 fused into prepend) -> model.6 (Conv k=7 96->1 fp32) -> model.7 (Tanh) -> s16
-        const int MT_fin = M * T;  // T == stride * 2048
         const size_t fin_coff = dec_ctx_offset(CTX_DEC_OUT);
         k_conv_prepend_ctx<<<(size_t(M) * size_t(T + 6) * 96u + 255) / 256, 256, 0, s>>>(
             cur, dec_out_snake_, d_slot_conv_ctx_, d_slots, ctx_stride, fin_coff, dec_buf_pad_f32_, nullptr, M, T, 6, 96);
         k_conv_save_ctx<<<(size_t(M) * 6u * 96u + 255) / 256, 256, 0, s>>>(
             dec_buf_pad_f32_, d_slot_conv_ctx_, d_slots, ctx_stride, fin_coff, M, T, 6, 96);
-        k_dec_final_conv_tanh_s16<<<(size_t(MT_fin) + 255) / 256, 256, 0, s>>>(
+        k_dec_final_conv_tanh_s16<<<dim3(T / 32, M), 256, 0, s>>>(
             dec_buf_pad_f32_, dec_out_w_, dec_out_b_, d_pcm_M_stride_2048, M, T);
     }
 
@@ -2001,7 +2329,7 @@ struct TtsCodec {
         if (!loaded_) throw std::runtime_error("tts_codec: decode_whole called before init");
         out_pcm.clear();
         if (F <= 0) return;
-        G6TTS_CUBLAS_CK(cublasSetStream(cublas_, s));
+        if (!fp32_decoder_) G6TTS_CUBLAS_CK(cublasSetStream(cublas_, s));
 
         // Transpose [10, F] -> [F, 10]
         std::vector<int32_t> h_codes_Fx10(size_t(F) * CODEC_NUM_CODEBOOKS);
@@ -2014,7 +2342,11 @@ struct TtsCodec {
         // Allocate ephemeral whole-sequence workspace
         const size_t max_act = size_t(F) * 196608u;
         const size_t max_gemm = size_t(F) * 393216u;
-        const size_t max_pad = std::max({
+        const size_t max_pad_f32 = std::max({
+            (4u * size_t(F) + 6u) * 1024u,
+            (2048u * size_t(F) + 6u) * 96u,
+        });
+        const size_t max_pad_f16 = std::max({
             (4u * size_t(F) + 6u) * 1024u,
             (32u * size_t(F) + 54u) * 768u,
             (256u * size_t(F) + 54u) * 384u,
@@ -2022,13 +2354,11 @@ struct TtsCodec {
             (2048u * size_t(F) + 54u) * 96u,
         });
         const size_t max_tmp = std::max(max_act, size_t(F) * 16384u);
-        const size_t max_im2col = size_t(F) * 1376256u;
+        const size_t max_im2col = size_t(F) * 28672u;
         const size_t qkv_f = size_t(F) * CODEC_LATENT_DIM;
         const size_t codes_bytes = h_codes_Fx10.size() * sizeof(int32_t);
         const size_t pcm_bytes = size_t(F) * CODEC_FRAME_SAMPLES * sizeof(int16_t);
 
-        const size_t f16_pad_bytes = fp32_decoder_ ? 0u : DeviceArena::align256(max_pad * sizeof(__half));
-        const size_t f16_tmp_bytes = fp32_decoder_ ? 0u : DeviceArena::align256(max_tmp * sizeof(__half));
         const size_t f32_im2col_bytes = fp32_decoder_ ? DeviceArena::align256(max_im2col * sizeof(float)) : 0u;
         const size_t f16_im2col_bytes = fp32_decoder_ ? 0u : DeviceArena::align256(max_im2col * sizeof(__half));
         DeviceArena ws;
@@ -2037,9 +2367,9 @@ struct TtsCodec {
             DeviceArena::align256(pcm_bytes) +
             DeviceArena::align256(max_act * sizeof(float)) * 2u +
             DeviceArena::align256(max_gemm * sizeof(float)) +
-            DeviceArena::align256(max_pad * sizeof(float)) +
-            f16_pad_bytes +
-            f16_tmp_bytes +
+            DeviceArena::align256(max_pad_f32 * sizeof(float)) +
+            DeviceArena::align256(max_pad_f16 * sizeof(__half)) +
+            DeviceArena::align256(max_tmp * sizeof(__half)) +
             f32_im2col_bytes +
             f16_im2col_bytes +
             DeviceArena::align256(qkv_f * sizeof(float)) * 3u);
@@ -2049,9 +2379,9 @@ struct TtsCodec {
         auto* buf_a = static_cast<float*>(ws.reserve(max_act * sizeof(float)));
         auto* buf_b = static_cast<float*>(ws.reserve(max_act * sizeof(float)));
         auto* buf_gemm = static_cast<float*>(ws.reserve(max_gemm * sizeof(float)));
-        auto* buf_pad_f32 = static_cast<float*>(ws.reserve(max_pad * sizeof(float)));
-        auto* buf_pad_f16 = fp32_decoder_ ? nullptr : static_cast<__half*>(ws.reserve(max_pad * sizeof(__half)));
-        auto* buf_tmp_f16 = fp32_decoder_ ? nullptr : static_cast<__half*>(ws.reserve(max_tmp * sizeof(__half)));
+        auto* buf_pad_f32 = static_cast<float*>(ws.reserve(max_pad_f32 * sizeof(float)));
+        auto* buf_pad_f16 = static_cast<__half*>(ws.reserve(max_pad_f16 * sizeof(__half)));
+        auto* buf_tmp_f16 = static_cast<__half*>(ws.reserve(max_tmp * sizeof(__half)));
         auto* buf_im2col_f32 = fp32_decoder_ ? static_cast<float*>(ws.reserve(max_im2col * sizeof(float))) : nullptr;
         auto* buf_im2col_f16 = fp32_decoder_ ? nullptr : static_cast<__half*>(ws.reserve(max_im2col * sizeof(__half)));
         auto* buf_q = static_cast<float*>(ws.reserve(qkv_f * sizeof(float)));
@@ -2135,39 +2465,34 @@ struct TtsCodec {
         // 5. decoder.model.{1..4}
         for (int b = 0; b < 4; ++b) {
             const int ic = DEC_IN_CH[b], oc = DEC_OUT_CH[b], st = DEC_STRIDES[b], k = 2 * st;
-            k_snake1d<<<(size_t(T) * size_t(ic) + 255) / 256, 256, 0, s>>>(
-                cur, dec_blk_[b].snake0,
-                fp32_decoder_ ? alt : nullptr,
-                fp32_decoder_ ? nullptr : buf_tmp_f16,
-                T, ic);
             if (b == 0) {
+                k_snake1d<<<(size_t(T) * size_t(ic) + 255) / 256, 256, 0, s>>>(
+                    cur, dec_blk_[b].snake0,
+                    fp32_decoder_ ? alt : nullptr,
+                    fp32_decoder_ ? nullptr : buf_tmp_f16,
+                    T, ic);
                 w16a32_gemm(buf_tmp_f16, alt, dec_blk_[b].trans_w, buf_gemm, T, k * oc, ic, s);
             } else {
-                dec_gemm(buf_tmp_f16, alt, dec_blk_[b].trans_w, buf_gemm, T, k * oc, ic, 0.0f);
+                k_snake1d<<<(size_t(T) * size_t(ic) + 255) / 256, 256, 0, s>>>(
+                    cur, dec_blk_[b].snake0, nullptr, buf_tmp_f16, T, ic);
+                launch_tc_gemm_f16<false>(buf_tmp_f16, static_cast<const __half*>(dec_blk_[b].trans_w),
+                                          nullptr, buf_gemm, T, k * oc, ic, s);
             }
             k_transconv_overlap_add<<<(size_t(T) * size_t(st) * size_t(oc) + 255) / 256, 256, 0, s>>>(
                 buf_gemm, dec_blk_[b].trans_b, nullptr, nullptr, 0, 0, cur, 1, T, st, oc);
             T *= st;
             for (int r = 0; r < 3; ++r) {
                 const int d = RES_DILATIONS[r];
-                dec_causal_conv7_fused(cur, dec_blk_[b].res[r].snake0,
-                                       dec_blk_[b].res[r].conv7_w, dec_blk_[b].res[r].conv7_b,
-                                       dec_blk_[b].res[r].snake1,
-                                       fp32_decoder_ ? alt : buf_gemm,
-                                       fp32_decoder_ ? nullptr : buf_tmp_f16,
-                                       1, T, oc, oc, d, false,
-                                       nullptr, nullptr, 0, 0,
-                                       buf_pad_f32, buf_pad_f16, buf_im2col_f32, buf_im2col_f16, s);
-                dec_gemm(buf_tmp_f16, alt, dec_blk_[b].res[r].conv1_w, buf_gemm, T, oc, oc, 0.0f);
-                k_add_bias_into_res<<<(size_t(T) * size_t(oc) + 255) / 256, 256, 0, s>>>(
-                    cur, buf_gemm, dec_blk_[b].res[r].conv1_b, T, oc);
+                dec_resunit_tc(cur, dec_blk_[b].res[r], 1, T, oc, d,
+                               nullptr, nullptr, 0, 0,
+                               buf_pad_f16, nullptr, buf_tmp_f16, s);
             }
         }
 
         // 6. decoder.model.5..7
         k_conv_prepend_ctx<<<(size_t(T + 6) * 96u + 255) / 256, 256, 0, s>>>(
             cur, dec_out_snake_, nullptr, nullptr, 0, 0, buf_pad_f32, nullptr, 1, T, 6, 96);
-        k_dec_final_conv_tanh_s16<<<(size_t(T) + 255) / 256, 256, 0, s>>>(
+        k_dec_final_conv_tanh_s16<<<dim3(T / 32, 1), 256, 0, s>>>(
             buf_pad_f32, dec_out_w_, dec_out_b_, d_pcm, 1, T);
 
         out_pcm.resize(size_t(F) * CODEC_FRAME_SAMPLES);
@@ -2379,25 +2704,40 @@ private:
         }
     }
 
-    // Row-major C[R, N] = A[R, K] @ B[N, K]^T + beta * C[R, N] (IEEE fp32 CUBLAS_COMPUTE_32F by default, or fp16)
-    void dec_gemm(const __half* A_f16, const float* A_f32, const void* B_w, float* C_f32,
-                  int R, int N, int K, float beta) {
-        const float alpha = 1.0f;
-        if (fp32_decoder_) {
-            G6TTS_CUBLAS_CK(cublasGemmEx(cublas_, CUBLAS_OP_T, CUBLAS_OP_N,
-                                         N, R, K, &alpha,
-                                         B_w, CUDA_R_32F, K,
-                                         A_f32, CUDA_R_32F, K,
-                                         &beta, C_f32, CUDA_R_32F, N,
-                                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
-        } else {
-            G6TTS_CUBLAS_CK(cublasGemmEx(cublas_, CUBLAS_OP_T, CUBLAS_OP_N,
-                                         N, R, K, &alpha,
-                                         B_w, CUDA_R_16F, K,
-                                         A_f16, CUDA_R_16F, K,
-                                         &beta, C_f32, CUDA_R_32F, N,
-                                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    // Zero-im2col TensorCore ResidualUnit:
+    //   1. Fused Snake0 + exact FP32 causal context prepend -> pad_f16 (and tiny FP32 ctx tail when streaming)
+    //   2. Implicit-GEMM TC dilated k=7 conv + fused bias + Snake1 -> tmp_f16
+    //   3. TC conv1x1 + fused in-place residual+bias update `cur += out + bias`
+    void dec_resunit_tc(float* cur, const codec_detail::ResUnitW& rw,
+                        int M, int T, int C, int dilation,
+                        float* slot_ctx_arena, const int* d_slots, size_t ctx_stride, size_t ctx_off,
+                        __half* buf_pad_f16, float* buf_ctx_tail_f32, __half* buf_tmp_f16, cudaStream_t s) {
+        using namespace codec_detail;
+        const int pad = 6 * dilation;
+        const size_t pad_elems = size_t(M) * size_t(T + pad) * size_t(C);
+        k_conv_prepend_ctx_f16<<<(pad_elems + 255) / 256, 256, 0, s>>>(
+            cur, rw.snake0, slot_ctx_arena, d_slots, ctx_stride, ctx_off,
+            buf_pad_f16, slot_ctx_arena ? buf_ctx_tail_f32 : nullptr,
+            M, T, pad, C);
+        if (slot_ctx_arena) {
+            k_conv_save_ctx_tail<<<(size_t(M) * size_t(pad) * size_t(C) + 255) / 256, 256, 0, s>>>(
+                buf_ctx_tail_f32, slot_ctx_arena, d_slots, ctx_stride, ctx_off, M, pad, C);
         }
+
+        const int MT = M * T;
+        const int gx = C / 32;
+        if ((T & 63) == 0) {
+            k_tc_conv7_bias_snake<64><<<dim3(gx, MT / 64), 128, 0, s>>>(
+                buf_pad_f16, static_cast<const __half*>(rw.conv7_w), rw.conv7_b, rw.snake1,
+                buf_tmp_f16, M, T, C, C, dilation);
+        } else {
+            k_tc_conv7_bias_snake<32><<<dim3(gx, MT / 32), 128, 0, s>>>(
+                buf_pad_f16, static_cast<const __half*>(rw.conv7_w), rw.conv7_b, rw.snake1,
+                buf_tmp_f16, M, T, C, C, dilation);
+        }
+
+        launch_tc_gemm_f16<true>(buf_tmp_f16, static_cast<const __half*>(rw.conv1_w),
+                                 rw.conv1_b, cur, MT, C, C, s);
     }
 
     // Row-major strict IEEE fp32 C[R, N] = A[R, K] @ B[N, K]^T + beta * C[R, N] (TF32 disabled)
@@ -2412,14 +2752,14 @@ private:
                                      CUBLAS_COMPUTE_32F_PEDANTIC, CUBLAS_GEMM_DEFAULT));
     }
 
-    // Single-pass channels-last fused causal Conv1d(k=7, stride=1, dilation=d):
+    // Single-pass channels-last fused causal Conv1d(k=7, stride=1, dilation=d) for dec_in (W16A32):
     //   1. Fused optional Snake0 + causal left-context prepend (+ save ctx when streaming)
-    //   2. Vectorized im2col_k7 [M*T, 7*C_in] + ONE GEMM (W16A32 or IEEE FP32) -> out_f32 [M*T, C_out]
+    //   2. Vectorized im2col_k7 [M*T, 7*C_in] + ONE W16A32 GEMM -> out_f32 [M*T, C_out]
     //   3. Fused bias (+ optional Snake1 epilogue emitting out_f32 / out_f16)
     void dec_causal_conv7_fused(const float* x, const float* pre_snake,
                                 const void* w_k_inner, const float* bias, const float* post_snake,
                                 float* y_f32, __half* y_f16,
-                                int M, int T, int C_in, int C_out, int dilation, bool use_w16a32,
+                                int M, int T, int C_in, int C_out, int dilation, bool /*use_w16a32*/,
                                 float* slot_ctx_arena, const int* d_slots, size_t ctx_stride, size_t ctx_off,
                                 float* buf_pad_f32, __half* buf_pad_f16,
                                 float* buf_im2col_f32, __half* buf_im2col_f16, cudaStream_t s) {
@@ -2441,24 +2781,15 @@ private:
         if (fp32_decoder_) {
             const size_t n4 = size_t(MT) * 7u * size_t(C_in >> 2);
             k_im2col_k7_f32<<<(n4 + 255) / 256, 256, 0, s>>>(buf_pad_f32, buf_im2col_f32, M, T, C_in, dilation);
-            if (use_w16a32) {
-                w16a32_gemm(nullptr, buf_im2col_f32, w_k_inner, y_f32, MT, C_out, K_full, s);
-            } else {
-                dec_gemm(nullptr, buf_im2col_f32, w_k_inner, y_f32, MT, C_out, K_full, 0.0f);
-            }
+            w16a32_gemm(nullptr, buf_im2col_f32, w_k_inner, y_f32, MT, C_out, K_full, s);
         } else {
             const size_t n8 = size_t(MT) * 7u * size_t(C_in >> 3);
             k_im2col_k7_f16<<<(n8 + 255) / 256, 256, 0, s>>>(buf_pad_f16, buf_im2col_f16, M, T, C_in, dilation);
-            if (use_w16a32) {
-                w16a32_gemm(buf_im2col_f16, nullptr, w_k_inner, y_f32, MT, C_out, K_full, s);
-            } else {
-                dec_gemm(buf_im2col_f16, nullptr, w_k_inner, y_f32, MT, C_out, K_full, 0.0f);
-            }
+            w16a32_gemm(buf_im2col_f16, nullptr, w_k_inner, y_f32, MT, C_out, K_full, s);
         }
 
         const size_t out_elems = size_t(MT) * size_t(C_out);
         if (post_snake) {
-            // Note: y_f32 may alias input/output when fp32_decoder_=true (elementwise same idx, safe!).
             k_bias_snake1d<<<(out_elems + 255) / 256, 256, 0, s>>>(
                 y_f32, bias, post_snake, fp32_decoder_ ? y_f32 : nullptr, y_f16, MT, C_out);
         } else {
@@ -2572,6 +2903,7 @@ private:
     __half* dec_buf_tmp_f16_ = nullptr;
     float* dec_buf_im2col_f32_ = nullptr;
     __half* dec_buf_im2col_f16_ = nullptr;
+    float* dec_buf_ctx_tail_f32_ = nullptr;
     float* dec_buf_qrot_f32_ = nullptr;
 };
 
