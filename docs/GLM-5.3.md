@@ -1,6 +1,6 @@
 # GLM-5.3
 
-Three to six DGX Spark (GB10) boxes, one rank per box (TP=3 to TP=6). Weights: the exlr8 release on Hugging Face,
+Three to six DGX Spark (GB10) boxes, one rank per box (TP=3 to TP=6), or eight on one switch (TP=8, below). Weights: the exlr8 release on Hugging Face,
 [kindlingai/glm-5.3-exlr8-k2-k3-k4](https://huggingface.co/kindlingai/glm-5.3-exlr8-k2-k3-k4).
 
 GLM-5.3 at `TP=4` defaults to `KV_FORMAT=int4`: `bin/g6m4-int4`, `CAP=513536`
@@ -71,6 +71,29 @@ Every box needs what the README's [What you need](../README.md#what-you-need) li
   graphs need most of the rest.
 - Disk per box: about 90 GB at TP=4 (its experts, the 11 GB of dense and vocab files, the drafter) and about 85 GB at
   TP=3. One cache holds both, because their parts share the sparse expert files.
+
+## Eight boxes (TP=8)
+
+TP=8 runs on the mesh fabric: every box on one switch, so every pair of ranks is one hop on both rails (PR #139 ran it
+over a route table with one relay hop, because its boxes mixed switch rails and direct cables; that shape is not in
+gr8). The defaults (`scripts/engine_args.sh`): fp8 KV with 2,784 pages a rank, the pool PR #139 booted (`CAP` 1,196,032
+at the default `SHARE_LIMIT` 32,768; 1,310,720 at 16,384; one request still stops at the model's 1,048,576 positions),
+`PF_OWN=3`, MTP 2, 8 sessions, `READY_TMO` 3600, the bit-exact TP=4/v1.5.0 kernel defaults (`TR3_W2ALL=1`, `ROUTE_OVL=1`,
+`ATTN_*`, `L2PF=31`, `#542` opts, `MOE_UNION_CAP=0`), and `CP_STEP_ROWS=8`, `CP_STEP_KFIT=1`, `CP_ONECHAIN=1` (with
+`S2_SHARED_WATERFILL=1`, `CP_STEP_ROWS` defaults to `SESS*(MTP+1)` and `CP_STEP_KFIT=0`). `--dflash 1` with `--drafter`
+runs the DFlash2 drafter split one KV head a rank. `KV_FORMAT=int4` has no TP8 page count: it needs `CAP`.
+
+The published release has index slices for TP=3 to TP=7 only. Cut TP8's from the release's index files
+(`--set-id FILE` gives them the release's `set_id` and `index_sha256`, which the boot checks):
+
+    python3 -m tools.convert.v2slices --v2 DIR/experts --out OUT --tp 8 --widths 2,3,4 --source REPO@REV --set-id FILE
+    (cd OUT/tp8 && sha256sum k*/rank*.safetensors > SHA256SUMS)
+
+With `--model https://huggingface.co/...`, put `OUT/tp8` on every box at
+`<model-cache>/hf/<org>--<repo>/<commit>/index-slices/tp8/` (or name `OUT` in `GR8_LOCAL_SLICES`). When the release
+publishes no `tp8/`, each rank takes its slices from there, only if SHA256SUMS, their metadata (TP, rank, width) and
+their `set_id` and `index_sha256` match the release's own slices and index files, and fetches everything else from
+the hub as usual. A local release directory (`--model DIR`) takes them under `DIR/index-slices/tp8/`.
 
 ## Start it
 

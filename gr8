@@ -6,12 +6,12 @@
 # starts its own rank. The head (rank 0) also runs the front end and the shim.
 #
 #   ./gr8 glm53 up [OPTIONS] [@FILE]  start this box's supervisor and follow it until the cluster serves
-#        --tp 4|6|3 --peers A,B,C,D   the boxes' LAN addresses, the same list on every box, head first
+#        --tp 4|6|3|5|2|8 --peers A,B,C,D   the boxes' LAN addresses, the same list on every box, head first
 #        --mentat localhost           or: find the other boxes through the local mentat daemon (the default)
 #        --model URL|DIR              the exlr8 release, https://huggingface.co/<org>/<repo>[@rev] or a local copy of
 #                                     it. The engine plans every rank's weights from its files
 #        --model-cache DIR            this box's local directory for its shard (alone: boot from it)
-#        --drafter URL                TP=4 or 6 (Flash: also 2 and 1): the DFlash2 drafter's repo, fetched and converted on each box
+#        --drafter URL                TP=4, 6 or 8 (Flash: also 2 and 1): the DFlash2 drafter's repo, fetched and converted on each box
 #        --cap 262144, --sess 4, ...  every knob ./gr8 knobs lists, as --<knob> VALUE
 #   ./gr8 glm53 down                  stop every box of the last boot
 #   ./gr8 glm53 restart [OPTIONS]     down, then up

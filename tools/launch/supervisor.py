@@ -366,13 +366,13 @@ def drafter_of(o, ms, refresh, log):
     MODEL_CACHE (and FETCH != model-loader), the public DFlash2 repo is fetched and converted locally into native INT4
     (--int4 body --int4-codebooks 1) automatically unless --dflash 0 or --dflash-dir is given. Elsewhere at TP=4, TP=2
     and TP=1 with no drafter (no --drafter, no DFLASH_DIR), DFLASH defaults to 0 with a notice, and an explicit
-    --dflash 1 is refused. TP=6 (the drafter's body replicated on every rank) the same, except that DFLASH defaults to
-    0 there: --dflash 1 turns it on."""
-    if o.get('TP') not in ('4', '6', '2', '1') or not models.of(o).drafter:
+    --dflash 1 is refused. TP=6 (the drafter's body replicated on every rank) and TP=8 (split one KV head a rank) the
+    same, except that DFLASH defaults to 0 there: --dflash 1 turns it on."""
+    if o.get('TP') not in ('4', '6', '8', '2', '1') or not models.of(o).drafter:
         return None
-    if o.get('TP') == '6' and o.get('DFLASH') != '1':
+    if o.get('TP') in ('6', '8') and o.get('DFLASH') != '1':
         if o.get('DRAFTER'):
-            log('--drafter at TP=6 is used with --dflash 1 only: MTP only')
+            log(f'--drafter at TP={o.get("TP")} is used with --dflash 1 only: MTP only')
         return None
     int4 = models.of(o) is models.GLM53 and o.get('TP') == '2'
     drafter_url = o.get('DRAFTER')
@@ -1526,9 +1526,10 @@ class Supervisor:
                    os.path.join(REPO, 'frontend'))
 
     def pin(self):
-        """At TP=6 and TP=3 the shim and front end stay off the proxy CPUs (PROXY_CPU-7..PROXY_CPU), as the launchers do."""
+        """At TP=6, TP=8 and TP=3 the shim and front end stay off the proxy CPUs (PROXY_CPU-7..PROXY_CPU), as the launchers
+        do."""
         cpu = int(self.o.get('PROXY_CPU'))
-        if self.o.get('TP') in ('6', '3') and cpu >= 8 and shutil.which('taskset'):
+        if self.o.get('TP') in ('6', '8', '3') and cpu >= 8 and shutil.which('taskset'):
             return ['taskset', '-c', f'0-{cpu - 8}']
         return []
 
@@ -1551,8 +1552,10 @@ class Supervisor:
         if not model.shim_legacy:
             argv += ['--model-name', (model.served or (model.name,))[0], '--vocab-size', str(meta['vocab']),
                      '--eos-ids', ','.join(map(str, meta['eos_ids']))]
-        if self.o.get('TP') == '6':
+        if self.o.get('TP') in ('6', '8'):
             argv += ['--stall-timeout', '2400']
+        if self.o.get('MAX_PLP_PROMPT'):
+            argv += ['--max-plp-prompt', self.o.get('MAX_PLP_PROMPT')]
         # the longest request (prompt + max_tokens): MAX_MODEL_LEN, else the model's max positions. The shim takes the
         # smaller of it and the pool's room (pool_rows / capacity_slots - guard), and the front end reads the result from
         # the shim's hello, so the two never disagree

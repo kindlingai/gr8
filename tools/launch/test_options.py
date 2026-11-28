@@ -206,7 +206,7 @@ class ValidateTests(unittest.TestCase):
         o_qw = opt.parse(['--no-config', '--peers', '10.0.0.1', '--kv-store', 'mem:,size=2G'], {'GR8_MODEL': 'qw38'})
         opt.validate(o_qw)
         self.check(['--peers', '10.0.0.1', '--flash-cache', 'aligned'], 'glm53f only', {'GR8_MODEL': 'qw38'})
-        self.check(['--peers', PEERS, '--tp', '7'], 'want 4, 6, 3, 5 or 2')
+        self.check(['--peers', PEERS, '--tp', '7'], 'want 4, 6, 3, 5, 2 or 8')
         self.check(['--peers', PEERS, '--tp', '6'], 'names 4 boxes for --tp 6')
         self.check(['--mentat', 'localhost'], '--tp is needed')
         self.check(['--peers', PEERS], 'PLAIN=1', {'PLAIN': '1'})
@@ -933,6 +933,57 @@ class CanonicalTests(unittest.TestCase):
         p = opt.engine_plan(o, rank=2, rank_dir='/r', aux_dir='/a', home='/h', epoch=5, set_id='ab')
         self.assertIn('GR8_PF_OWN=1', p['env'])
         self.assertNotIn('/a/qo.pack', p['args'])
+
+    def test_tp8_mesh_arm(self):
+        """TP=8 on the mesh fabric (eight boxes on one switch): fp8 KV, 2,784 pages a rank, PF_OWN=3, bit-exact
+        TP=4/v1.5.0 kernel defaults, no drafter unless --dflash 1, and CP levers past SHARE_LIMIT."""
+        peers = ','.join(f'10.0.0.{i}' for i in range(1, 9))
+        def plan(*argv, rank=7):
+            o = opt.parse(['--no-config', '--peers', peers, *argv], GLM)
+            opt.validate(o)
+            return o, opt.engine_plan(o, rank=rank, rank_dir='/r', aux_dir='/a', home='/h', epoch=5, set_id='ab')
+        o, p = plan()
+        self.assertEqual((o.get('TP'), o.get('SHAPE'), o.get('KV_FORMAT') or 'fp8'), ('8', 'mesh', 'fp8'))
+        k = p['knobs']
+        self.assertEqual({x: k[x] for x in ('SHARE_LIMIT', 'CAP', 'READY_TMO', 'MTP', 'SESS', 'S2PORT', 'DFLASH', 'SPEC_ADAPT',
+                                             'PF_OWN', 'REUSE', 'CP_STEP_ROWS', 'CP_STEP_KFIT', 'CP_ONECHAIN', 'MOE_UNION_CAP')},
+                         {'SHARE_LIMIT': '32768', 'CAP': str(32768 + (2784 - 512) * 64 * 8), 'READY_TMO': '3600', 'MTP': '2',
+                          'SESS': '8', 'S2PORT': '7341', 'DFLASH': '0', 'SPEC_ADAPT': '0', 'PF_OWN': '3', 'REUSE': '1',
+                          'CP_STEP_ROWS': '8', 'CP_STEP_KFIT': '1', 'CP_ONECHAIN': '1', 'MOE_UNION_CAP': '0'})
+        for w in ('GR8_PF_OWN=3', 'GR8_CP_R=32768', 'GR8_CP_STEP_ROWS=8', 'GR8_CP_STEP_KFIT=1', 'GR8_CP_ONECHAIN=1',
+                  'GR8_TR3_W2ALL=1', 'GR8_ROUTE_OVL=1', 'GR8_ATTN_SC2=4', 'GR8_S2_ADAPT=1'):
+            self.assertIn(w, p['env'])
+        self.assertFalse(any(e.startswith(('GR8_PF_QP_ROLL', 'GR8_KV4_', 'GR8_MOE_UNION_CAP=')) for e in p['env']))
+        self.assertFalse(any(a.startswith('--dflash') for a in p['args']))
+        self.assertNotIn('--spec-adaptive', p['args'])
+        self.assertIn('/a/qo.pack', p['args'])
+        self.assertEqual(p['args'][p['args'].index('--cap') + 1], k['CAP'])
+        self.assertEqual(plan('--share-limit', '16384')[1]['knobs']['CAP'], '1310720')
+        # S2_SHARED_WATERFILL=1 automatically raises CP_STEP_ROWS and disables CP_STEP_KFIT
+        _, p = plan('--s2-shared-waterfill', '1', '--mtp', '3')
+        self.assertEqual((p['knobs']['CP_STEP_ROWS'], p['knobs']['CP_STEP_KFIT']), ('32', '0'))
+        self.assertTrue({'GR8_S2_SHARED_WATERFILL=1', 'GR8_CP_STEP_ROWS=32', 'GR8_CP_STEP_KFIT=0'} <= set(p['env']))
+        # each lever off with 0; GR8_ATTN_FLIP=1 keeps ONECHAIN off
+        _, p = plan('--cp-onechain', '0', '--cp-step-kfit', '0')
+        self.assertTrue({'GR8_CP_ONECHAIN=0', 'GR8_CP_STEP_KFIT=0'} <= set(p['env']))
+        _, p = plan('--extra-env', 'GR8_ATTN_FLIP=1')
+        self.assertFalse(any(e.startswith('GR8_CP_ONECHAIN=') for e in p['env']))
+        # int4 has no TP8 page count: refused without CAP, taken with one
+        o = opt.parse(['--no-config', '--peers', peers, '--kv-format', 'int4'], GLM)
+        opt.validate(o)
+        with self.assertRaisesRegex(opt.OptionError, 'KV_FORMAT=int4 at TP=8: no TP8 int4 page count'):
+            opt.engine_plan(o)
+        self.assertEqual(plan('--kv-format', 'int4', '--cap', '1048576')[1]['knobs']['CAP'], '1048576')
+        # --dflash 1: the drafter, its body split one KV head a rank (--nr 8), adaptive as at TP=4
+        _, p = plan('--dflash', '1')
+        self.assertEqual((p['knobs']['DFLASH'], p['knobs']['SPEC_ADAPT']), ('1', '1'))
+        self.assertIn('/a/dflash.r7.pack', p['args'])
+        self.assertIn('--spec-adaptive', p['args'])
+        plan('--drafter', 'https://huggingface.co/a/b', '--model-cache', '/c')
+        # TP=7 stays refused
+        o = opt.parse(['--no-config', '--peers', ','.join(f'10.0.0.{i}' for i in range(1, 8))], GLM)
+        with self.assertRaisesRegex(opt.OptionError, 'want 4, 6, 3, 5, 2 or 8'):
+            opt.validate(o)
 
 
 class KvStoreTests(unittest.TestCase):

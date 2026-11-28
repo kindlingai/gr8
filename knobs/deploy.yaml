@@ -55,6 +55,14 @@ knobs:
     legacy: []
     doc: >-
       The knob table library the launcher loads (tools/launch/knobs.py).
+  GR8_LOCAL_SLICES:
+    kind: path
+    unset: "unset"
+    legacy: []
+    doc: >-
+      The launcher's Hugging Face fetch, for a TP the release publishes no index slices for (TP=8): a directory holding
+      tp<N>/k<K>/rank<r>.safetensors and SHA256SUMS, checked against the release and copied into the cache. Unset:
+      the commit's own index-slices/tp<N>/ in the cache.
   GR8_MODEL:
     kind: text
     unset: "unset"

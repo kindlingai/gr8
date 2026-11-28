@@ -675,6 +675,7 @@ Read by the build or the launcher, never by the engine.
 | `GR8_HOME` | path | unset |  | docker/compose.yaml: a host directory for the home volume (logs and state). Not the bare-metal GR8_WORK_DIR. |
 | `GR8_IMAGE` | text | unset |  | docker/compose.yaml: the gr8 image to run. |
 | `GR8_KNOBS_LIB` | path | the crate's build, else bin/lib/libgr8knobs.so |  | The knob table library the launcher loads (tools/launch/knobs.py). |
+| `GR8_LOCAL_SLICES` | path | unset |  | The launcher's Hugging Face fetch, for a TP the release publishes no index slices for (TP=8): a directory holding tp<N>/k<K>/rank<r>.safetensors and SHA256SUMS, checked against the release and copied into the cache. Unset: the commit's own index-slices/tp<N>/ in the cache. |
 | `GR8_MODEL` | text | unset |  | The model the launcher and the Helm chart serve: glm53, glm53f or ds41. |
 | `GR8_NR` | text | unset |  | The tensor-parallel widths scripts/build.sh builds, the same as GR8_WIDTHS. |
 | `GR8_NVCC_CACHE` | flag | `1` | 0\|1 | 0 turns off the compile cache in front of nvcc and g++. |

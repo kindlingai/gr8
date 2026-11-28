@@ -549,6 +549,182 @@ print(json.dumps(r.check(4, 3, v)))
 """
 
 
+def rehash(root, rel):
+    """The release's hashes/ entry for a file under root, as make_release writes it."""
+    with open(os.path.join(root, rel), 'rb') as f:
+        b = f.read()
+    n = os.path.basename(rel)
+    hp = os.path.join(root, f'hashes/{n}.sha256' if rel.startswith('experts/') else f'hashes/{rel}.sha256')
+    os.makedirs(os.path.dirname(hp), exist_ok=True)
+    with open(hp, 'w') as f:
+        f.write(f'{hashlib.sha256(b).hexdigest()} {len(b)}\n')
+
+
+def make_signed_release(root, src):
+    """make_release, with the release's layer index files kept under experts/ and its TP2-4 slices cut with --set-id (as
+    the real release's are: set_id and index_sha256 in their metadata). src gets the index files and set-id.json, for
+    cutting local slices of another TP."""
+    make_release(root)
+    keep, v2.N_EXP = v2.N_EXP, NE
+    try:
+        for l in LAYERS:
+            v2synth.make_layer(src, l, (2, 3), NE, seed=l, shared=False)
+        idx = {n: modelset.sha256_file(os.path.join(src, n)) for n in os.listdir(src) if '.index.' in n}
+        for n in idx:
+            shutil.copyfile(os.path.join(src, n), os.path.join(root, 'experts', n))
+            rehash(root, f'experts/{n}')
+        with open(os.path.join(src, 'set-id.json'), 'w') as f:
+            json.dump({'set_id': 'f0' * 32, 'index_sha256': idx}, f)
+        shutil.rmtree(os.path.join(root, 'index-slices'))
+        with contextlib.redirect_stdout(io.StringIO()):
+            v2slices.main(['--v2', src, '--out', os.path.join(root, 'index-slices'), '--tp', '2-4', '--widths', '2,3',
+                           '--set-id', os.path.join(src, 'set-id.json'), '--source', f'{RELEASE}@v0.1'])
+    finally:
+        v2.N_EXP = keep
+    for d, _, files in os.walk(os.path.join(root, 'index-slices')):
+        for n in files:
+            rehash(root, os.path.relpath(os.path.join(d, n), root))
+
+
+def cut_slices(src, out, tp=8, set_id=None, sums=True):
+    """Local slices of a TP the release does not publish, as an operator cuts them (tools/convert/v2slices.py --tp N
+    --set-id), with SHA256SUMS in out/tp<N>. set_id: another weight set's id in their metadata."""
+    sid = os.path.join(src, 'set-id.json')
+    if set_id:
+        with open(sid) as f:
+            j = json.load(f)
+        j['set_id'] = set_id
+        sid = os.path.join(tempfile.mkdtemp(), 'set-id.json')
+        with open(sid, 'w') as f:
+            json.dump(j, f)
+    keep, v2.N_EXP = v2.N_EXP, NE
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            v2slices.main(['--v2', src, '--out', out, '--tp', str(tp), '--widths', '2,3', '--set-id', sid,
+                           '--source', f'{RELEASE}@v0.1'])
+    finally:
+        v2.N_EXP = keep
+    if sums:
+        write_sums(os.path.join(out, f'tp{tp}'))
+
+
+def flip_last(path):
+    with open(path, 'r+b') as f:
+        f.seek(-1, os.SEEK_END)
+        b = f.read(1)
+        f.seek(-1, os.SEEK_END)
+        f.write(bytes([b[0] ^ 1]))
+
+
+def write_sums(d):
+    lines = [f'{modelset.sha256_file(os.path.join(d, k, n))}  {k}/{n}\n'
+             for k in sorted(os.listdir(d)) if os.path.isdir(os.path.join(d, k)) for n in sorted(os.listdir(os.path.join(d, k)))]
+    with open(os.path.join(d, 'SHA256SUMS'), 'w') as f:
+        f.writelines(lines)
+
+
+@unittest.skipUnless(HAVE, 'needs numpy (the fetch reads the v2 index files with it)')
+class LocalSlicesTests(unittest.TestCase):
+    """A TP the release does not publish (TP=8 for GLM-5.3): operator-placed slices in the commit's index-slices/ or
+    $GR8_LOCAL_SLICES, checked against SHA256SUMS and the release's own set_id and index file hashes."""
+    @classmethod
+    def setUpClass(cls):
+        cls.t = tempfile.mkdtemp(prefix='gr8ls-')
+        cls.r1, cls.src = os.path.join(cls.t, 'release1'), os.path.join(cls.t, 'src')
+        os.makedirs(cls.src)
+        make_signed_release(cls.r1, cls.src)
+
+    def setUp(self):
+        self.hub = FakeHub({RELEASE: {C1: self.r1}}, {RELEASE: {'main': C1}})
+        self.env = mock.patch.dict(os.environ, {'GR8_HF_ENDPOINT': f'http://127.0.0.1:{self.hub.port}'})
+        self.env.start()
+        os.environ.pop('HF_TOKEN', None)
+        os.environ.pop(hfsource.LOCAL_SLICES, None)
+        self.logs = []
+
+    def tearDown(self):
+        self.env.stop()
+        self.hub.close()
+
+    def release(self):
+        self.cache = tempfile.mkdtemp(prefix='gr8lsc-')
+        r = hfsource.Release(self.cache, RELEASE, 'main', log=self.logs.append)
+        r.fetch_meta()
+        return r
+
+    def variant(self, r, name='bit390'):
+        return modelset.resolve_variant(name, r.v2, [r.dir])
+
+    def test_local_tp8_slices_serve_a_rank(self):
+        r = self.release()
+        cut_slices(self.src, r.slices)
+        v = self.variant(r)
+        r.fetch_rank(8, 5, v)
+        self.assertEqual(r.check(8, 5, v), [])
+        self.assertEqual(self.hub.requests(r'index-slices/tp8'), [])
+        self.assertTrue(any('TP=8 index slices are local' in m and 'publishes TP=2, TP=3, TP=4' in m for m in self.logs))
+        with open(r.marker(8, 5, v)) as f:
+            m = json.load(f)
+        self.assertEqual(sorted(m['local_slices']), [f'index-slices/tp8/k{k}/rank5.safetensors' for k in (2, 3)])
+        self.assertEqual(m['local_slices']['index-slices/tp8/k3/rank5.safetensors'],
+                         modelset.sha256_file(os.path.join(r.slices, 'tp8', 'k3', 'rank5.safetensors')))
+        same_halves(self.r1, r.v2, 3, 8, 5, lambda p: 3)
+        same_halves(self.r1, r.v2, 4, 8, 5, lambda p: 3)
+        r.fetch_rank(4, 1, v)
+        with open(r.marker(4, 1, v)) as f:
+            self.assertNotIn('local_slices', json.load(f))
+        self.assertTrue(self.hub.requests(r'index-slices/tp4/k3/rank1'))
+
+    def test_gr8_local_slices_names_a_directory_copied_in(self):
+        d = tempfile.mkdtemp(prefix='gr8lsd-')
+        cut_slices(self.src, d)
+        os.environ[hfsource.LOCAL_SLICES] = d
+        r = self.release()
+        v = self.variant(r)
+        r.fetch_rank(8, 2, v)
+        self.assertEqual(r.check(8, 2, v), [])
+        self.assertEqual(sorted(os.listdir(os.path.join(r.slices, 'tp8', 'k3'))), ['rank2.safetensors'])
+        same_halves(self.r1, r.v2, 3, 8, 2, lambda p: 3)
+
+    def test_refusals(self):
+        def refused(want, prepare=None):
+            r = self.release()
+            if prepare:
+                prepare(r.slices)
+            with self.assertRaisesRegex(modelset.ModelError, want):
+                r.whole_files(8, 1)
+
+        def tamper(d, rel):
+            flip_last(os.path.join(d, 'tp8', rel))
+
+        refused(r'no index slices for TP=8 \(it publishes TP=2, TP=3, TP=4\), and there are no local ones')
+        refused('no SHA256SUMS', lambda d: cut_slices(self.src, d, sums=False))
+        refused(r'k3/rank1\.safetensors: sha256 .*SHA256SUMS says',
+                lambda d: (cut_slices(self.src, d), tamper(d, 'k3/rank1.safetensors')))
+        refused(r'k2/rank1\.safetensors is missing',
+                lambda d: (cut_slices(self.src, d), shutil.rmtree(os.path.join(d, 'tp8', 'k2')), write_sums(os.path.join(d, 'tp8'))))
+
+        def swapped(d):
+            cut_slices(self.src, d)
+            shutil.copyfile(os.path.join(d, 'tp8', 'k2', 'rank0.safetensors'), os.path.join(d, 'tp8', 'k2', 'rank1.safetensors'))
+            write_sums(os.path.join(d, 'tp8'))
+        refused(r'k2/rank1\.safetensors: its metadata says .*tp 8, rank 0, k 2', swapped)
+        refused(r'k2/rank1\.safetensors: set_id 0e0e0e0e0e0e0e0e, the release.s is f0f0f0f0f0f0f0f0',
+                lambda d: cut_slices(self.src, d, set_id='0e' * 32))
+
+    def test_index_sha256_must_be_the_releases_index_files(self):
+        r3 = shutil.copytree(self.r1, os.path.join(tempfile.mkdtemp(), 'release3'))
+        name = 'exlr8-layer-003.index.safetensors'
+        flip_last(os.path.join(r3, 'experts', name))
+        rehash(r3, f'experts/{name}')
+        self.hub.repos[RELEASE][C2] = r3
+        self.hub.refs[RELEASE]['main'] = C2
+        r = self.release()
+        cut_slices(self.src, r.slices)
+        with self.assertRaisesRegex(modelset.ModelError, rf'index_sha256 of {name} is [0-9a-f]+, the release.s file is'):
+            r.whole_files(8, 1)
+
+
 @unittest.skipUnless(HAVE, 'needs numpy to write the synthetic release')
 class NoNumpyFetchTests(unittest.TestCase):
     """The fetch on a box without numpy: the HTTP in Python, the planning and checking in bin/g6load."""
