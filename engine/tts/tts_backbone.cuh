@@ -2541,17 +2541,31 @@ struct BackboneRunner {
 
             // Sparse MoE + Shared Expert (100% on-GPU, zero host sync)
             tic();
-            k_zc_rmsnorm_f32_to_bf16<<<M, 256, 0, stream>>>(d_residual, LW.post_attn_ln, d_norm, M, H, c.rms_norm_eps);
-
-            if (LW.tr3.valid) {
-                tts_moe_prepare_x_had(d_norm, LW.tr3, M, moe_sc, stream);
-                if (LW.tr3.has_shared) {
+            if (LW.tr3.valid && H == MOE_HID && W->mode != WeightMode::RefF32) {
+                const bf16* wg = (W->mode == WeightMode::Native && LW.shared_expert_gate_nat.valid() &&
+                                  LW.shared_expert_gate_nat.fmt == g6emb::FMT_BF16)
+                    ? LW.shared_expert_gate_nat.bf16 : LW.shared_expert_gate.bf16;
+                const bool fuse_sh_gate = LW.tr3.has_shared && (wg != nullptr);
+                k_tts_post_attn_ln_xhad_shgate<<<M, 512, 0, stream>>>(
+                    d_residual, LW.post_attn_ln, LW.tr3.sg, fuse_sh_gate ? wg : nullptr,
+                    d_norm, moe_sc.x_had, d_shared_gate, M, c.rms_norm_eps);
+                if (!LW.tr3.has_shared) {
+                    proj_shared_expert(LW, M, stream);
+                } else if (!fuse_sh_gate) {
                     proj_shared_gate_only(LW, M, stream);
+                }
+            } else {
+                k_zc_rmsnorm_f32_to_bf16<<<M, 256, 0, stream>>>(d_residual, LW.post_attn_ln, d_norm, M, H, c.rms_norm_eps);
+                if (LW.tr3.valid) {
+                    tts_moe_prepare_x_had(d_norm, LW.tr3, M, moe_sc, stream);
+                    if (LW.tr3.has_shared) {
+                        proj_shared_gate_only(LW, M, stream);
+                    } else {
+                        proj_shared_expert(LW, M, stream);
+                    }
                 } else {
                     proj_shared_expert(LW, M, stream);
                 }
-            } else {
-                proj_shared_expert(LW, M, stream);
             }
 
             proj_f32(d_norm, LW.router_gate, LW.router_gate_nat, d_router_logits, M, c.num_experts, H, false, stream);
@@ -2809,18 +2823,32 @@ struct BackboneRunner {
                                        size_t(M) * H * sizeof(float), cudaMemcpyDeviceToHost, stream));
             }
             tic();
-            k_zc_rmsnorm_f32_to_bf16<<<M, 256, 0, stream>>>(d_residual, LW.post_attn_ln, d_norm, M, H, c.rms_norm_eps);
-
-            if (LW.tr3.valid) {
-                tts_moe_prepare_x_had(d_norm, LW.tr3, M, moe_sc, stream);
-                if (LW.tr3.has_shared) {
-                    proj_shared_gate_only(LW, M, stream);
-                } else {
+            if (LW.tr3.valid && H == MOE_HID && W->mode != WeightMode::RefF32) {
+                const bf16* wg = (W->mode == WeightMode::Native && LW.shared_expert_gate_nat.valid() &&
+                                  LW.shared_expert_gate_nat.fmt == g6emb::FMT_BF16)
+                    ? LW.shared_expert_gate_nat.bf16 : LW.shared_expert_gate.bf16;
+                const bool fuse_sh_gate = LW.tr3.has_shared && (wg != nullptr);
+                k_tts_post_attn_ln_xhad_shgate<<<M, 512, 0, stream>>>(
+                    d_residual, LW.post_attn_ln, LW.tr3.sg, fuse_sh_gate ? wg : nullptr,
+                    d_norm, moe_sc.x_had, d_shared_gate, M, c.rms_norm_eps);
+                if (!LW.tr3.has_shared) {
                     proj_shared_expert(LW, M, stream);
+                } else if (!fuse_sh_gate) {
+                    proj_shared_gate_only(LW, M, stream);
                 }
             } else {
-                // Dense/BF16 shared expert (and gate)
-                proj_shared_expert(LW, M, stream);
+                k_zc_rmsnorm_f32_to_bf16<<<M, 256, 0, stream>>>(d_residual, LW.post_attn_ln, d_norm, M, H, c.rms_norm_eps);
+                if (LW.tr3.valid) {
+                    tts_moe_prepare_x_had(d_norm, LW.tr3, M, moe_sc, stream);
+                    if (LW.tr3.has_shared) {
+                        proj_shared_gate_only(LW, M, stream);
+                    } else {
+                        proj_shared_expert(LW, M, stream);
+                    }
+                } else {
+                    // Dense/BF16 shared expert (and gate)
+                    proj_shared_expert(LW, M, stream);
+                }
             }
 
             // Router
