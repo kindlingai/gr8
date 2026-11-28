@@ -780,6 +780,7 @@ __global__ void k_gdn_conv1d_dec(const bf16* __restrict__ qkv_raw,
 // Recurrent Gated Delta Rule + GatedRMSNorm(plain weight * silu(z)) over a contiguous segment for one slot.
 // Grid: (nh_v = 32), Block: 256 (v = tid & 127, kh = tid >> 7, each thread holds 64 rows of S[128,128]).
 // Uses distinct sp_kv / sp_delta / sp_out shared arrays to guarantee zero WAR/WAW hazards across kh=0/1 warps.
+template <bool BF16_S>
 __global__ void k_gdn_rec_norm_seg(const bf16* __restrict__ qkv_conv,
                                    const float* __restrict__ a_in,
                                    const float* __restrict__ b_in,
@@ -787,7 +788,7 @@ __global__ void k_gdn_rec_norm_seg(const bf16* __restrict__ qkv_conv,
                                    const float* __restrict__ A_log,
                                    const float* __restrict__ dt_bias,
                                    const float* __restrict__ norm_w,
-                                   float* __restrict__ S_all,
+                                   void* __restrict__ S_all,
                                    bf16* __restrict__ core_out,
                                    int nh_k, int nh_v, int slot, int row0, int pos0, int len, float eps) {
     const int hv = blockIdx.x;
@@ -809,12 +810,17 @@ __global__ void k_gdn_rec_norm_seg(const bf16* __restrict__ qkv_conv,
     __shared__ float qwarp[4];
     __shared__ float kwarp[4];
 
-    float* S_head = S_all + (size_t(slot) * nh_v + hv) * (128 * 128);
+    const size_t head_off = (size_t(slot) * nh_v + hv) * (128 * 128);
     float s_col[64];
     if (pos0 == 0) {
         #pragma unroll
         for (int i = 0; i < 64; ++i) s_col[i] = 0.0f;
+    } else if constexpr (BF16_S) {
+        const bf16* S_head = static_cast<const bf16*>(S_all) + head_off;
+        #pragma unroll
+        for (int i = 0; i < 64; ++i) s_col[i] = __bfloat162float(S_head[(k_base + i) * 128 + v]);
     } else {
+        const float* S_head = static_cast<const float*>(S_all) + head_off;
         #pragma unroll
         for (int i = 0; i < 64; ++i) s_col[i] = S_head[(k_base + i) * 128 + v];
     }
@@ -906,17 +912,23 @@ __global__ void k_gdn_rec_norm_seg(const bf16* __restrict__ qkv_conv,
         __syncthreads();
     }
 
-    #pragma unroll
-    for (int i = 0; i < 64; ++i) S_head[(k_base + i) * 128 + v] = s_col[i];
+    if constexpr (BF16_S) {
+        bf16* S_head = static_cast<bf16*>(S_all) + head_off;
+        #pragma unroll
+        for (int i = 0; i < 64; ++i) S_head[(k_base + i) * 128 + v] = __float2bfloat16_rn(s_col[i]);
+    } else {
+        float* S_head = static_cast<float*>(S_all) + head_off;
+        #pragma unroll
+        for (int i = 0; i < 64; ++i) S_head[(k_base + i) * 128 + v] = s_col[i];
+    }
 }
 
-// Fused single-token decode GDN conv1d (Ring-4, k=4) + vectorized float4 S_head recurrence + single-warp
-// GatedRMSNorm + optional direct H128 rotation into Trellis `out_proj` A-fragment buffer (`x_rot_out`).
-// Eliminates:
-//   - separate `k_gdn_conv1d_dec` launch & `d_qkv2` DRAM round-trip (30 launches/step),
-//   - scalar 32-bit `S_head` loads/stores & 64-reg/thread spills (uses 512 threads, float4 LDG/STG.128, 32 regs/thread),
-//   - `d_attn_out` round-trip + `k_tts_scale_rot_h16_row` launch across all Trellis `out_proj` GDN layers!
+// Fused single-token decode GDN conv1d (Ring-4, k=4) + vectorized 128-bit S_head recurrence (BF16 `uint4` in Native,
+// FP32 `float4` in Ref) + single-warp GatedRMSNorm + optional direct H128 rotation into Trellis `out_proj`.
+// With BF16_S=true, uses 32 half-warps x 16 lanes (4 rows x 8 cols = 4 x LDG.128/STG.128 per thread), halving
+// GDN state DRAM traffic (503 -> 251 MB/step at m4, 1.01 GB -> 503 MB/step at m8) while keeping all math in FP32!
 // Grid: (M * nh_v), Block: 512 (16 warps x 32 lanes).
+template <bool BF16_S>
 __global__ void __launch_bounds__(512) k_gdn_conv_rec_norm_dec(
     const bf16* __restrict__ qkv_raw,
     const float* __restrict__ conv_w,
@@ -927,7 +939,7 @@ __global__ void __launch_bounds__(512) k_gdn_conv_rec_norm_dec(
     const float* __restrict__ A_log,
     const float* __restrict__ dt_bias,
     const float* __restrict__ norm_w,
-    float* __restrict__ S_all,
+    void* __restrict__ S_all,
     bf16* __restrict__ core_out,
     const __half* __restrict__ out_proj_suh,
     uint8_t* __restrict__ x_rot_out,
@@ -951,7 +963,7 @@ __global__ void __launch_bounds__(512) k_gdn_conv_rec_norm_dec(
     const int lane = tid & 31;   // 0..31
 
     __shared__ float sq[128], sk[128], sv_in[128];
-    __shared__ float4 sp_red[16][32];
+    __shared__ float4 sp_red[BF16_S ? 32 : 16][32];
     __shared__ float4 sp_delta[32];
     __shared__ float s_meta[2], qwarp[4], kwarp[4];
 
@@ -1008,76 +1020,165 @@ __global__ void __launch_bounds__(512) k_gdn_conv_rec_norm_dec(
     }
     __syncthreads();
 
-    // Phase 3: Vectorized 128-bit float4 `S_head` decay + kv read + delta update + out read.
-    // 16 warps x 8 rows/warp = 128 rows; 32 lanes x float4 = 128 cols; only 32 floats/thread in registers!
+    // Phase 3: Vectorized 128-bit `S_head` decay + kv read + delta update + out read (all math in FP32 registers).
     const float decay = s_meta[0];
     const float beta = s_meta[1];
-    float4* S4 = reinterpret_cast<float4*>(S_all + (size_t(slot) * nh_v + hv) * (128 * 128));
-    const int k_base = warp * 8;
-    float4 s_col[8];
-    float4 kv_part = make_float4(0.f, 0.f, 0.f, 0.f);
-    if (pos == 0) {
+    const size_t head_off = (size_t(slot) * nh_v + hv) * (128 * 128);
+    constexpr int N_RED = BF16_S ? 32 : 16;
+
+    if constexpr (BF16_S) {
+        // 32 half-warps x 16 lanes: each thread owns 4 rows x 8 cols (4 x 128-bit uint4 LDG.128/STG.128).
+        const int hw = tid >> 4; // 0..31
+        const int hl = tid & 15; // 0..15 -> cols hl*8 .. hl*8+7
+        const int k_base = hw * 4;
+        uint4* S4 = reinterpret_cast<uint4*>(static_cast<bf16*>(S_all) + head_off);
+
+        float4 s_lo[4], s_hi[4];
+        float4 kv_lo = make_float4(0.f, 0.f, 0.f, 0.f);
+        float4 kv_hi = make_float4(0.f, 0.f, 0.f, 0.f);
+        if (pos == 0) {
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                s_lo[i] = make_float4(0.f, 0.f, 0.f, 0.f);
+                s_hi[i] = make_float4(0.f, 0.f, 0.f, 0.f);
+            }
+        } else {
+            // Issue all 4 uint4 (128-bit) loads up front to overlap LPDDR5X latency!
+            uint4 raw4[4];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                raw4[i] = S4[(k_base + i) * 16 + hl];
+            }
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float2 a0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw4[i].x));
+                const float2 a1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw4[i].y));
+                const float2 a2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw4[i].z));
+                const float2 a3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw4[i].w));
+                const float4 lo = make_float4(a0.x * decay, a0.y * decay, a1.x * decay, a1.y * decay);
+                const float4 hi = make_float4(a2.x * decay, a2.y * decay, a3.x * decay, a3.y * decay);
+                s_lo[i] = lo;
+                s_hi[i] = hi;
+                const float k_val = sk[k_base + i];
+                kv_lo.x = fmaf(lo.x, k_val, kv_lo.x); kv_lo.y = fmaf(lo.y, k_val, kv_lo.y);
+                kv_lo.z = fmaf(lo.z, k_val, kv_lo.z); kv_lo.w = fmaf(lo.w, k_val, kv_lo.w);
+                kv_hi.x = fmaf(hi.x, k_val, kv_hi.x); kv_hi.y = fmaf(hi.y, k_val, kv_hi.y);
+                kv_hi.z = fmaf(hi.z, k_val, kv_hi.z); kv_hi.w = fmaf(hi.w, k_val, kv_hi.w);
+            }
+        }
+        sp_red[hw][hl * 2 + 0] = kv_lo;
+        sp_red[hw][hl * 2 + 1] = kv_hi;
+        __syncthreads();
+
+        if (warp == 0) {
+            float4 kt = make_float4(0.f, 0.f, 0.f, 0.f);
+            #pragma unroll
+            for (int w = 0; w < 32; ++w) {
+                const float4 p = sp_red[w][lane];
+                kt.x += p.x; kt.y += p.y; kt.z += p.z; kt.w += p.w;
+            }
+            const int v0 = lane * 4;
+            sp_delta[lane] = make_float4(
+                (sv_in[v0 + 0] - kt.x) * beta,
+                (sv_in[v0 + 1] - kt.y) * beta,
+                (sv_in[v0 + 2] - kt.z) * beta,
+                (sv_in[v0 + 3] - kt.w) * beta);
+        }
+        __syncthreads();
+
+        const float4 dv_lo = sp_delta[hl * 2 + 0];
+        const float4 dv_hi = sp_delta[hl * 2 + 1];
+        float4 out_lo = make_float4(0.f, 0.f, 0.f, 0.f);
+        float4 out_hi = make_float4(0.f, 0.f, 0.f, 0.f);
         #pragma unroll
-        for (int i = 0; i < 8; ++i) s_col[i] = make_float4(0.f, 0.f, 0.f, 0.f);
+        for (int i = 0; i < 4; ++i) {
+            const int k = k_base + i;
+            const float k_val = sk[k];
+            const float q_val = sq[k];
+            float4 lo, hi;
+            lo.x = fmaf(k_val, dv_lo.x, s_lo[i].x); lo.y = fmaf(k_val, dv_lo.y, s_lo[i].y);
+            lo.z = fmaf(k_val, dv_lo.z, s_lo[i].z); lo.w = fmaf(k_val, dv_lo.w, s_lo[i].w);
+            hi.x = fmaf(k_val, dv_hi.x, s_hi[i].x); hi.y = fmaf(k_val, dv_hi.y, s_hi[i].y);
+            hi.z = fmaf(k_val, dv_hi.z, s_hi[i].z); hi.w = fmaf(k_val, dv_hi.w, s_hi[i].w);
+            S4[k * 16 + hl] = make_uint4(
+                g6emb::emb_pack_bf2(lo.x, lo.y), g6emb::emb_pack_bf2(lo.z, lo.w),
+                g6emb::emb_pack_bf2(hi.x, hi.y), g6emb::emb_pack_bf2(hi.z, hi.w));
+            out_lo.x = fmaf(lo.x, q_val, out_lo.x); out_lo.y = fmaf(lo.y, q_val, out_lo.y);
+            out_lo.z = fmaf(lo.z, q_val, out_lo.z); out_lo.w = fmaf(lo.w, q_val, out_lo.w);
+            out_hi.x = fmaf(hi.x, q_val, out_hi.x); out_hi.y = fmaf(hi.y, q_val, out_hi.y);
+            out_hi.z = fmaf(hi.z, q_val, out_hi.z); out_hi.w = fmaf(hi.w, q_val, out_hi.w);
+        }
+        sp_red[hw][hl * 2 + 0] = out_lo;
+        sp_red[hw][hl * 2 + 1] = out_hi;
+        __syncthreads();
     } else {
+        float4* S4 = reinterpret_cast<float4*>(static_cast<float*>(S_all) + head_off);
+        const int k_base = warp * 8;
+        float4 s_col[8];
+        float4 kv_part = make_float4(0.f, 0.f, 0.f, 0.f);
+        if (pos == 0) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) s_col[i] = make_float4(0.f, 0.f, 0.f, 0.f);
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int k = k_base + i;
+                const float4 raw = S4[k * 32 + lane];
+                const float4 sv = make_float4(raw.x * decay, raw.y * decay, raw.z * decay, raw.w * decay);
+                s_col[i] = sv;
+                const float k_val = sk[k];
+                kv_part.x = fmaf(sv.x, k_val, kv_part.x);
+                kv_part.y = fmaf(sv.y, k_val, kv_part.y);
+                kv_part.z = fmaf(sv.z, k_val, kv_part.z);
+                kv_part.w = fmaf(sv.w, k_val, kv_part.w);
+            }
+        }
+        sp_red[warp][lane] = kv_part;
+        __syncthreads();
+
+        if (warp == 0) {
+            float4 kt = make_float4(0.f, 0.f, 0.f, 0.f);
+            #pragma unroll
+            for (int w = 0; w < 16; ++w) {
+                const float4 p = sp_red[w][lane];
+                kt.x += p.x; kt.y += p.y; kt.z += p.z; kt.w += p.w;
+            }
+            const int v0 = lane * 4;
+            sp_delta[lane] = make_float4(
+                (sv_in[v0 + 0] - kt.x) * beta,
+                (sv_in[v0 + 1] - kt.y) * beta,
+                (sv_in[v0 + 2] - kt.z) * beta,
+                (sv_in[v0 + 3] - kt.w) * beta);
+        }
+        __syncthreads();
+
+        const float4 dv = sp_delta[lane];
+        float4 out_part = make_float4(0.f, 0.f, 0.f, 0.f);
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const int k = k_base + i;
-            const float4 raw = S4[k * 32 + lane];
-            const float4 sv = make_float4(raw.x * decay, raw.y * decay, raw.z * decay, raw.w * decay);
-            s_col[i] = sv;
             const float k_val = sk[k];
-            kv_part.x = fmaf(sv.x, k_val, kv_part.x);
-            kv_part.y = fmaf(sv.y, k_val, kv_part.y);
-            kv_part.z = fmaf(sv.z, k_val, kv_part.z);
-            kv_part.w = fmaf(sv.w, k_val, kv_part.w);
+            const float q_val = sq[k];
+            float4 sv;
+            sv.x = fmaf(k_val, dv.x, s_col[i].x);
+            sv.y = fmaf(k_val, dv.y, s_col[i].y);
+            sv.z = fmaf(k_val, dv.z, s_col[i].z);
+            sv.w = fmaf(k_val, dv.w, s_col[i].w);
+            S4[k * 32 + lane] = sv;
+            out_part.x = fmaf(sv.x, q_val, out_part.x);
+            out_part.y = fmaf(sv.y, q_val, out_part.y);
+            out_part.z = fmaf(sv.z, q_val, out_part.z);
+            out_part.w = fmaf(sv.w, q_val, out_part.w);
         }
+        sp_red[warp][lane] = out_part;
+        __syncthreads();
     }
-    sp_red[warp][lane] = kv_part;
-    __syncthreads();
-
-    if (warp == 0) {
-        float4 kt = make_float4(0.f, 0.f, 0.f, 0.f);
-        #pragma unroll
-        for (int w = 0; w < 16; ++w) {
-            const float4 p = sp_red[w][lane];
-            kt.x += p.x; kt.y += p.y; kt.z += p.z; kt.w += p.w;
-        }
-        const int v0 = lane * 4;
-        sp_delta[lane] = make_float4(
-            (sv_in[v0 + 0] - kt.x) * beta,
-            (sv_in[v0 + 1] - kt.y) * beta,
-            (sv_in[v0 + 2] - kt.z) * beta,
-            (sv_in[v0 + 3] - kt.w) * beta);
-    }
-    __syncthreads();
-
-    const float4 dv = sp_delta[lane];
-    float4 out_part = make_float4(0.f, 0.f, 0.f, 0.f);
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        const int k = k_base + i;
-        const float k_val = sk[k];
-        const float q_val = sq[k];
-        float4 sv;
-        sv.x = fmaf(k_val, dv.x, s_col[i].x);
-        sv.y = fmaf(k_val, dv.y, s_col[i].y);
-        sv.z = fmaf(k_val, dv.z, s_col[i].z);
-        sv.w = fmaf(k_val, dv.w, s_col[i].w);
-        S4[k * 32 + lane] = sv;
-        out_part.x = fmaf(sv.x, q_val, out_part.x);
-        out_part.y = fmaf(sv.y, q_val, out_part.y);
-        out_part.z = fmaf(sv.z, q_val, out_part.z);
-        out_part.w = fmaf(sv.w, q_val, out_part.w);
-    }
-    sp_red[warp][lane] = out_part;
-    __syncthreads();
 
     // Phase 4: Single-warp GatedRMSNorm (+ direct H128 rotation into Trellis `out_proj` when enabled).
     if (warp == 0) {
         float4 ot = make_float4(0.f, 0.f, 0.f, 0.f);
         #pragma unroll
-        for (int w = 0; w < 16; ++w) {
+        for (int w = 0; w < N_RED; ++w) {
             const float4 p = sp_red[w][lane];
             ot.x += p.x; ot.y += p.y; ot.z += p.z; ot.w += p.w;
         }
@@ -1110,6 +1211,7 @@ __global__ void __launch_bounds__(512) k_gdn_conv_rec_norm_dec(
 
 // Batched single-token decode GDN recurrence + GatedRMSNorm (kept for traced/non-fused paths).
 // Grid: (M * nh_v), Block: 256.
+template <bool BF16_S>
 __global__ void k_gdn_rec_norm_dec(const bf16* __restrict__ qkv_conv,
                                    const float* __restrict__ a_in,
                                    const float* __restrict__ b_in,
@@ -1117,7 +1219,7 @@ __global__ void k_gdn_rec_norm_dec(const bf16* __restrict__ qkv_conv,
                                    const float* __restrict__ A_log,
                                    const float* __restrict__ dt_bias,
                                    const float* __restrict__ norm_w,
-                                   float* __restrict__ S_all,
+                                   void* __restrict__ S_all,
                                    bf16* __restrict__ core_out,
                                    const int* __restrict__ d_slots,
                                    const int* __restrict__ d_pos,
@@ -1173,13 +1275,22 @@ __global__ void k_gdn_rec_norm_dec(const bf16* __restrict__ qkv_conv,
 
     const float decay = s_meta[0];
     const float beta = s_meta[1];
-    float* S_head = S_all + (size_t(slot) * nh_v + hv) * (128 * 128);
+    const size_t head_off = (size_t(slot) * nh_v + hv) * (128 * 128);
     float s_col[64];
     float kv_part = 0.0f;
     if (pos == 0) {
         #pragma unroll
         for (int i = 0; i < 64; ++i) s_col[i] = 0.0f;
+    } else if constexpr (BF16_S) {
+        const bf16* S_head = static_cast<const bf16*>(S_all) + head_off;
+        #pragma unroll
+        for (int i = 0; i < 64; ++i) {
+            const float sv = __bfloat162float(S_head[(k_base + i) * 128 + v]) * decay;
+            s_col[i] = sv;
+            kv_part = fmaf(sv, sk[k_base + i], kv_part);
+        }
     } else {
+        const float* S_head = static_cast<const float*>(S_all) + head_off;
         #pragma unroll
         for (int i = 0; i < 64; ++i) {
             const float sv = S_head[(k_base + i) * 128 + v] * decay;
@@ -1199,7 +1310,11 @@ __global__ void k_gdn_rec_norm_dec(const bf16* __restrict__ qkv_conv,
     #pragma unroll
     for (int i = 0; i < 64; ++i) {
         const float sv = fmaf(sk[k_base + i], delta_v, s_col[i]);
-        S_head[(k_base + i) * 128 + v] = sv;
+        if constexpr (BF16_S) {
+            static_cast<bf16*>(S_all)[head_off + (k_base + i) * 128 + v] = __float2bfloat16_rn(sv);
+        } else {
+            static_cast<float*>(S_all)[head_off + (k_base + i) * 128 + v] = sv;
+        }
         out_part = fmaf(sv, sq[k_base + i], out_part);
     }
     if (kh == 1) sp_out[v] = out_part;
@@ -1875,13 +1990,15 @@ struct BackboneRunner {
 
     // Persistent per-slot caches
     bool use_fp8_kv = false;
+    bool use_bf16_gdn_s = false;
     std::vector<bf16*> k_caches;    // [L], non-null for full-attn layers when !use_fp8_kv: [max_slots, cap, 2, 256] BF16
     std::vector<bf16*> v_caches;    // [L]
     std::vector<uint8_t*> k_caches_fp8; // [L], non-null for full-attn layers when use_fp8_kv: [max_slots, cap, 2, 256] E4M3
     std::vector<uint8_t*> v_caches_fp8; // [L]
     std::vector<float*> k_scales;   // [L], [max_slots, cap, 2] FP32
     std::vector<float*> v_scales;   // [L]
-    std::vector<float*> gdn_S;      // [L], non-null for GDN layers: [max_slots, 32, 128, 128]
+    std::vector<float*> gdn_S;      // [L], non-null for GDN layers when !use_bf16_gdn_s: [max_slots, 32, 128, 128] FP32
+    std::vector<bf16*> gdn_S_bf16;  // [L], non-null for GDN layers when use_bf16_gdn_s: [max_slots, 32, 128, 128] BF16
     std::vector<float*> gdn_conv;   // [L], non-null for GDN layers: [max_slots, 4, 8192]
     float* d_attn_part_o = nullptr; // [max_graph_M, nq, 8, 256] Split-KV scratch
     float* d_attn_part_m = nullptr; // [max_graph_M, nq, 8]
@@ -1966,13 +2083,15 @@ struct BackboneRunner {
         for (auto*& p : k_scales) freep(p);
         for (auto*& p : v_scales) freep(p);
         for (auto*& p : gdn_S) freep(p);
+        for (auto*& p : gdn_S_bf16) freep(p);
         for (auto*& p : gdn_conv) freep(p);
         k_caches.clear(); v_caches.clear();
         k_caches_fp8.clear(); v_caches_fp8.clear();
         k_scales.clear(); v_scales.clear();
-        gdn_S.clear(); gdn_conv.clear();
+        gdn_S.clear(); gdn_S_bf16.clear(); gdn_conv.clear();
         freep(d_attn_part_o); freep(d_attn_part_m); freep(d_attn_part_l);
         use_fp8_kv = false;
+        use_bf16_gdn_s = false;
         freep(d_rows); freep(d_slots); freep(d_pos); freep(d_residual); freep(d_res_delta);
         freep(d_moe_routed_f32); freep(d_ref_x_f32); freep(d_ref_y_f32); freep(d_norm);
         freep(d_qkv); freep(d_qkv2); freep(d_q_ready); freep(d_kv_tmp); freep(d_attn_out);
@@ -2019,6 +2138,7 @@ struct BackboneRunner {
         const int n_cand = c.main_candidates();
 
         use_fp8_kv = (W->mode == WeightMode::Native && c.head_dim == 256 && c.num_heads == c.num_kv_heads * 8);
+        use_bf16_gdn_s = (W->mode == WeightMode::Native);
         k_caches.assign(size_t(L), nullptr);
         v_caches.assign(size_t(L), nullptr);
         k_caches_fp8.assign(size_t(L), nullptr);
@@ -2026,6 +2146,7 @@ struct BackboneRunner {
         k_scales.assign(size_t(L), nullptr);
         v_scales.assign(size_t(L), nullptr);
         gdn_S.assign(size_t(L), nullptr);
+        gdn_S_bf16.assign(size_t(L), nullptr);
         gdn_conv.assign(size_t(L), nullptr);
 
         state_bytes = 0;
@@ -2052,13 +2173,20 @@ struct BackboneRunner {
                     state_bytes += 2 * kv_b;
                 }
             } else {
-                const size_t s_b = size_t(max_slots) * c.gdn_vh * c.gdn_kd * c.gdn_vd * sizeof(float);
                 const size_t cv_b = size_t(max_slots) * c.gdn_conv * qkv_dim * sizeof(float);
-                TTS_CK(cudaMalloc(&gdn_S[size_t(l)], s_b));
                 TTS_CK(cudaMalloc(&gdn_conv[size_t(l)], cv_b));
-                TTS_CK(cudaMemset(gdn_S[size_t(l)], 0, s_b));
                 TTS_CK(cudaMemset(gdn_conv[size_t(l)], 0, cv_b));
-                state_bytes += s_b + cv_b;
+                if (use_bf16_gdn_s) {
+                    const size_t s_b = size_t(max_slots) * c.gdn_vh * c.gdn_kd * c.gdn_vd * sizeof(bf16);
+                    TTS_CK(cudaMalloc(&gdn_S_bf16[size_t(l)], s_b));
+                    TTS_CK(cudaMemset(gdn_S_bf16[size_t(l)], 0, s_b));
+                    state_bytes += s_b + cv_b;
+                } else {
+                    const size_t s_b = size_t(max_slots) * c.gdn_vh * c.gdn_kd * c.gdn_vd * sizeof(float);
+                    TTS_CK(cudaMalloc(&gdn_S[size_t(l)], s_b));
+                    TTS_CK(cudaMemset(gdn_S[size_t(l)], 0, s_b));
+                    state_bytes += s_b + cv_b;
+                }
             }
         }
 
@@ -2377,14 +2505,25 @@ struct BackboneRunner {
 
                 const bool fuse_out_rot = (W->mode == WeightMode::Native && LW.out_proj_nat.valid() &&
                                            LW.out_proj_nat.fmt == g6emb::FMT_TRELLIS && M <= 64);
-                k_gdn_conv_rec_norm_dec<<<M * c.gdn_vh, 512, 0, stream>>>(
-                    d_qkv, LW.conv1d, gdn_conv[size_t(l)],
-                    d_ab, d_ab + size_t(M) * c.gdn_vh, d_q_ready,
-                    LW.A_log, LW.dt_bias, LW.gdn_norm, gdn_S[size_t(l)], d_attn_out,
-                    fuse_out_rot ? LW.out_proj_nat.suh : nullptr,
-                    fuse_out_rot ? dense_ws.emb_ws.x_rot : nullptr,
-                    fuse_out_rot ? dense_ws.d_row_scale : nullptr,
-                    dev_slots, dev_pos, M, c.gdn_kh, c.gdn_vh, c.rms_norm_eps);
+                if (use_bf16_gdn_s) {
+                    k_gdn_conv_rec_norm_dec<true><<<M * c.gdn_vh, 512, 0, stream>>>(
+                        d_qkv, LW.conv1d, gdn_conv[size_t(l)],
+                        d_ab, d_ab + size_t(M) * c.gdn_vh, d_q_ready,
+                        LW.A_log, LW.dt_bias, LW.gdn_norm, gdn_S_bf16[size_t(l)], d_attn_out,
+                        fuse_out_rot ? LW.out_proj_nat.suh : nullptr,
+                        fuse_out_rot ? dense_ws.emb_ws.x_rot : nullptr,
+                        fuse_out_rot ? dense_ws.d_row_scale : nullptr,
+                        dev_slots, dev_pos, M, c.gdn_kh, c.gdn_vh, c.rms_norm_eps);
+                } else {
+                    k_gdn_conv_rec_norm_dec<false><<<M * c.gdn_vh, 512, 0, stream>>>(
+                        d_qkv, LW.conv1d, gdn_conv[size_t(l)],
+                        d_ab, d_ab + size_t(M) * c.gdn_vh, d_q_ready,
+                        LW.A_log, LW.dt_bias, LW.gdn_norm, gdn_S[size_t(l)], d_attn_out,
+                        fuse_out_rot ? LW.out_proj_nat.suh : nullptr,
+                        fuse_out_rot ? dense_ws.emb_ws.x_rot : nullptr,
+                        fuse_out_rot ? dense_ws.d_row_scale : nullptr,
+                        dev_slots, dev_pos, M, c.gdn_kh, c.gdn_vh, c.rms_norm_eps);
+                }
 
                 if (fuse_out_rot) {
                     tts_native_trellis_f32_from_rot(LW.out_proj_nat, d_residual, M, true, dense_ws, stream);
@@ -2579,21 +2718,39 @@ struct BackboneRunner {
                 if (is_single_slot_seg) {
                     k_gdn_conv1d_seg<<<(qkv_dim + 255) / 256, 256, 0, stream>>>(
                         d_qkv, LW.conv1d, gdn_conv[size_t(l)], d_qkv2, qkv_dim, seg_slot, 0, seg_pos0, M);
-                    k_gdn_rec_norm_seg<<<c.gdn_vh, 256, 0, stream>>>(
-                        d_qkv2, d_ab, d_ab + size_t(M) * c.gdn_vh, d_q_ready,
-                        LW.A_log, LW.dt_bias, LW.gdn_norm, gdn_S[size_t(l)], d_attn_out,
-                        c.gdn_kh, c.gdn_vh, seg_slot, 0, seg_pos0, M, c.rms_norm_eps);
+                    if (use_bf16_gdn_s) {
+                        k_gdn_rec_norm_seg<true><<<c.gdn_vh, 256, 0, stream>>>(
+                            d_qkv2, d_ab, d_ab + size_t(M) * c.gdn_vh, d_q_ready,
+                            LW.A_log, LW.dt_bias, LW.gdn_norm, gdn_S_bf16[size_t(l)], d_attn_out,
+                            c.gdn_kh, c.gdn_vh, seg_slot, 0, seg_pos0, M, c.rms_norm_eps);
+                    } else {
+                        k_gdn_rec_norm_seg<false><<<c.gdn_vh, 256, 0, stream>>>(
+                            d_qkv2, d_ab, d_ab + size_t(M) * c.gdn_vh, d_q_ready,
+                            LW.A_log, LW.dt_bias, LW.gdn_norm, gdn_S[size_t(l)], d_attn_out,
+                            c.gdn_kh, c.gdn_vh, seg_slot, 0, seg_pos0, M, c.rms_norm_eps);
+                    }
                 } else if (!trace.enabled) {
                     const bool fuse_out_rot = (W->mode == WeightMode::Native && LW.out_proj_nat.valid() &&
                                                LW.out_proj_nat.fmt == g6emb::FMT_TRELLIS && M <= 64);
-                    k_gdn_conv_rec_norm_dec<<<M * c.gdn_vh, 512, 0, stream>>>(
-                        d_qkv, LW.conv1d, gdn_conv[size_t(l)],
-                        d_ab, d_ab + size_t(M) * c.gdn_vh, d_q_ready,
-                        LW.A_log, LW.dt_bias, LW.gdn_norm, gdn_S[size_t(l)], d_attn_out,
-                        fuse_out_rot ? LW.out_proj_nat.suh : nullptr,
-                        fuse_out_rot ? dense_ws.emb_ws.x_rot : nullptr,
-                        fuse_out_rot ? dense_ws.d_row_scale : nullptr,
-                        d_slots, d_pos, M, c.gdn_kh, c.gdn_vh, c.rms_norm_eps);
+                    if (use_bf16_gdn_s) {
+                        k_gdn_conv_rec_norm_dec<true><<<M * c.gdn_vh, 512, 0, stream>>>(
+                            d_qkv, LW.conv1d, gdn_conv[size_t(l)],
+                            d_ab, d_ab + size_t(M) * c.gdn_vh, d_q_ready,
+                            LW.A_log, LW.dt_bias, LW.gdn_norm, gdn_S_bf16[size_t(l)], d_attn_out,
+                            fuse_out_rot ? LW.out_proj_nat.suh : nullptr,
+                            fuse_out_rot ? dense_ws.emb_ws.x_rot : nullptr,
+                            fuse_out_rot ? dense_ws.d_row_scale : nullptr,
+                            d_slots, d_pos, M, c.gdn_kh, c.gdn_vh, c.rms_norm_eps);
+                    } else {
+                        k_gdn_conv_rec_norm_dec<false><<<M * c.gdn_vh, 512, 0, stream>>>(
+                            d_qkv, LW.conv1d, gdn_conv[size_t(l)],
+                            d_ab, d_ab + size_t(M) * c.gdn_vh, d_q_ready,
+                            LW.A_log, LW.dt_bias, LW.gdn_norm, gdn_S[size_t(l)], d_attn_out,
+                            fuse_out_rot ? LW.out_proj_nat.suh : nullptr,
+                            fuse_out_rot ? dense_ws.emb_ws.x_rot : nullptr,
+                            fuse_out_rot ? dense_ws.d_row_scale : nullptr,
+                            d_slots, d_pos, M, c.gdn_kh, c.gdn_vh, c.rms_norm_eps);
+                    }
                     if (fuse_out_rot) {
                         tts_native_trellis_f32_from_rot(LW.out_proj_nat, d_residual, M, true, dense_ws, stream);
                         fused_out_done = true;
@@ -2602,10 +2759,17 @@ struct BackboneRunner {
                     const size_t tot = size_t(M) * qkv_dim;
                     k_gdn_conv1d_dec<<<int((tot + 255) / 256), 256, 0, stream>>>(
                         d_qkv, LW.conv1d, gdn_conv[size_t(l)], d_qkv2, d_slots, d_pos, M, qkv_dim);
-                    k_gdn_rec_norm_dec<<<M * c.gdn_vh, 256, 0, stream>>>(
-                        d_qkv2, d_ab, d_ab + size_t(M) * c.gdn_vh, d_q_ready,
-                        LW.A_log, LW.dt_bias, LW.gdn_norm, gdn_S[size_t(l)], d_attn_out,
-                        d_slots, d_pos, M, c.gdn_kh, c.gdn_vh, c.rms_norm_eps);
+                    if (use_bf16_gdn_s) {
+                        k_gdn_rec_norm_dec<true><<<M * c.gdn_vh, 256, 0, stream>>>(
+                            d_qkv2, d_ab, d_ab + size_t(M) * c.gdn_vh, d_q_ready,
+                            LW.A_log, LW.dt_bias, LW.gdn_norm, gdn_S_bf16[size_t(l)], d_attn_out,
+                            d_slots, d_pos, M, c.gdn_kh, c.gdn_vh, c.rms_norm_eps);
+                    } else {
+                        k_gdn_rec_norm_dec<false><<<M * c.gdn_vh, 256, 0, stream>>>(
+                            d_qkv2, d_ab, d_ab + size_t(M) * c.gdn_vh, d_q_ready,
+                            LW.A_log, LW.dt_bias, LW.gdn_norm, gdn_S[size_t(l)], d_attn_out,
+                            d_slots, d_pos, M, c.gdn_kh, c.gdn_vh, c.rms_norm_eps);
+                    }
                 }
                 if (trace.enabled && l == 0) {
                     auto dl_bf = [&](const bf16* p, size_t n, std::vector<float>& dst) {
