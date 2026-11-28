@@ -328,10 +328,12 @@ uint64_t agreement_section(uint64_t seed, std::vector<std::string>* lines) {
     }
     return tx.h;
 }
-// Check every ACK subset through the C ABI, including a complete six-rank set. A Rust optimizer regression can
-// return 255 for true: branching may work, but the bool representation and promotion used by the transcript do not.
+// Check every ACK subset through the C ABI, including a complete six-rank and eight-rank (TP8) set. A Rust optimizer
+// regression can return 255 for true: branching may work, but the bool representation and promotion used by the
+// transcript do not.
 void agreement_ready_test() {
-    for (unsigned nr = 1; nr <= 6; ++nr) {
+    for (unsigned nr = 1; nr <= 8; ++nr) {
+        if (nr == 7) continue;   // TP7 is refused (control/mod.rs rank_count_ok)
         for (unsigned mask = 0; mask < (1u << nr); ++mask) {
             Notice n;
             Agreement a(nr, n);

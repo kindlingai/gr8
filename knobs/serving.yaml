@@ -44,7 +44,8 @@ knobs:
     values: "0|1"
     doc: >-
       Past R, the other ranks' head groups run as one attention call instead of one call per group, with partials
-      published in the GR8_CP_S3=0 order. Byte-exact, TP=4 only, not with GR8_ATTN_FLIP.
+      published in the GR8_CP_S3=0 order. Byte-exact, TP=4 and TP=8 (equal head groups of a multiple of 8), not with
+      GR8_ATTN_FLIP.
   GR8_CP_PF_HASH2:
     scope: agree
     kind: flag
@@ -97,6 +98,15 @@ knobs:
     doc: >-
       S2 only: a decode step past R carries at most this many rows and the CP fabric is sized for it instead of the
       widest S2 step. Sessions past R give the same tokens.
+  GR8_CP_STEP_KFIT:
+    scope: agree
+    kind: flag
+    default: "0"
+    values: "0|1"
+    doc: >-
+      With GR8_CP_STEP_ROWS: a round past R whose sessions do not fit at --mtp + 1 rows each, but do at 2 or more, takes
+      every session, each verifying at most rows / sessions - 1 drafts, instead of a cycle of capped rounds. Drafts
+      only: the target decides every token. Not with GR8_S2_SHARED_WATERFILL.
   GR8_CP_STEP_SEG:
     scope: agree
     kind: flag

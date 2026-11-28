@@ -382,6 +382,11 @@ for f in "" "-DG6_MODEL_FLASH=1 -DDEC_S2 -DG6_NR=4" "-DG6_MODEL_DS41=1 -DDEC_S2 
   "
   i=$((i + 1))
 done
+# TP8: the rank guards take 8 ranks / 7 peers (and refuse 7 and 9); an 8-rank loopback boot to ready.s2
+run_job tp8_ranks_test '
+  g++ -std=c++17 -O2 -Wall -Wextra -pthread -I "/engine/runtime" "/engine/runtime/s2/tests/tp8_ranks_test.cpp" -o "/tp8_ranks_test" ""
+  "/tp8_ranks_test"
+'
 
 # options_vectors_test in each shape (coverage checked after wait)
 i=0

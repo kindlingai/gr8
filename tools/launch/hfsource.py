@@ -21,6 +21,15 @@ whole file resumes from its .part, and the expert halves resume from fetch_ranks
 when it is set. GR8_HF_ENDPOINT points the fetches at another hub (the tests' fake one).
 
 The tokenizer and config files come from the release too, so a boot touches one repo.
+
+Local index slices (a TP the release does not publish, such as TP=8): when the hub tree has no
+index-slices/tp<N>/ for this rank, the rank takes operator-placed slices from its commit directory,
+index-slices/tp<N>/k<K>/rank<r>.safetensors, or from $GR8_LOCAL_SLICES/tp<N>/ (copied in), with a SHA256SUMS in tp<N>/
+or beside it. tools/convert/v2slices.py --tp N --set-id cuts them from the release's index files. They are used only
+when every file's sha256 is in SHA256SUMS, its metadata names this TP, rank and width, its set_id and index_sha256 equal
+those of the release's own published slices at that width, and every index_sha256 entry is the sha256 the release
+gives that layer's index file (its LFS sha256, or hashes/). Anything else refuses the boot. They are not fetched, and
+the COMPLETE marker lists them under local_slices.
 """
 import hashlib
 import json
@@ -45,6 +54,8 @@ DRAFTER_URL = models.GLM53.drafter_url
 FLASH_DRAFTER_URL = models.GLM53F.drafter_url
 META_FILES = ('config.json', 'generation_config.json', 'tokenizer.json', 'tokenizer_config.json', 'chat_template.jinja')
 CHUNK = 64 << 20
+LOCAL_SLICES = 'GR8_LOCAL_SLICES'   # a directory holding tp<N>/k<K>/rank<r>.safetensors and SHA256SUMS (local slices)
+SLICE_FORMAT = 'exlr8-v2-index-slice'
 
 
 def endpoint():
@@ -74,6 +85,38 @@ def fetch_ranks():
     """fetch_ranks.py: the range GETs, with bin/g6load planning and checking them."""
     import fetch_ranks as fr
     return fr
+
+
+def st_metadata(head):
+    """The __metadata__ of a safetensors file from its first bytes (at least 8 + the header length)."""
+    n = int.from_bytes(head[:8], 'little')
+    if n <= 0 or n > 64 << 20 or len(head) < 8 + n:
+        raise ValueError('not a safetensors header')
+    return json.loads(head[8:8 + n]).get('__metadata__') or {}
+
+
+def st_metadata_file(path):
+    with open(path, 'rb') as f:
+        n = int.from_bytes(f.read(8), 'little')
+        if n <= 0 or n > 64 << 20:
+            raise ValueError('not a safetensors header')
+        return st_metadata(n.to_bytes(8, 'little') + f.read(n))
+
+
+def read_sums(d, tp):
+    """{k<K>/rank<r>.safetensors: sha256} from SHA256SUMS in d (paths relative to d), else in its parent (paths
+    relative to the parent: tp<N>/k<K>/...). None when neither exists."""
+    for path, prefix in ((os.path.join(d, 'SHA256SUMS'), ''), (os.path.join(os.path.dirname(d), 'SHA256SUMS'), f'tp{tp}/')):
+        if not os.path.isfile(path):
+            continue
+        out = {}
+        with open(path) as f:
+            for line in f:
+                m = re.fullmatch(r'([0-9a-f]{64}) [ *](?:\./)?(\S+)\s*', line)
+                if m and m.group(2).startswith(prefix):
+                    out[m.group(2)[len(prefix):]] = m.group(1)
+        return out
+    return None
 
 
 def git_blob_id(path):
@@ -227,6 +270,7 @@ class Release:
         self.tokenizer = os.path.join(self.dir, 'tokenizer')
         self.manifests = os.path.join(self.dir, 'manifests')
         self.steering_profile = None
+        self.local = {}            # (tp, rank) -> {index-slices/... path: sha256} once local_slices checked them
 
     @property
     def commit(self):
@@ -282,8 +326,8 @@ class Release:
         t = self.repo.tree()
         r = r'\d+' if self.layout else rank
         slices = sorted(p for p in t if re.fullmatch(rf'index-slices/tp{tp}/k\d/rank{r}\.safetensors', p))
-        if not slices:
-            raise modelset.ModelError(f'{self} has no index slices for TP={tp}')
+        if not slices:   # a TP the release does not publish: the operator's own, checked against the release
+            slices = sorted(self.local_slices(tp, rank))
         # TODO: every rank fetches every dense and vocab file (about 11 GB). Once the dense loader says which
         # sharding units a rank reads, fetch only those byte ranges here.
         dense = sorted(p for p in t if p.startswith('dense/') and p.endswith('.safetensors')
@@ -295,6 +339,100 @@ class Release:
         ple = sorted(p for p in t if p.startswith('ple/'))
         drafter = sorted(p for p in t if p.startswith('drafter/') and p.endswith('.pack'))
         return slices + dense + root_dense + codec + ple + drafter + (self.vision_files() if self.vision else [])
+
+    def local_slices(self, tp, rank):
+        """{index-slices/tp<N>/k<K>/rank<r>.safetensors: sha256} of operator-placed slices for a TP the hub tree does
+        not publish, each checked (the module docstring has the rules) and in place under this commit's
+        index-slices/. Refuses the boot with ModelError on anything missing or not matching."""
+        if (tp, rank) in self.local:
+            return self.local[(tp, rank)]
+        t = self.repo.tree()
+        published = sorted({int(m.group(1)) for p in t
+                            for m in [re.fullmatch(r'index-slices/tp(\d+)/k\d/rank\d+\.safetensors', p)] if m})
+        widths = sorted({int(m.group(1)) for p in t for m in [re.fullmatch(r'index-slices/tp\d+/k(\d)/rank0\.safetensors', p)] if m})
+        root = os.environ.get(LOCAL_SLICES) or self.slices
+        d = os.path.join(root, f'tp{tp}')
+        has = ', '.join(f'TP={n}' for n in published) or 'none'
+        if not widths:
+            raise modelset.ModelError(f'{self} has no index slices for TP={tp} (it publishes none to check local ones '
+                                      'against)')
+        if not os.path.isdir(d):
+            raise modelset.ModelError(f'{self} has no index slices for TP={tp} (it publishes {has}), and there are no '
+                                      f'local ones in {d}: cut them with tools/convert/v2slices.py --tp {tp} --set-id '
+                                      f'and place them there with a SHA256SUMS ({LOCAL_SLICES} names another directory)')
+
+        def refuse(why):
+            raise modelset.ModelError(f'{self}: the local TP={tp} index slices in {d}: {why}')
+        sums = read_sums(d, tp)
+        if sums is None:
+            refuse(f'no SHA256SUMS in {d} or {os.path.dirname(d)}')
+        ranks = range(tp) if self.layout else [rank]
+        index_want = {}               # layer index file name -> the sha256 the release gives it
+        out = {}
+        for k in widths:
+            ref_path = min((p for p in t if re.fullmatch(rf'index-slices/tp\d+/k{k}/rank0\.safetensors', p)),
+                           key=lambda p: int(p.split('/')[1][2:]))
+            head = self.repo.hub.get(ref_path, 0, 8)
+            try:
+                ref = st_metadata(head + self.repo.hub.get(ref_path, 8, int.from_bytes(head, 'little')))
+                ref_index = json.loads(ref.get('index_sha256') or 'null')
+            except ValueError as e:
+                refuse(f'cannot read the release\'s {ref_path} metadata: {e}')
+            if not ref.get('set_id') or not isinstance(ref_index, dict):
+                refuse(f'the release\'s {ref_path} carries no set_id / index_sha256 to check them against')
+            for r in ranks:
+                rel = f'k{k}/rank{r}.safetensors'
+                f = os.path.join(d, rel)
+                if not os.path.isfile(f):
+                    refuse(f'{rel} is missing (every width the release publishes, {",".join(map(str, widths))}, is needed)')
+                if rel not in sums:
+                    refuse(f'{rel} is not in SHA256SUMS')
+                got = modelset.sha256_file(f)
+                if got != sums[rel]:
+                    refuse(f'{rel}: sha256 {got[:16]}, SHA256SUMS says {sums[rel][:16]}')
+                try:
+                    m = st_metadata_file(f)
+                    index = json.loads(m.get('index_sha256') or 'null')
+                except ValueError as e:
+                    refuse(f'{rel}: not an index slice ({e})')
+                if (m.get('format'), m.get('tp'), m.get('rank'), m.get('k')) != (SLICE_FORMAT, str(tp), str(r), str(k)):
+                    refuse(f'{rel}: its metadata says format {m.get("format")}, tp {m.get("tp")}, rank {m.get("rank")}, '
+                           f'k {m.get("k")}')
+                if m.get('set_id') != ref['set_id']:
+                    refuse(f'{rel}: set_id {str(m.get("set_id"))[:16]}, the release\'s is {ref["set_id"][:16]} '
+                           f'({ref_path})')
+                if index != ref_index:
+                    refuse(f'{rel}: its index_sha256 differs from the release\'s ({ref_path})')
+                for layer, sha in index.items():
+                    index_want[f'exlr8-layer-{int(layer):03d}.index.safetensors'] = sha
+                out[f'index-slices/tp{tp}/{rel}'] = got
+        where = {os.path.basename(p): p for p in t}
+        for name, sha in sorted(index_want.items()):     # the index files the slices were cut from are the release's
+            p = where.get(name)
+            lfs = (self.repo.hub.entries.get(p) or {}).get('lfs') if p else None
+            if lfs:
+                want = lfs['oid']
+            elif f'hashes/{name}.sha256' in t:
+                want = self.repo.hub.get(f'hashes/{name}.sha256', 0, t[f'hashes/{name}.sha256']).decode().split()[0]
+            else:
+                refuse(f'the release gives no sha256 for {name} to check index_sha256 against')
+            if want != sha:
+                refuse(f'index_sha256 of {name} is {sha[:16]}, the release\'s file is {want[:16]}')
+        if os.path.abspath(root) != os.path.abspath(self.slices):    # GR8_LOCAL_SLICES: into the commit's index-slices/
+            for p, sha in out.items():
+                dst = os.path.join(self.dir, p)
+                if os.path.isfile(dst) and modelset.sha256_file(dst) == sha:
+                    continue
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                shutil.copyfile(os.path.join(root, p[len('index-slices/'):]), dst + '.tmp')
+                if modelset.sha256_file(dst + '.tmp') != sha:
+                    os.unlink(dst + '.tmp')
+                    refuse(f'{p}: the copy into {self.dir} does not match')
+                os.replace(dst + '.tmp', dst)
+        self.log(f'{self}: TP={tp} index slices are local ({d}; the release publishes {has}): {len(out)} files, checked '
+                 'against SHA256SUMS, the release\'s set_id and its index file hashes; not fetched')
+        self.local[(tp, rank)] = out
+        return out
 
     def reuse(self):
         """Hard-link the files an older commit of this release left in the cache, where the hub gives the file the same
@@ -369,7 +507,8 @@ class Release:
         whole = self.whole_files(tp, rank)
         slices = [p for p in whole if p.startswith('index-slices/')]
         for p in slices:                    # first: bin/g6load plans this rank's halves from them
-            self.repo.fetch(p, os.path.join(self.dir, p))
+            if p in t:                      # local slices (a TP the release does not publish) are in place already
+                self.repo.fetch(p, os.path.join(self.dir, p))
         os.makedirs(self.v2, exist_ok=True)
         try:
             experts_left = fr.fetch_layers(self.repo.hub, self.v2, tp, {rank}, self.slices, man=variant.path,
@@ -392,7 +531,8 @@ class Release:
         except RuntimeError as e:
             raise modelset.ModelError(f'{self}: {e}')
         meter.line()
-        files = {p: t[p] for p in whole}
+        local = self.local.get((tp, rank), {})
+        files = {p: t[p] if p in t else os.path.getsize(os.path.join(self.dir, p)) for p in whole}
         files.update({os.path.relpath(os.path.join(self.v2, n), self.dir): os.path.getsize(os.path.join(self.v2, n))
                       for n in os.listdir(self.v2) if n.endswith('.safetensors')})
         m = self.marker(tp, rank, variant)
@@ -400,6 +540,7 @@ class Release:
         with open(m + '.tmp', 'w') as f:
             json.dump({'release': f'{self.repo.repo}@{self.commit}', 'tp': tp, 'rank': rank, 'variant': variant.name,
                        'variant_sha256': variant.sha256, 'files': files,
+                       **({'local_slices': {p: local[p] for p in sorted(local) if p in files}} if local else {}),
                        **({'layout_sha256': self.layout_sha256} if self.layout else {})}, f, indent=1, sort_keys=True)
             f.flush()
             os.fsync(f.fileno())

@@ -231,7 +231,7 @@ class OptionTests(unittest.TestCase):
     def test_refusals(self):
         for argv, want in ((['--tp', '6'], 'want 4, 3, 2 or 1 (glm53f)'),
                            (['--tp', '3', '--peers', '10.0.0.1,10.0.0.2,10.0.0.3', '--drafter', 'https://huggingface.co/a/b'],
-                            'runs at TP=4, TP=2 and TP=1 (split) and TP=6')):
+                            'runs at TP=4, TP=8, TP=2 and TP=1 (split) and TP=6')):
             with self.assertRaises(opt.OptionError) as e:
                 flash(*argv)
             self.assertIn(want, str(e.exception))
@@ -712,7 +712,7 @@ class RequiredTests(unittest.TestCase):
 
     def test_the_listing(self):
         glm, flash = models.describe(models.GLM53), models.describe(models.GLM53F)
-        self.assertIn('--tp       4, 6, 3, 5 or 2', glm)
+        self.assertIn('--tp       4, 6, 3, 5, 2 or 8', glm)
         self.assertIn('TP=3 bit260 else bit225', glm)
         self.assertIn(models.GLM53.release, glm)
         self.assertIn('--tp       4, 3, 2 or 1', flash)

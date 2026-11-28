@@ -1,4 +1,4 @@
-//! GR8_CP_STEP_ROWS and GR8_CP_STEP_SEG (was engine/runtime/s2/cp_rows.h): which sessions a round past R takes, so a
+//! GR8_CP_STEP_ROWS, GR8_CP_STEP_SEG and GR8_CP_STEP_KFIT (was engine/runtime/s2/cp_rows.h): which sessions a round past R takes, so a
 //! step past R carries at most n rows. The CP fabric and the CP graphs past R are sized for n rows; the round a past-R
 //! session takes holds at most n / (mtp + 1) sessions, and the others sit that round out and go in the next one, in
 //! cycles in which every decoding session gets exactly one round. A round without a past-R session keeps the full
@@ -46,16 +46,26 @@ pub struct Pick {
 
 /// The round's sessions among `cand` (the decoding sessions that are not stalled, in request-id order), `served` the
 /// ids served in the current cycle. rows = n (0 = off: everyone), per = the most rows one session's verify takes
-/// (mtp + 1), seg = GR8_CP_STEP_SEG.
-pub fn pick(cand: &[Cand], served: &[u64], rows: u32, per: u32, seg: bool) -> Pick {
+/// (mtp + 1), seg = GR8_CP_STEP_SEG. kfit = GR8_CP_STEP_KFIT: when the sessions do not fit at per rows but do at 2 or
+/// more (rows / sessions >= 2), the round takes every session, uncapped, and the C++ caps each one's verified drafts at
+/// rows / sessions - 1 (s2/cp_rows.h cp_kfit_cap) instead of a cycle of capped rounds.
+pub fn pick(cand: &[Cand], served: &[u64], rows: u32, per: u32, seg: bool, kfit: bool) -> Pick {
     let mut in_round = vec![true; cand.len()];
-    let (capped, fresh) = pick_into(cand, served, rows, per, seg, &mut in_round);
+    let (capped, fresh) = pick_into(cand, served, rows, per, seg, kfit, &mut in_round);
     Pick { in_round, capped, fresh }
 }
 
 /// `pick` without allocating: per candidate whether it is in the round goes to `in_round` (cand.len() entries);
 /// returns (capped, fresh).
-pub fn pick_into(cand: &[Cand], served: &[u64], rows: u32, per: u32, seg: bool, in_round: &mut [bool]) -> (bool, bool) {
+pub fn pick_into(
+    cand: &[Cand],
+    served: &[u64],
+    rows: u32,
+    per: u32,
+    seg: bool,
+    kfit: bool,
+    in_round: &mut [bool],
+) -> (bool, bool) {
     let in_round = &mut in_round[..cand.len()];
     in_round.fill(true);
     if rows == 0 || cand.is_empty() {
@@ -68,6 +78,9 @@ pub fn pick_into(cand: &[Cand], served: &[u64], rows: u32, per: u32, seg: bool, 
     let mixed = past < cand.len();
     if cand.len() as u64 * u64::from(per) <= u64::from(rows) && !(seg && mixed) {
         return (false, false); // everyone fits in one step past R
+    }
+    if kfit && !(seg && mixed) && u64::from(rows) / cand.len() as u64 >= 2 {
+        return (false, false); // KFIT: everyone, each with its drafts capped to fit
     }
     let fresh = cand.iter().all(|c| served.contains(&c.id));
     let open = |i: usize| fresh || !served.contains(&cand[i].id);
@@ -122,14 +135,30 @@ mod tests {
     fn cycles_take_past_sessions_first() {
         let c = |id, past| Cand { id, past };
         let cand = [c(1, true), c(2, false), c(3, true), c(4, false)];
-        let p = pick(&cand, &[], 6, 3, false);
+        let p = pick(&cand, &[], 6, 3, false, false);
         assert!(p.capped && !p.fresh);
         assert_eq!(p.in_round, vec![true, false, true, false]);
-        let p = pick(&cand, &[1, 3], 6, 3, false); // the past ones served: a step below R takes every open one
+        let p = pick(&cand, &[1, 3], 6, 3, false, false); // the past ones served: a step below R takes every open one
         assert_eq!(p.in_round, vec![false, true, false, true]);
-        let p = pick(&cand, &[1, 2, 3, 4], 6, 3, true);
+        let p = pick(&cand, &[1, 2, 3, 4], 6, 3, true, false);
         assert!(p.fresh);
-        assert!(!pick(&cand, &[], 12, 3, false).capped); // everyone fits
-        assert!(pick(&cand, &[], 12, 3, true).capped); // seg and mixed
+        assert!(!pick(&cand, &[], 12, 3, false, false).capped); // everyone fits
+        assert!(pick(&cand, &[], 12, 3, true, false).capped); // seg and mixed
+    }
+
+    // GR8_CP_STEP_KFIT (PR #139 cp_rows_test): every session in one round when each gets >= 2 rows
+    #[test]
+    fn kfit_takes_everyone_when_two_rows_each_fit() {
+        let (l, s) = (|id| Cand { id, past: true }, |id| Cand { id, past: false });
+        let four = [l(1), l(2), l(3), l(4)];
+        let a = pick(&four, &[], 8, 4, false, true);
+        assert!(!a.capped && a.in_round == vec![true; 4]);
+        assert!(pick(&four, &[], 8, 4, false, false).capped); // off: the cycle as before
+        assert!(!pick(&[l(1), l(2)], &[], 8, 4, false, true).capped); // fits anyway
+        assert!(!pick(&[l(1), l(2), l(3)], &[], 8, 4, false, true).capped); // 8 / 3 = 2 rows each
+        assert!(pick(&[l(1), l(2), l(3), l(4), l(5)], &[], 8, 4, false, true).capped); // 1 row each: the cycle
+        assert!(pick(&[l(1), s(2), l(3), s(4)], &[], 8, 4, true, true).capped); // SEG, mixed: the cycle
+        // nobody past R: everyone, uncapped
+        assert!(!pick(&[s(1), s(2), s(3), s(4)], &[], 8, 4, false, true).capped);
     }
 }

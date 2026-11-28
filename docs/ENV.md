@@ -44,13 +44,14 @@ Every rank of one engine must run the same value. The set ones that differ from 
 | `GR8_CAP_TOTAL` | int | --cap |  | The S2 logical page pool in tokens, a multiple of 64 and at least --cap: several sessions of up to --cap tokens share it, while --cap keeps sizing one session's table and the per-request buffers. It sizes the drafter's pages and GR8_RT_STORE's records. Needs GR8_RT_STORE, GR8_RT_LOCAL and GR8_RT_PLACE. For N full sessions: GR8_RT_PLACE x 64 + N x (--cap - R). |
 | `GR8_CP` | flag | 1 in a CP build, 0 in the Flash build |  | Context-parallel KV: the first GR8_CP_R tokens are replicated and later pages are spread across ranks on a CP fabric of their own. Read only in builds with -DG6_CP=1. |
 | `GR8_CP_MMAX` | int | the most rows of any step |  | Raises the row count the CP fabric is sized for. A value below the computed rows has no effect. |
-| `GR8_CP_ONECHAIN` | flag | `0` | 0\|1 | Past R, the other ranks' head groups run as one attention call instead of one call per group, with partials published in the GR8_CP_S3=0 order. Byte-exact, TP=4 only, not with GR8_ATTN_FLIP. |
+| `GR8_CP_ONECHAIN` | flag | `0` | 0\|1 | Past R, the other ranks' head groups run as one attention call instead of one call per group, with partials published in the GR8_CP_S3=0 order. Byte-exact, TP=4 and TP=8 (equal head groups of a multiple of 8), not with GR8_ATTN_FLIP. |
 | `GR8_CP_PF_HASH2` | flag | `1` | 0\|1 | The CP prefill page check uses the block-reduced HASH2 page hash. 0 = the older k_cp_pf_hash. Read only in builds with -DG6_CP_PF_HASH2=1. |
 | `GR8_CP_PF_VERIFY` | flag | `0` |  | Every KV page a rank stages to another rank in CP prefill is checked against the hash the sender computed. A mismatch sets the fabric error word. |
 | `GR8_CP_R` | int | `0` |  | The first R tokens of KV are replicated on every rank and pages past R are spread across ranks. Under S2 it is also the largest request that shares decode steps. A multiple of 64. |
 | `GR8_CP_R2` | int | none: every session takes GR8_CP_R |  | A smaller R a session may take (the head's policy names which): its first GR8_CP_R2 tokens are replicated and its pages past them are spread across ranks, so a run past it holds fewer pages below place and more sessions past R fit. Every step past GR8_CP_R2 runs the CP block. A multiple of 64 below GR8_CP_R and a context bucket boundary; needs GR8_RT_LOCAL. |
 | `GR8_CP_R2_BIG` | int | `1` |  | With GR8_CP_R2: how many sessions past GR8_CP_R2 may run at GR8_CP_R at once. Later ones take GR8_CP_R2, and so does one the pool has no room for at GR8_CP_R. A turn that continues a retained run keeps that run's R. |
 | `GR8_CP_S3` | flag | `1` |  | CP combine order: 1 = the head-group overlap order, 0 = the plain order. Same arithmetic. |
+| `GR8_CP_STEP_KFIT` | flag | `0` | 0\|1 | With GR8_CP_STEP_ROWS: a round past R whose sessions do not fit at --mtp + 1 rows each, but do at 2 or more, takes every session, each verifying at most rows / sessions - 1 drafts, instead of a cycle of capped rounds. Drafts only: the target decides every token. Not with GR8_S2_SHARED_WATERFILL. |
 | `GR8_CP_STEP_ROWS` | int | `0` | 0..4096 | S2 only: a decode step past R carries at most this many rows and the CP fabric is sized for it instead of the widest S2 step. Sessions past R give the same tokens. |
 | `GR8_CP_STEP_SEG` | flag | `0` | 0\|1 | With GR8_CP_STEP_ROWS, a round past R takes only sessions past R, so a short session never runs the CP path because a long one is resident. |
 | `GR8_CP_STRIPE` | flag | `0` | 0\|1 | 1 splits CP fabric payload writes of at least GR8_CP_STRIPE_MIN bytes across both rails when --ips2 is set. |
@@ -674,6 +675,7 @@ Read by the build or the launcher, never by the engine.
 | `GR8_HOME` | path | unset |  | docker/compose.yaml: a host directory for the home volume (logs and state). Not the bare-metal GR8_WORK_DIR. |
 | `GR8_IMAGE` | text | unset |  | docker/compose.yaml: the gr8 image to run. |
 | `GR8_KNOBS_LIB` | path | the crate's build, else bin/lib/libgr8knobs.so |  | The knob table library the launcher loads (tools/launch/knobs.py). |
+| `GR8_LOCAL_SLICES` | path | unset |  | The launcher's Hugging Face fetch, for a TP the release publishes no index slices for (TP=8): a directory holding tp<N>/k<K>/rank<r>.safetensors and SHA256SUMS, checked against the release and copied into the cache. Unset: the commit's own index-slices/tp<N>/ in the cache. |
 | `GR8_MODEL` | text | unset |  | The model the launcher and the Helm chart serve: glm53, glm53f or ds41. |
 | `GR8_NR` | text | unset |  | The tensor-parallel widths scripts/build.sh builds, the same as GR8_WIDTHS. |
 | `GR8_NVCC_CACHE` | flag | `1` | 0\|1 | 0 turns off the compile cache in front of nvcc and g++. |

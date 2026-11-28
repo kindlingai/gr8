@@ -182,6 +182,7 @@ inline ReplayResult replay(const std::vector<std::string>& lines, const g6rt::Ng
             else if (t == "demote") b.demote();
             else if (t == "mtp_sessions") { int n; in(n); b.set_mtp_sessions(n); }
             else if (t == "sess_drafts") { bool v; in(v); b.set_sess_drafts(v); }
+            else if (t == "kcap") { int k; in(k); b.set_kcap(k); }
             else if (t == "adapt") { bool v; in(v); b.adapt(v); }
             else if (t == "draft_par") { bool v; in(v); b.draft_par(v); }
             else if (t == "waterfill") { bool on, shared_only; double margin; in(on)(margin)(shared_only); b.waterfill(on, margin, shared_only); }

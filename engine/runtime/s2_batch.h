@@ -575,6 +575,9 @@ public:
     // GR8_DS_SESS_DRAFTS=1 (s2/ds41_sess_drafts.h): a shared round of n sessions verifies at most sess_drafts_kv(K, max_rows, n)
     // drafts a session, and sessions draft while that is >= 1 (mtp_sessions_ is not read). Off: unchanged
     void set_sess_drafts(bool on) { const Api api_(this, "sess_drafts", on); sess_drafts_ = on; g6s2_batch_set_sess_drafts(b(), on); }
+    // GR8_CP_STEP_KFIT (s2/cp_rows.h cp_kfit_cap): the next shared rounds verify at most k drafts a session (-1 = no cap).
+    // Driver's round hook sets it only when it changes, so a log without the knob carries no kcap line
+    void set_kcap(int k) { const Api api_(this, "kcap", k); g6s2_batch_set_kcap(b(), k); }
     int mtp_max_sess() const { return g6s2_batch_mtp_max_sess(get()); }
 
     void admit(const std::vector<int>& qs, const std::vector<Session>& ss)

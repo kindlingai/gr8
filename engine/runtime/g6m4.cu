@@ -2488,6 +2488,15 @@ int main(int argc, char** argv)
             if (seg && !cp_step) die("GR8_CP_STEP_SEG=1 needs GR8_CP_STEP_ROWS");
             sc.cp_step_rows = (uint32_t)cp_step;
             sc.cp_seg = seg;
+            // GR8_CP_STEP_KFIT=1 (PR #139): a past-R round that does not fit takes every session, drafts capped
+            // (cp_rows.h cp_kfit_cap); the shared waterfill picks its own widths, so the two are refused together
+            const bool kfit = knob::cp_step_kfit();
+            if (kfit && !cp_step) die("GR8_CP_STEP_KFIT=1 needs GR8_CP_STEP_ROWS");
+            if (kfit && knob::s2_shared_waterfill()) die("GR8_CP_STEP_KFIT=1 does not run with GR8_S2_SHARED_WATERFILL=1");
+            sc.cp_kfit = kfit;
+            if (kfit && R == 0)
+                fprintf(stderr, "# s2 GR8_CP_STEP_KFIT=1: a round past R that does not fit takes every session at %d / sessions rows each "
+                        "(drafts capped)\n", cp_step);
             sc.cp_after = g6s2::cp_after(m.bk, m.nbk, m.cp.on ? m.cp.step_R() : -1);
             if (cp_step && R == 0)
                 fprintf(stderr, "# s2 GR8_CP_STEP_ROWS=%d: a step past R (context > %llu) carries at most %d rows = %d sessions of %d%s; "

@@ -1,4 +1,5 @@
-// GR8_CP_STEP_ROWS / GR8_CP_STEP_SEG (s2/cp_rows.h, Driver::step): a step past R carries at most n rows. Properties:
+// GR8_CP_STEP_ROWS / GR8_CP_STEP_SEG / GR8_CP_STEP_KFIT (s2/cp_rows.h, Driver::step): a step past R carries at most n
+// rows. KFIT trials run beside the others: the same solo tokens, no step past R wider than n, fewer capped rounds. Properties:
 //   1. cp_after(bk, R) splits the contexts exactly as the engine's CP test does (bk[bucket_of(ctx)] > R, context_buckets.h).
 //   2. the boot parse: off, the minimum (solo rows), the clamp to the widest S2 step, junk refused.
 //   3. CpRound::pick on hand-made rounds: fits / no past-R session = everyone; cycles of past-R-first rounds of n / per
@@ -307,6 +308,7 @@ static void driver_tests()
         return lo + int(z % uint64_t(hi - lo + 1));
     };
     long cp_on = 0, wide_off = 0, capped = 0, crossed = 0, inserts = 0, max_wait = 0, seg_capped = 0, rounds = 0;
+    long kfit_capped = 0, kfit_rounds = 0, capped8 = 0;
     for (int trial = 0; trial < 60; ++trial) {
         const uint64_t T = uint64_t(rnd(3, 8)) * 64;     // R: a bucket boundary, contexts past it run the CP block
         std::vector<Req> reqs;
@@ -331,8 +333,10 @@ static void driver_tests()
         Config on8 = base; on8.cp_step_rows = 8; on8.cp_after = T;
         Config on12 = base; on12.cp_step_rows = 12; on12.cp_after = T;
         Config seg = on8; seg.cp_seg = true;
+        Config kf = on8; kf.cp_kfit = true;   // GR8_CP_STEP_KFIT (PR #139)
         const Trial t_off = run_trial(off, reqs, stalls, ev), t8 = run_trial(on8, reqs, stalls, ev),
-                    t12 = run_trial(on12, reqs, stalls, ev), ts = run_trial(seg, reqs, stalls, ev);
+                    t12 = run_trial(on12, reqs, stalls, ev), ts = run_trial(seg, reqs, stalls, ev),
+                    tk = run_trial(kf, reqs, stalls, ev);
         auto got = [](const Trial& t, uint64_t id) { const auto it = t.out.find(id); return it == t.out.end() ? std::vector<int>{} : it->second; };
         for (const auto& r : reqs) {
             const auto want = solo(r, int(base.mtp));
@@ -340,9 +344,11 @@ static void driver_tests()
             CHECK(got(t8, r.id) == want);
             CHECK(got(t12, r.id) == want);
             CHECK(got(ts, r.id) == want);
+            CHECK(got(tk, r.id) == want);   // KFIT caps drafts only: the target decides every token
             if (r.ins.on() && int(r.ins.after) < int(want.size()) && want[size_t(r.ins.after)] == r.ins.tokens[0]) ++inserts;
         }
-        CHECK(t8.max_cp <= 8 && ts.max_cp <= 8 && t12.max_cp <= 12);   // the invariant
+        CHECK(t8.max_cp <= 8 && ts.max_cp <= 8 && t12.max_cp <= 12 && tk.max_cp <= 8);   // the invariant
+        kfit_capped += tk.capped_rounds; kfit_rounds += tk.decode_rounds; capped8 += t8.capped_rounds;
         CHECK(ts.mixed_cp == 0);                                        // SEG: no session below R in a step past R
         cp_on += t8.cp_steps; wide_off += t_off.wide_cp; capped += t8.capped_rounds + t12.capped_rounds;
         seg_capped += ts.capped_rounds; rounds += t8.decode_rounds;
@@ -358,6 +364,10 @@ static void driver_tests()
     // the trials reach what the cap is for: knob off, steps past R wider than 8; knob on, capped rounds
     CHECK(cp_on > 1000 && wide_off > 100 && capped > 100 && seg_capped > 100 && crossed > 20 && inserts > 10);
     CHECK(max_wait <= 2 * long(MAX_SESSIONS));   // a cycle: ceil(past / c) + 1 rounds, arrivals join it
+    // KFIT takes every session where 2 rows each fit (<= 4 sessions at n = 8), so fewer rounds are capped
+    CHECK(kfit_capped < capped8);
+    std::printf("cp_rows_test driver: GR8_CP_STEP_KFIT at n=8: %ld decode rounds, %ld capped (%ld without it)\n",
+                kfit_rounds, kfit_capped, capped8);
     std::printf("cp_rows_test driver: %ld decode rounds at n=8, %ld main steps past R at n=8, %ld wider than 8 with the knob off, "
                 "%ld capped rounds (n=8 + 12), %ld SEG capped, longest wait %ld rounds\n",
                 rounds, cp_on, wide_off, capped, seg_capped, max_wait);
@@ -373,6 +383,13 @@ static void config_tests()
     x.cp_step_rows = 3; CHECK(!bad(x));
     x = c; x.cp_seg = true; CHECK(bad(x));
     x.cp_step_rows = 8; CHECK(!bad(x));
+    x = c; x.cp_kfit = true; CHECK(bad(x));          // KFIT needs the row cap
+    x.cp_step_rows = 8; CHECK(!bad(x));
+    // cp_kfit_cap: rows / sessions - 1 where the round does not fit at per rows and does at 2 or more
+    CHECK(cp_kfit_cap(4, 8, 4, true) == 1 && cp_kfit_cap(3, 8, 4, true) == 1 && cp_kfit_cap(4, 8, 3, true) == 1);
+    CHECK(cp_kfit_cap(2, 8, 4, true) == -1 && cp_kfit_cap(5, 8, 4, true) == -1 && cp_kfit_cap(4, 8, 4, false) == -1);
+    CHECK(cp_kfit_cap(1, 8, 4, true) == -1 && cp_kfit_cap(4, 0, 4, true) == -1 && cp_kfit_cap(3, 16, 4, true) == -1);
+    CHECK(cp_kfit_cap(5, 16, 4, true) == 2);
     // the default digest ignores cp_after (read only with the knob); a set knob changes it
     Config d0 = c, d1 = c; d1.cp_after = 123;
     CHECK(Scheduler(d0).digest() == Scheduler(d1).digest());
@@ -380,8 +397,10 @@ static void config_tests()
     Config e12 = e8; e12.cp_step_rows = 12;
     Config es = e8; es.cp_seg = true;
     Config ea = e8; ea.cp_after = 32768;
+    Config ek = e8; ek.cp_kfit = true;
     const uint64_t h0 = Scheduler(d0).digest(), h8 = Scheduler(e8).digest();
     CHECK(h0 != h8 && h8 != Scheduler(e12).digest() && h8 != Scheduler(es).digest() && h8 != Scheduler(ea).digest());
+    CHECK(h8 != Scheduler(ek).digest());
     BootstrapConfig b;
     b.scheduler = c; b.ranks = 4; b.runtime_signature = "sig";
     const std::string a0 = b.agreement();
@@ -391,6 +410,8 @@ static void config_tests()
     CHECK(a8.find(" cpsr 8 after 65536 ctl ") != std::string::npos);
     b.scheduler = es;
     CHECK(b.agreement().find(" cpsr 8 seg after 65536 ctl ") != std::string::npos);
+    b.scheduler = ek;
+    CHECK(b.agreement().find(" cpsr 8 kfit after 65536 ctl ") != std::string::npos);
     b.scheduler = e12;
     CHECK(b.agreement() != a8);
 }

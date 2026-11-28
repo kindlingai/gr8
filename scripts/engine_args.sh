@@ -4,7 +4,7 @@
 # GR8_MODEL picks the model: glm53 (unset), glm53f, GLM-5.3-Flash (bin/g6m4_flash, TP 4 or 2), ds41, DeepSeek-V4.1-Flash-1017
 # (bin/g6m4_ds41, TP 4; docs/DEEPSEEK.md), ink2, Inkling-2-Small (bin/g6m4_ink2, TP 6 or 4), or pseudo, the pseudo engine (bin/g6pseudo, frontend/pseudo-engine).
 #
-#   engine_defaults          needs TP (4, 6, 3, 5 or 2); sets every knob that is unset to its default for this TP. An unset CAP
+#   engine_defaults          needs TP (4, 6, 3, 5, 2 or 8); sets every knob that is unset to its default for this TP. An unset CAP
 #                            follows SHARE_LIMIT, so the KV pool keeps the same physical pages per rank (share_cap below)
 #   engine_env               sets ENGINE_ENV, the engine environment for every rank (K=V words), and ENGINE_BIN, the
 #                            engine under bin/ for KV_FORMAT (g6m4, or g6m4-int4 for int4)
@@ -473,7 +473,31 @@ engine_defaults() {
            case " ${EXTRA_ENV:-} " in *" GR8_REUSE_ALIGN=0 "*|*" G6_REUSE_ALIGN=0 "*) ;; *) tp4_default REUSE_GRID 64 ;; esac
          fi
        fi ;;
-    *) echo "engine_defaults: TP=$TP; want 4, 6, 3, 5 or 2" >&2; return 2 ;;
+    8) # eight boxes on one switch, the mesh fabric (PR #139 TP8 arm + TP4/v1.5.0 bit-exact opts)
+       [ "${KV_FORMAT:-fp8}" = fp8 ] || [ -n "${CAP:-}" ] || { echo "engine_defaults: KV_FORMAT=$KV_FORMAT at TP=8: no TP8 int4 page count; set CAP" >&2; return 2; }
+       SHARE_LIMIT=${SHARE_LIMIT:-32768}; _base_p=2784; CAP=${CAP:-$(pool_cap 2784)} || return 2; READY_TMO=${READY_TMO:-3600}; MTP=${MTP:-2}; SESS=${SESS:-8}; S2PORT=${S2PORT:-7341}
+       DFLASH=${DFLASH:-0}; SPEC_ADAPT=${SPEC_ADAPT:-$DFLASH}; PF_OWN=${PF_OWN:-3}; REUSE=${REUSE:-1}
+       case " ${EXTRA_ENV:-} " in *" GR8_TR3_W2ALL="*) ;; *) TR3_W2ALL=${TR3_W2ALL:-1} ;; esac
+       tp4_default ROUTE_OVL 1; [ "$MTP" = 0 ] || tp4_default DRAFT_HEAD_I4 1
+       tp4_default ATTN_SC2 4; tp4_default ATTN_SC2_TR 2; tp4_default ATTN_CTX2 4; tp4_default ATTN_CTX3 2
+       tp4_default ATTN_SEL2 16; tp4_default IDX_GRP 16; tp4_default ATTN_QT 1; tp4_default ATTN_FRONT 1
+       tp4_default IDX_VEC 1; tp4_default DEC_BK 2048; tp4_default DEC_BK_MAX 2048; [ "$MTP" = 0 ] || tp4_default S2_ADAPT 1
+       tp4_default S2_DECODE_PF 4096; tp4_default S2_ADMIT_HOLD 1; tp4_default PF_SELX_CTX 53248
+       tp4_default L2PF 31; tp4_default PF_GEMMF32 1
+       [ "$MTP" = 0 ] || { tp4_default MTP_L2PF 3; tp4_default MTP_LASTROW 1; tp4_default DRAFT_HEAD2 1; }
+       tp4_default DEC_DENSE_OPT 1; tp4_default DTR_EXACT_OPT 1; tp4_default MOE_RTR_FIN_OPT 1
+       tp4_default TR3_WIDE4 1; tp4_default PF_ATTN_OPT 1; tp4_default PF_DENSE_OPT 1; tp4_default PF_ISGRT_CLEAN 1
+       [ "${DFLASH:-0}" = 0 ] || { tp4_default DFL_DEDUP 1; tp4_default DFL_REUSE_MIN 0; }
+       tp4_default MOE_UNION_CAP 0
+       local _wf_eff=${S2_SHARED_WATERFILL:-0}
+       case " ${EXTRA_ENV:-} " in *" GR8_S2_SHARED_WATERFILL=1 "*) _wf_eff=1 ;; *" GR8_S2_SHARED_WATERFILL=0 "*) _wf_eff=0 ;; esac
+       if [ "$_wf_eff" = 1 ]; then
+         tp4_default CP_STEP_ROWS $(( SESS * (MTP + 1) )); tp4_default CP_STEP_KFIT 0
+       else
+         tp4_default CP_STEP_ROWS 8; tp4_default CP_STEP_KFIT 1
+       fi
+       case " ${EXTRA_ENV:-} " in *" GR8_ATTN_FLIP=1 "*) ;; *) tp4_default CP_ONECHAIN 1 ;; esac ;;
+    *) echo "engine_defaults: TP=$TP; want 4, 6, 3, 5, 2 or 8" >&2; return 2 ;;
   esac
   if [ -z "$_cap_set" ] && [ "$_base_p" -gt 0 ] && [ "${DISPRAM:-0}" = 1 ] && [[ ${DISPRAM_BYTES:-0} =~ ^[0-9]+$ ]] && [ "${DISPRAM_BYTES:-0}" -gt 0 ]; then
     local _p=$_base_p _base_cap _added _row=656 _analytical
@@ -745,6 +769,8 @@ GR8_CP_S3=1 GR8_CP_PF_VERIFY=1 GR8_CP_PF_HASH2=1 ${EXTRA_ENV:-}"
   # docs/SETTINGS.md): off unless set
   ENGINE_ENV="$ENGINE_ENV${CP_STEP_ROWS:+ GR8_CP_STEP_ROWS=$CP_STEP_ROWS}"
   ENGINE_ENV="$ENGINE_ENV${CP_STEP_SEG:+ GR8_CP_STEP_SEG=$CP_STEP_SEG}"
+  # with it, a round past SHARE_LIMIT takes every session with its drafts capped (CP_STEP_KFIT; docs/SETTINGS.md)
+  ENGINE_ENV="$ENGINE_ENV${CP_STEP_KFIT:+ GR8_CP_STEP_KFIT=$CP_STEP_KFIT}"
   # CP decode's remote head groups as one attention call (CP_ONECHAIN; docs/SETTINGS.md): off unless set
   ENGINE_ENV="$ENGINE_ENV${CP_ONECHAIN:+ GR8_CP_ONECHAIN=$CP_ONECHAIN}"
   # kv_b (UK / UV) as the release's block FP8 (KVB=fp8, #50; docs/SETTINGS.md): BF16 unless set. Needs V2_DENSE

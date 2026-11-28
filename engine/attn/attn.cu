@@ -1199,8 +1199,9 @@ static cudaError_t cp_group_body(const G6Attn& a,Input input,Work w,const float*
 }
 // GR8_CP_ONECHAIN: cp_group_body over G head groups at once (a.heads = G gh; q / rope [n][G gh][512] / [64], the groups'
 // heads side by side), each group's partial into its block (merge_parts_g). The scores / context kernels index every
-// (row, head) by row * a.heads + h and batch heads in groups of 16 (scores) or 2..16 (context), which divide gh
-// (g6_attn_cp_groups_ok), so each head runs the H-head call's kernel with its operands in the same order: the same bits.
+// (row, head) by row * a.heads + h and batch heads in groups of 16 (scores) or 2..16 (context); gh is a multiple of 8
+// (g6_attn_cp_groups_ok: 16 at TP=4, 8 at TP=8), so each head runs the H-head call's kernel with its operands in the same
+// order: the same bits (PR #139 measured NR=8 with cpgroups, fp8 KV, M 1-8, L 100K-200K).
 // w: prob [n heads][TOP], parts [n heads][P][512], ml [2][n heads] (g6_attn_cp_groups_bytes).
 template<class Input>
 static cudaError_t cp_groups_body(const G6Attn& a,Input input,Work w,float* ml,const float* q,const float* rope,float* part,int gh,
@@ -1368,7 +1369,8 @@ extern "C" int g6a_cp_finish(const G6Attn* a,const G6AttnStepCell* cell,void* sc
     cudaStream_t stream=(cudaStream_t)s;
     return cp_call(a,cell,scratch,bytes,[&](auto in,ga::Work& w){return ga::cp_finish_body(*a,in,w,part_all,stream);});
 }
-extern "C" int g6a_cp_groups_ok(int gh){return gh>0&&gh%16==0&&ga::attn_flip_min()<0;}
+// gh: 16 heads a group at TP=4, 8 at TP=8 (PR #139: cpgroups at NR=8 gave the 7 per-group calls' partials byte for byte)
+extern "C" int g6a_cp_groups_ok(int gh){return gh>0&&gh%8==0&&ga::attn_flip_min()<0;}
 // prob, parts, ml of cp_groups_body, each 256-B aligned
 static size_t cp_groups_at(int heads,int rows,int k){
     const size_t nh=(size_t)heads*rows,b[3]={nh*ga::TOP*4,nh*ga::PART*512*4,nh*2*4};

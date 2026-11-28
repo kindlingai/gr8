@@ -56,6 +56,45 @@ class RingTests(unittest.TestCase):
         self.assertEqual((s.rank, s.rails), (2, (MEMBERS[2], MEMBERS[2])))
 
 
+class Tp8Tests(unittest.TestCase):
+    """TP=8 on the mesh: the shim and front end pinned off the proxy CPUs as at TP=6, the shim's TP=6 stall timeout, and
+    the drafter only with --dflash 1 (PR #139)."""
+    M8 = [f'192.0.2.{i}' for i in range(1, 9)]
+
+    def test_tp8_pins_off_the_proxy_cpus(self):
+        s = supervisor(members=self.M8)
+        with mock.patch.object(S.shutil, 'which', return_value='/usr/bin/taskset'):
+            self.assertEqual(s.pin(), ['taskset', '-c', '0-11'])
+            self.assertEqual(supervisor().pin(), [])                 # TP=4 unchanged
+        with mock.patch.object(S.shutil, 'which', return_value=None):
+            self.assertEqual(s.pin(), [])                            # no taskset: unpinned, as at TP=6
+
+    def test_tp8_shim_stall_timeout(self):
+        s = supervisor(members=self.M8)
+        with mock.patch.object(s, 'spawn', side_effect=ShimTests.Spawned) as spawn:
+            with self.assertRaises(ShimTests.Spawned):
+                s.start_shim('/work')
+        a = spawn.call_args[0][1]
+        self.assertEqual(a[a.index('--stall-timeout') + 1], '2400')
+        self.assertNotIn('--max-plp-prompt', a)
+
+    def test_max_plp_prompt_reaches_the_shim(self):
+        s = supervisor('--max-plp-prompt', '2048')
+        with mock.patch.object(s, 'spawn', side_effect=ShimTests.Spawned) as spawn:
+            with self.assertRaises(ShimTests.Spawned):
+                s.start_shim('/work')
+        a = spawn.call_args[0][1]
+        self.assertEqual(a[a.index('--max-plp-prompt') + 1], '2048')
+
+    def test_tp8_drafter_needs_dflash_1(self):
+        logs = []
+        o = opt.parse(['--no-config', '--peers', ','.join(self.M8), '--drafter', 'https://huggingface.co/a/b',
+                       '--model-cache', '/c'], GLM)
+        opt.validate(o)
+        self.assertIsNone(S.drafter_of(o, None, False, logs.append))
+        self.assertEqual(logs, ['--drafter at TP=8 is used with --dflash 1 only: MTP only'])
+
+
 class MentatRingTests(unittest.TestCase):
     """--shape ring with mentat: every box claims the ring, gets the one view the head solved, and derives the same
     ring and its own --ring-devs from it, whatever the cabling."""
