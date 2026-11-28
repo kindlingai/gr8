@@ -27,6 +27,7 @@
 #include "../loader/g6pack.h"
 #include "../loader-rs/g6load.h"
 #include "../knobs-rs/gr8_knobs.h"
+#include "ink2_graph_cache.h"
 #include "ink2_vision.cuh"
 #include <algorithm>
 #include <cmath>
@@ -698,6 +699,18 @@ public:
         return b;
     }
 
+    ~Engine()
+    {
+        auto sync_before_destroy = [&]() {
+            if (stream) (void)cudaStreamSynchronize(stream);
+        };
+        auto destroy_exec = [](cudaGraphExec_t e) {
+            if (e) (void)cudaGraphExecDestroy(e);
+        };
+        fwd_graphs.clear(sync_before_destroy, destroy_exec);
+        mtp_graphs.clear(sync_before_destroy, destroy_exec);
+    }
+
     void init(const std::string& dir, const Options& opt)
     {
         o = opt;
@@ -900,6 +913,7 @@ public:
             INK2RT_CK(cudaHostAlloc(&h_head_pin, head_bytes(std::max(o.max_rows, o.slots)), cudaHostAllocDefault));
             INK2RT_CK(cudaHostAlloc(&h_acc_pin, static_cast<size_t>(o.max_rows), cudaHostAllocDefault));
             use_graph = o.use_graph < 0 ? knob::ink2_graph() : o.use_graph != 0;
+            max_graphs = static_cast<size_t>(std::max<int64_t>(0, knob::ink2_max_graphs()));
         }
         if (o.mtp > 0)
         {
@@ -1419,22 +1433,58 @@ public:
             const int sm_glb = ink2::attn_splits(true, c.window, rh.max_pos);
             const int loc_flag = (rh.max_pos < c.window) ? 1 : 0;
             const FwdGraphKey gk{M, sm_loc, sm_glb, loc_flag, head_mode};
-            auto it = fwd_graphs.find(gk);
-            if (it == fwd_graphs.end())
+            cudaGraphExec_t exec = fwd_graphs.find_touch(gk);
+            if (!exec)
             {
+                auto sync_before_destroy = [&]() { (void)cudaStreamSynchronize(st); };
+                auto destroy_exec = [](cudaGraphExec_t e) {
+                    if (e) (void)cudaGraphExecDestroy(e);
+                };
+                if (max_graphs > 0 && fwd_graphs.size() >= max_graphs)
+                    fwd_graphs.evict_to(max_graphs - 1, sync_before_destroy, destroy_exec);
                 cudaGraph_t g = nullptr;
-                cudaGraphExec_t exec = nullptr;
                 INK2RT_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed));
                 run_body_and_head(true);
                 INK2RT_CK(cudaStreamEndCapture(st, &g));
-                INK2RT_CK(cudaGraphInstantiate(&exec, g, nullptr, nullptr, 0));
+                cudaError_t inst_err = cudaGraphInstantiate(&exec, g, nullptr, nullptr, 0);
+                if (inst_err == cudaErrorMemoryAllocation)
+                {
+                    (void)cudaGetLastError();
+                    if (!fwd_graphs.empty())
+                    {
+                        fwd_graphs.evict_to(fwd_graphs.size() / 2, sync_before_destroy, destroy_exec);
+                        inst_err = cudaGraphInstantiate(&exec, g, nullptr, nullptr, 0);
+                    }
+                    if (inst_err == cudaErrorMemoryAllocation && (!fwd_graphs.empty() || !mtp_graphs.empty()))
+                    {
+                        (void)cudaGetLastError();
+                        fwd_graphs.clear(sync_before_destroy, destroy_exec);
+                        mtp_graphs.clear(sync_before_destroy, destroy_exec);
+                        inst_err = cudaGraphInstantiate(&exec, g, nullptr, nullptr, 0);
+                    }
+                }
                 INK2RT_CK(cudaGraphDestroy(g));
-                fwd_graphs.emplace(gk, exec);
-                INK2RT_CK(cudaGraphLaunch(exec, st));
+                if (inst_err == cudaErrorMemoryAllocation)
+                {
+                    (void)cudaGetLastError();
+                    exec = nullptr;
+                    if (!graph_oom_warned)
+                    {
+                        graph_oom_warned = true;
+                        fprintf(stderr, "# ink2: CUDA graph instantiate OOM (fwd M=%d); falling back to eager step\n", M);
+                    }
+                    run_body_and_head(true);
+                }
+                else
+                {
+                    INK2RT_CK(inst_err);
+                    fwd_graphs.put(gk, exec, max_graphs, sync_before_destroy, destroy_exec);
+                    INK2RT_CK(cudaGraphLaunch(exec, st));
+                }
             }
             else
             {
-                INK2RT_CK(cudaGraphLaunch(it->second, st));
+                INK2RT_CK(cudaGraphLaunch(exec, st));
             }
             INK2RT_CK(cudaStreamSynchronize(st));
             out.resize(static_cast<size_t>(M));
@@ -1719,12 +1769,7 @@ public:
             const int sm_loc = ink2::mtp_splits(false, c.mtp_window, nctx_max, B);
             const int sm_glb = ink2::mtp_splits(true, c.mtp_window, nctx_max, B);
             const MtpGraphKey mgk{S, K, sm_loc, sm_glb};
-            auto it = mtp_graphs.find(mgk);
-            if (it == mtp_graphs.end())
-            {
-                cudaGraph_t g = nullptr;
-                cudaGraphExec_t exec = nullptr;
-                INK2RT_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed));
+            auto run_mtp_greedy = [&]() {
                 (void)run_mtp_body_and_lm(false);
                 INK2RT_CK(cudaMemsetAsync(m_state, 0, static_cast<size_t>(S) * R * 2, st));
                 constexpr int NG = 256;
@@ -1739,15 +1784,59 @@ public:
                         m_arg_val, m_arg_id, m_prev, m_draft_out, NG, S, K, step, R, vr, c.valid, st);
                 }
                 INK2RT_CK(cudaMemcpyAsync(h_draft_out_pin, m_draft_out, sizeof(int) * static_cast<size_t>(S) * K, cudaMemcpyDeviceToHost, st));
+            };
+            cudaGraphExec_t exec = mtp_graphs.find_touch(mgk);
+            if (!exec)
+            {
+                auto sync_before_destroy = [&]() { (void)cudaStreamSynchronize(st); };
+                auto destroy_exec = [](cudaGraphExec_t e) {
+                    if (e) (void)cudaGraphExecDestroy(e);
+                };
+                if (max_graphs > 0 && mtp_graphs.size() >= max_graphs)
+                    mtp_graphs.evict_to(max_graphs - 1, sync_before_destroy, destroy_exec);
+                cudaGraph_t g = nullptr;
+                INK2RT_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed));
+                run_mtp_greedy();
                 INK2RT_CK(cudaStreamEndCapture(st, &g));
-                INK2RT_CK(cudaGraphInstantiate(&exec, g, nullptr, nullptr, 0));
+                cudaError_t inst_err = cudaGraphInstantiate(&exec, g, nullptr, nullptr, 0);
+                if (inst_err == cudaErrorMemoryAllocation)
+                {
+                    (void)cudaGetLastError();
+                    if (!mtp_graphs.empty())
+                    {
+                        mtp_graphs.evict_to(mtp_graphs.size() / 2, sync_before_destroy, destroy_exec);
+                        inst_err = cudaGraphInstantiate(&exec, g, nullptr, nullptr, 0);
+                    }
+                    if (inst_err == cudaErrorMemoryAllocation && (!mtp_graphs.empty() || !fwd_graphs.empty()))
+                    {
+                        (void)cudaGetLastError();
+                        mtp_graphs.clear(sync_before_destroy, destroy_exec);
+                        fwd_graphs.clear(sync_before_destroy, destroy_exec);
+                        inst_err = cudaGraphInstantiate(&exec, g, nullptr, nullptr, 0);
+                    }
+                }
                 INK2RT_CK(cudaGraphDestroy(g));
-                mtp_graphs.emplace(mgk, exec);
-                INK2RT_CK(cudaGraphLaunch(exec, st));
+                if (inst_err == cudaErrorMemoryAllocation)
+                {
+                    (void)cudaGetLastError();
+                    exec = nullptr;
+                    if (!graph_oom_warned)
+                    {
+                        graph_oom_warned = true;
+                        fprintf(stderr, "# ink2: CUDA graph instantiate OOM (mtp S=%d K=%d); falling back to eager step\n", S, K);
+                    }
+                    run_mtp_greedy();
+                }
+                else
+                {
+                    INK2RT_CK(inst_err);
+                    mtp_graphs.put(mgk, exec, max_graphs, sync_before_destroy, destroy_exec);
+                    INK2RT_CK(cudaGraphLaunch(exec, st));
+                }
             }
             else
             {
-                INK2RT_CK(cudaGraphLaunch(it->second, st));
+                INK2RT_CK(cudaGraphLaunch(exec, st));
             }
             INK2RT_CK(cudaStreamSynchronize(st));
             memcpy(out.data(), h_draft_out_pin, sizeof(int) * static_cast<size_t>(S) * K);
@@ -2750,10 +2839,12 @@ private:
     int *h_meta_pin = nullptr, *h_mtp_meta_pin = nullptr, *h_draft_out_pin = nullptr;
     uint8_t *h_head_pin = nullptr, *h_acc_pin = nullptr;
     bool use_graph = false;
+    size_t max_graphs = 64;
+    bool graph_oom_warned = false;
     using FwdGraphKey = std::tuple<int, int, int, int, int>;
     using MtpGraphKey = std::tuple<int, int, int, int>;
-    std::map<FwdGraphKey, cudaGraphExec_t> fwd_graphs;
-    std::map<MtpGraphKey, cudaGraphExec_t> mtp_graphs;
+    GraphLruCache<FwdGraphKey, cudaGraphExec_t> fwd_graphs;
+    GraphLruCache<MtpGraphKey, cudaGraphExec_t> mtp_graphs;
     ink2::CommitLayerDesc* commit_descs = nullptr;
     ink2::Prof prof;
     ink2::df2::Ink2DFlash2 df2;

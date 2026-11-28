@@ -92,6 +92,11 @@ run_job test_ink2_mini_ckpt '
     "$REPO/engine/loader/g6pack.cpp" "$GL" -lpthread -ldl -lm -o "$D/test_ink2_mini_ckpt"
   "$D/test_ink2_mini_ckpt"
 '
+run_job ink2_graph_cache_asan '
+  g++ -std=c++17 -O1 -g -Wall -Wextra -fsanitize=address,undefined -I "$REPO/engine/runtime" \
+    "$REPO/engine/runtime/s2/tests/ink2_graph_cache_test.cpp" -o "$D/ink2_graph_cache_test"
+  "$D/ink2_graph_cache_test"
+'
 
 # Pool stash / namespace / kv_share tests over loopback kvman-remote nodes
 run_job pool_stores_and_share '
