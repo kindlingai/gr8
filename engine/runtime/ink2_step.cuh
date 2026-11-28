@@ -778,6 +778,7 @@ public:
         ink2::fast_res_enabled() = knob::ink2_fast_res();
         ink2::msg_bf16_enabled() = knob::ink2_msg_bf16();
         ink2::mx8::mx8_tc_min_m_ref() = static_cast<int>(knob::ink2_mx8_tc_min_m());
+        ink2::msg_tc_enabled() = knob::ink2_msg_tc();
         {
             const std::string kf = o.kv_fmt.empty() ? std::string(knob::ink2_kv_fmt()) : o.kv_fmt;
             kv_fmt = ink2::KV_BF16;
@@ -913,7 +914,7 @@ public:
             for (int q = 0; q < 4; ++q) f32_msg[q] = dalloc<float>(mh);
             f32_mlp = dalloc<float>(mh);
             gate_cat = dalloc<uint16_t>(mh * 2);
-            gate_g = dalloc<uint16_t>(static_cast<size_t>(o.max_rows) * c.loop_gate_rank);
+            gate_g = dalloc<uint16_t>(static_cast<size_t>(3) * o.max_rows * c.loop_gate_rank);
             gate_sf = dalloc<float>(mh);
             gate_sm = dalloc<float>(mh);
         }
@@ -1113,7 +1114,8 @@ public:
         }
         const bool chunk = one_run(rh);   // a prefill chunk: the speed paths that depend on M are for these rows only
         const bool tc = use_tc && chunk && M >= 16;
-        const bool want_blas = use_blas && chunk && M >= 32;
+        const bool mx8_no_blas = (T == 1 && o.nloc == 1 && samples != nullptr && !chunk && M <= 256 && knob::ink2_mx8_dense() > 0);
+        const bool want_blas = !mx8_no_blas && use_blas && M >= 32 && (chunk || M > 64);
         bool all_greedy = (samples != nullptr);
         for (int m = 0; m < M && all_greedy; ++m)
             if (samples[m].inv_temp > 0.f) all_greedy = false;
@@ -1175,7 +1177,68 @@ public:
                         ink2::copy_bf16(h, step_taps + static_cast<size_t>(t) * o.max_rows * c.H, n, st);
                     }
                 const bool gated = s.loop_pass >= 1;
-                if (gated)
+                const bool l2_tile_msg = gated && !ink2::stock_msg_gate_enabled() && ink2::msg_tc_enabled() &&
+                                         M > 256 && c.loop_gate_rank == 64 && (c.H % 64) == 0 && c.H <= 2560;
+                if (l2_tile_msg)
+                {
+                    const int m_blk = 256;
+                    const int np = static_cast<int>(prev_states.size());
+                    for (int m0 = 0; m0 < M; m0 += m_blk)
+                    {
+                        const int mb = std::min(m_blk, M - m0);
+                        const size_t off = static_cast<size_t>(m0) * c.H;
+                        {
+                            ink2::ProfScope _ps(pf, ink2::PS_ATTN_RES, st);
+                            ink2::AttnResF32Args ma{};
+                            for (int d = 0; d < np; ++d) ma.rows[d] = prev_states[static_cast<size_t>(d)] + off;
+                            ma.rows[np] = prev_h + off;
+                            ma.query = msg_queries + static_cast<size_t>(s.loop_j) * 4 * c.H;
+                            ma.D = np + 1;
+                            ma.Q = 4;
+                            ma.H = c.H;
+                            for (int q = 0; q < 3; ++q) ma.out[q] = f32_msg[q];
+                            ma.out[3] = f32_msg[3] + off;
+                            ink2::attn_res_f32(ma, mb, st);
+
+                            ink2::AttnResF32Args ar{};
+                            for (int d = 0; d < cur_nb; ++d) ar.rows[d] = states[static_cast<size_t>(d)] + off;
+                            ar.rows[cur_nb] = h + off;
+                            ar.query = s.attn_query;
+                            ar.D = cur_nb + 1;
+                            ar.Q = s.glob ? 3 : 1;
+                            ar.H = c.H;
+                            for (int q = 0; q < ar.Q; ++q) ar.out[q] = f32_attn[q];
+                            ink2::attn_res_f32(ar, mb, st);
+                        }
+                        {
+                            ink2::ProfScope _ps(pf, ink2::PS_LOOP_MSG_GATE, st);
+                            ink2::MsgGate3Args mg3{};
+                            mg3.h_f32[0] = f32_attn[0];
+                            mg3.h_f32[1] = f32_attn[s.glob ? 1 : 0];
+                            mg3.h_f32[2] = f32_attn[s.glob ? 2 : 0];
+                            mg3.msg_f32[0] = f32_msg[0];
+                            mg3.msg_f32[1] = f32_msg[1];
+                            mg3.msg_f32[2] = f32_msg[2];
+                            mg3.down_w[0] = s.ctrl_q.down;
+                            mg3.down_w[1] = s.ctrl_k.down;
+                            mg3.down_w[2] = s.ctrl_v.down;
+                            mg3.forget_w[0] = s.ctrl_q.forget;
+                            mg3.forget_w[1] = s.ctrl_k.forget;
+                            mg3.forget_w[2] = s.ctrl_v.forget;
+                            mg3.gain_w[0] = s.ctrl_q.gain;
+                            mg3.gain_w[1] = s.ctrl_k.gain;
+                            mg3.gain_w[2] = s.ctrl_v.gain;
+                            mg3.norm_w[0] = s.glob ? s.q_norm : s.attn_norm;
+                            mg3.norm_w[1] = s.glob ? s.k_norm : s.attn_norm;
+                            mg3.norm_w[2] = s.glob ? s.v_norm : s.attn_norm;
+                            mg3.out_bf16[0] = qi + off;
+                            mg3.out_bf16[1] = ki + off;
+                            mg3.out_bf16[2] = vi + off;
+                            ink2::msg_gate_norm_tc_3(mg3, gate_g, mb, c.H, st);
+                        }
+                    }
+                }
+                else if (gated)
                 {
                     {
                         ink2::ProfScope _ps(pf, ink2::PS_ATTN_RES, st);
@@ -1202,7 +1265,8 @@ public:
                     }
                     {
                         ink2::ProfScope _ps(pf, ink2::PS_LOOP_MSG_GATE, st);
-                        if (!ink2::stock_msg_gate_enabled() && M <= 64 && c.loop_gate_rank == 64 && c.H <= 4096 && 3 * M <= o.max_rows && gate_sf != nullptr && gate_sm != nullptr)
+                        if (!ink2::stock_msg_gate_enabled() && ((M <= 64 && c.loop_gate_rank == 64 && c.H <= 4096 && 3 * M <= o.max_rows && gate_sf != nullptr && gate_sm != nullptr) ||
+                            (ink2::msg_tc_enabled() && M > 64 && c.loop_gate_rank == 64 && (c.H % 64) == 0 && c.H <= 2560)))
                         {
                             ink2::MsgGate3Args mg3{};
                             mg3.h_f32[0] = f32_attn[0];
@@ -1226,7 +1290,8 @@ public:
                             mg3.out_bf16[0] = qi;
                             mg3.out_bf16[1] = ki;
                             mg3.out_bf16[2] = vi;
-                            ink2::msg_gate_norm_3(mg3, gate_cat, gate_g, gate_sf, gate_sm, M, c.H, st);
+                            if (M <= 64) ink2::msg_gate_norm_3(mg3, gate_cat, gate_g, gate_sf, gate_sm, M, c.H, st);
+                            else ink2::msg_gate_norm_tc_3(mg3, gate_g, M, c.H, st);
                         }
                         else
                         {
@@ -1291,7 +1356,33 @@ public:
                     ink2::attn_block_step(h, a_, bstart, states[static_cast<size_t>(cur_nb)], mid, n, st);
                     if (bstart) ++cur_nb;
                 }
-                if (gated)
+                if (l2_tile_msg)
+                {
+                    constexpr int m_blk = 768;
+                    for (int m0 = 0; m0 < M; m0 += m_blk)
+                    {
+                        const int mb = std::min(m_blk, M - m0);
+                        const size_t off = static_cast<size_t>(m0) * c.H;
+                        {
+                            ink2::ProfScope _ps(pf, ink2::PS_ATTN_RES, st);
+                            ink2::AttnResF32Args ar{};
+                            for (int d = 0; d < cur_nb; ++d) ar.rows[d] = states[static_cast<size_t>(d)] + off;
+                            ar.rows[cur_nb] = mid + off;
+                            ar.query = s.mlp_query;
+                            ar.D = cur_nb + 1;
+                            ar.Q = 1;
+                            ar.H = c.H;
+                            ar.out[0] = f32_mlp;
+                            ink2::attn_res_f32(ar, mb, st);
+                        }
+                        {
+                            ink2::ProfScope _ps(pf, ink2::PS_LOOP_MSG_GATE, st);
+                            ink2::msg_gate_norm_tc_1(f32_mlp, f32_msg[3] + off, s.ctrl_mlp.down, s.ctrl_mlp.forget, s.ctrl_mlp.gain,
+                                                     s.mlp_norm, gate_g, xm + off, mb, c.H, st);
+                        }
+                    }
+                }
+                else if (gated)
                 {
                     {
                         ink2::ProfScope _ps(pf, ink2::PS_ATTN_RES, st);

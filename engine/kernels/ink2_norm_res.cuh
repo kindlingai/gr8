@@ -537,9 +537,10 @@ template <int QC>
 __global__ void __launch_bounds__(NRT) k_ink2_attn_res_fast(AttnResArgs a)
 {
     extern __shared__ __align__(16) uint4 s_rows[];
-    __shared__ float s_red[8 * (QC + 1)];
-    __shared__ float s_vss[MAX_DEPTH];
+    __shared__ float s_red_d[MAX_DEPTH][QC + 1][8];
+    __shared__ float s_r[MAX_DEPTH];
     __shared__ float s_sq[QC][MAX_DEPTH];
+    __shared__ float s_lg[QC][MAX_DEPTH];
     __shared__ float s_weff[QC][MAX_DEPTH];
     __shared__ float s_rr[QC];
 
@@ -592,43 +593,44 @@ __global__ void __launch_bounds__(NRT) k_ink2_attn_res_fast(AttnResArgs a)
         }
         if (lane == 0)
         {
-            s_red[warp] = s;
+            s_red_d[d][0][warp] = s;
             #pragma unroll
-            for (int q = 0; q < QC; ++q) s_red[(q + 1) * 8 + warp] = qacc[q];
+            for (int q = 0; q < QC; ++q) s_red_d[d][q + 1][warp] = qacc[q];
         }
-        __syncthreads();
-        if (t == 0)
-        {
-            float ts = s_red[0] + s_red[1] + s_red[2] + s_red[3] + s_red[4] + s_red[5] + s_red[6] + s_red[7];
-            s_vss[d] = ts;
-            #pragma unroll
-            for (int q = 0; q < QC; ++q)
-            {
-                const float* p = s_red + (q + 1) * 8;
-                s_sq[q][d] = p[0] + p[1] + p[2] + p[3] + p[4] + p[5] + p[6] + p[7];
-            }
-        }
-        __syncthreads();
     }
+    __syncthreads();
 
-    if (t == 0)
+    if (t < D)
     {
-        float r[MAX_DEPTH];
-        for (int d = 0; d < D; ++d) r[d] = rsqrtf(s_vss[d] / static_cast<float>(H) + RMS_EPS);
+        const float* ps = s_red_d[t][0];
+        const float ts = ps[0] + ps[1] + ps[2] + ps[3] + ps[4] + ps[5] + ps[6] + ps[7];
+        s_r[t] = rsqrtf(ts / static_cast<float>(H) + RMS_EPS);
         #pragma unroll
         for (int q = 0; q < QC; ++q)
         {
-            float mx = -INFINITY, den = 0.0f;
-            float lg[MAX_DEPTH];
-            for (int d = 0; d < D; ++d)
-            {
-                lg[d] = s_sq[q][d] * r[d] * inv_root_h;
-                mx = fmaxf(mx, lg[d]);
-            }
-            for (int d = 0; d < D; ++d) { lg[d] = __expf(lg[d] - mx); den += lg[d]; }
-            const float iden = 1.0f / den;
-            for (int d = 0; d < D; ++d) s_weff[q][d] = lg[d] * iden * r[d];
+            const float* pq = s_red_d[t][q + 1];
+            s_sq[q][t] = pq[0] + pq[1] + pq[2] + pq[3] + pq[4] + pq[5] + pq[6] + pq[7];
         }
+    }
+    __syncthreads();
+
+    if (t < QC)
+    {
+        float mx = -INFINITY, den = 0.0f;
+        for (int d = 0; d < D; ++d)
+        {
+            const float v = s_sq[t][d] * s_r[d] * inv_root_h;
+            s_lg[t][d] = v;
+            mx = fmaxf(mx, v);
+        }
+        for (int d = 0; d < D; ++d)
+        {
+            const float e = __expf(s_lg[t][d] - mx);
+            s_lg[t][d] = e;
+            den += e;
+        }
+        const float iden = 1.0f / den;
+        for (int d = 0; d < D; ++d) s_weff[t][d] = s_lg[t][d] * iden * s_r[d];
     }
     __syncthreads();
 
@@ -694,16 +696,14 @@ __global__ void __launch_bounds__(NRT) k_ink2_attn_res_fast(AttnResArgs a)
         for (int q = 0; q < QC; ++q) ss_q[q] += __shfl_xor_sync(0xffffffffu, ss_q[q], o);
     if (lane == 0)
         #pragma unroll
-        for (int q = 0; q < QC; ++q) s_red[q * 8 + warp] = ss_q[q];
+        for (int q = 0; q < QC; ++q) s_red_d[0][q][warp] = ss_q[q];
     __syncthreads();
-    if (t == 0)
-        #pragma unroll
-        for (int q = 0; q < QC; ++q)
-        {
-            const float* p = s_red + q * 8;
-            const float tot = p[0] + p[1] + p[2] + p[3] + p[4] + p[5] + p[6] + p[7];
-            s_rr[q] = rsqrtf(tot / static_cast<float>(H) + RMS_EPS);
-        }
+    if (t < QC)
+    {
+        const float* p = s_red_d[0][t];
+        const float tot = p[0] + p[1] + p[2] + p[3] + p[4] + p[5] + p[6] + p[7];
+        s_rr[t] = rsqrtf(tot / static_cast<float>(H) + RMS_EPS);
+    }
     __syncthreads();
 
     #pragma unroll

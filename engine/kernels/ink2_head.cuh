@@ -29,36 +29,49 @@ __device__ __forceinline__ uint32_t head_key(float x)
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
 
-__global__ void k_ink2_head_pack(const float* __restrict__ lg, int vr, int v0, int NC, uint8_t* __restrict__ out, size_t rb)
+__global__ void k_ink2_head_pack(const float* __restrict__ lg, int vr, int v0, int NC, uint8_t* __restrict__ out, size_t rb, int need_sum = 1)
 {
-    __shared__ uint32_t hist[256];
+    constexpr int HBINS = 2048;
+    constexpr int MAX_CAND_FAST = 1024;
+    constexpr float HRANGE = 24.0f;
+    __shared__ uint32_t hist[HBINS];
     __shared__ double dsum[256];
     __shared__ float fmx[256];
     __shared__ int cg[256], ce[256];
-    __shared__ float cl[INK2_HEAD_MAX_NC];
-    __shared__ int cid[INK2_HEAD_MAX_NC];
+    __shared__ float cl[MAX_CAND_FAST];
+    __shared__ int cid[MAX_CAND_FAST];
     __shared__ uint32_t s_prefix;
     __shared__ int s_rem;
+    __shared__ int s_cut, s_tot_fast;
     const int t = threadIdx.x;
     const float* x = lg + static_cast<size_t>(blockIdx.x) * vr;
     uint8_t* o = out + static_cast<size_t>(blockIdx.x) * rb;
+    const bool aligned4 = ((reinterpret_cast<uintptr_t>(x) & 15u) == 0u);
+    const int vr4 = aligned4 ? (vr >> 2) : 0;
+    const int tail0 = aligned4 ? (vr4 << 2) : 0;
 
-    // max and count of the finite logits
+    // Pass 1: Coalesced float4 max and count of finite logits (scalar fallback when unaligned)
     {
         float m = -INFINITY;
         int cnt = 0;
-        for (int j = t; j < vr; j += 256)
+        const float4* x4 = reinterpret_cast<const float4*>(x);
+        for (int j = t; j < vr4; j += 256)
         {
-            const float v = x[j];
-            if (head_key(v))
-            {
-                ++cnt;
-                if (v > m) m = v;
-            }
+            const float4 v = __ldg(x4 + j);
+            if (head_key(v.x)) { ++cnt; if (v.x > m) m = v.x; }
+            if (head_key(v.y)) { ++cnt; if (v.y > m) m = v.y; }
+            if (head_key(v.z)) { ++cnt; if (v.z > m) m = v.z; }
+            if (head_key(v.w)) { ++cnt; if (v.w > m) m = v.w; }
+        }
+        for (int j = tail0 + t; j < vr; j += 256)
+        {
+            const float v = __ldg(x + j);
+            if (head_key(v)) { ++cnt; if (v > m) m = v; }
         }
         fmx[t] = m;
         cg[t] = cnt;
     }
+    for (int i = t; i < HBINS; i += 256) hist[i] = 0u;
     __syncthreads();
     for (int s = 128; s > 0; s >>= 1)
     {
@@ -73,122 +86,223 @@ __global__ void k_ink2_head_pack(const float* __restrict__ lg, int vr, int v0, i
     const int finite = cg[0];
     const int n = finite < NC ? finite : NC;
 
-    // sum of exp(logit - max), in doubles (skip terms < exp(-40) = 4.2e-18 < FP64 eps)
+    // Pass 2: Fused coalesced float4 optional FP64 exp sum AND 2048-bin top-NC histogram in [mx - HRANGE, mx].
+    const float hscale = static_cast<float>(HBINS - 1) / HRANGE;
+    auto hbin = [&](float v) -> int {
+        const float d = (mx - v) * hscale;
+        if (d < 0.0f) return 0;
+        if (d < static_cast<float>(HBINS - 1)) return static_cast<int>(d);
+        return HBINS - 1;
+    };
     {
         double a = 0.0;
-        const float cut = mx - 40.0f;
-        for (int j = t; j < vr; j += 256)
+        const float cut_exp = mx - 40.0f;
+        const float cut_h = mx - HRANGE;
+        const float4* x4 = reinterpret_cast<const float4*>(x);
+        if (need_sum)
         {
-            const float v = x[j];
-            if (head_key(v) && v > cut) a += exp(static_cast<double>(v - mx));
+            auto proc = [&](float v) {
+                if (head_key(v))
+                {
+                    if (v > cut_exp) a += exp(static_cast<double>(v - mx));
+                    if (n > 0 && v >= cut_h)
+                    {
+                        const int b = hbin(v);
+                        if (b < HBINS - 1) atomicAdd(&hist[b], 1u);
+                    }
+                }
+            };
+            for (int j = t; j < vr4; j += 256)
+            {
+                const float4 v = __ldg(x4 + j);
+                proc(v.x); proc(v.y); proc(v.z); proc(v.w);
+            }
+            for (int j = tail0 + t; j < vr; j += 256) proc(__ldg(x + j));
+        }
+        else if (n > 0)
+        {
+            auto proc_h = [&](float v) {
+                if (head_key(v) && v >= cut_h)
+                {
+                    const int b = hbin(v);
+                    if (b < HBINS - 1) atomicAdd(&hist[b], 1u);
+                }
+            };
+            for (int j = t; j < vr4; j += 256)
+            {
+                const float4 v = __ldg(x4 + j);
+                proc_h(v.x); proc_h(v.y); proc_h(v.z); proc_h(v.w);
+            }
+            for (int j = tail0 + t; j < vr; j += 256) proc_h(__ldg(x + j));
         }
         dsum[t] = a;
     }
     __syncthreads();
-    for (int s = 128; s > 0; s >>= 1)
+    double sum = 1.0;
+    if (need_sum)
     {
-        if (t < s) dsum[t] += dsum[t + s];
-        __syncthreads();
+        for (int s = 128; s > 0; s >>= 1)
+        {
+            if (t < s) dsum[t] += dsum[t + s];
+            __syncthreads();
+        }
+        sum = dsum[0];
     }
-    const double sum = dsum[0];
 
     if (n > 0)
     {
-        // the key of the n-th largest logit, and how many logits of that key are in
-        uint32_t prefix = 0, mask = 0;
-        int rem = n;
-        for (int sh = 24; sh >= 0; sh -= 8)
+        if (t == 0)
         {
-            hist[t] = 0;
-            __syncthreads();
-            for (int j = t; j < vr; j += 256)
+            int acc = 0, cut = HBINS - 1;
+            for (int b = 0; b < HBINS - 1; ++b)
             {
-                const uint32_t k = head_key(x[j]);
-                if (k && (k & mask) == prefix) atomicAdd(&hist[(k >> sh) & 255u], 1u);
+                acc += static_cast<int>(hist[b]);
+                if (acc >= n) { cut = b; break; }
+            }
+            s_cut = cut;
+            s_tot_fast = (cut < HBINS - 1 && acc <= MAX_CAND_FAST) ? acc : -1;
+            s_rem = 0;
+        }
+        __syncthreads();
+
+        const int cut = s_cut;
+        const int tot_fast = s_tot_fast;
+        if (tot_fast > 0)
+        {
+            // Pass 3 (fast path, >99.99% of calls): single coalesced float4 compact of all elements with bin <= cut!
+            const float cut_h = mx - HRANGE;
+            const float4* x4 = reinterpret_cast<const float4*>(x);
+            auto emit = [&](float v, int idx) {
+                if (head_key(v) && v >= cut_h && hbin(v) <= cut)
+                {
+                    const int p = atomicAdd(&s_rem, 1);
+                    if (p < MAX_CAND_FAST)
+                    {
+                        cl[p] = v;
+                        cid[p] = v0 + idx;
+                    }
+                }
+            };
+            for (int j = t; j < vr4; j += 256)
+            {
+                const float4 v = __ldg(x4 + j);
+                const int j0 = j << 2;
+                emit(v.x, j0); emit(v.y, j0 + 1); emit(v.z, j0 + 2); emit(v.w, j0 + 3);
+            }
+            for (int j = tail0 + t; j < vr; j += 256) emit(__ldg(x + j), j);
+            __syncthreads();
+
+            const int cnt_c = s_rem < MAX_CAND_FAST ? s_rem : MAX_CAND_FAST;
+            // Exact parallel rank sort over <= 1024 candidates (bit-identical to full exact sort!)
+            for (int i = t; i < cnt_c; i += 256)
+            {
+                const float li = cl[i];
+                const int ii = cid[i];
+                int r = 0;
+                for (int j = 0; j < cnt_c; ++j) r += (cl[j] > li) || (cl[j] == li && cid[j] < ii);
+                if (r < n)
+                {
+                    *reinterpret_cast<float*>(o + 16 + static_cast<size_t>(r) * 8) = li;
+                    *reinterpret_cast<int*>(o + 20 + static_cast<size_t>(r) * 8) = ii;
+                }
+            }
+        }
+        else
+        {
+            // Degenerate fallback (e.g. >1024 identical max logits): exact 4-pass radix select
+            uint32_t prefix = 0, mask = 0;
+            int rem = n;
+            for (int sh = 24; sh >= 0; sh -= 8)
+            {
+                hist[t] = 0;
+                __syncthreads();
+                for (int j = t; j < vr; j += 256)
+                {
+                    const uint32_t k = head_key(x[j]);
+                    if (k && (k & mask) == prefix) atomicAdd(&hist[(k >> sh) & 255u], 1u);
+                }
+                __syncthreads();
+                if (t == 0)
+                {
+                    int acc = 0, d = 255;
+                    for (; d > 0; --d)
+                    {
+                        const int c = static_cast<int>(hist[d]);
+                        if (acc + c >= rem) break;
+                        acc += c;
+                    }
+                    s_prefix = prefix | (static_cast<uint32_t>(d) << sh);
+                    s_rem = rem - acc;
+                }
+                __syncthreads();
+                prefix = s_prefix;
+                rem = s_rem;
+                mask |= 255u << sh;
+                __syncthreads();
+            }
+            const uint32_t thr = prefix;
+            const int take = rem, g = n - rem;
+
+            const int ch = (vr + 255) / 256;
+            const int j0 = t * ch < vr ? t * ch : vr, j1 = j0 + ch < vr ? j0 + ch : vr;
+            {
+                int a = 0, b = 0;
+                for (int j = j0; j < j1; ++j)
+                {
+                    const uint32_t k = head_key(x[j]);
+                    a += k > thr;
+                    b += k == thr;
+                }
+                cg[t] = a;
+                ce[t] = b;
             }
             __syncthreads();
             if (t == 0)
             {
-                int acc = 0, d = 255;
-                for (; d > 0; --d)
+                int a = 0, b = 0;
+                for (int i = 0; i < 256; ++i)
                 {
-                    const int c = static_cast<int>(hist[d]);
-                    if (acc + c >= rem) break;
-                    acc += c;
+                    const int ca = cg[i], cb = ce[i];
+                    cg[i] = a;
+                    ce[i] = b;
+                    a += ca;
+                    b += cb;
                 }
-                s_prefix = prefix | (static_cast<uint32_t>(d) << sh);
-                s_rem = rem - acc;
             }
             __syncthreads();
-            prefix = s_prefix;
-            rem = s_rem;
-            mask |= 255u << sh;
-            __syncthreads();
-        }
-        const uint32_t thr = prefix;
-        const int take = rem, g = n - rem;
-
-        // compaction: each thread owns a run of ids, so the logits equal to the threshold keep id order
-        const int ch = (vr + 255) / 256;
-        const int j0 = t * ch < vr ? t * ch : vr, j1 = j0 + ch < vr ? j0 + ch : vr;
-        {
-            int a = 0, b = 0;
-            for (int j = j0; j < j1; ++j)
             {
-                const uint32_t k = head_key(x[j]);
-                a += k > thr;
-                b += k == thr;
-            }
-            cg[t] = a;
-            ce[t] = b;
-        }
-        __syncthreads();
-        if (t == 0)
-        {
-            int a = 0, b = 0;
-            for (int i = 0; i < 256; ++i)
-            {
-                const int ca = cg[i], cb = ce[i];
-                cg[i] = a;
-                ce[i] = b;
-                a += ca;
-                b += cb;
-            }
-        }
-        __syncthreads();
-        {
-            int pg = cg[t], pe = ce[t];
-            for (int j = j0; j < j1; ++j)
-            {
-                const float v = x[j];
-                const uint32_t k = head_key(v);
-                if (k > thr)
+                int pg = cg[t], pe = ce[t];
+                for (int j = j0; j < j1; ++j)
                 {
-                    cl[pg] = v;
-                    cid[pg] = v0 + j;
-                    ++pg;
-                }
-                else if (k == thr)
-                {
-                    if (pe < take)
+                    const float v = x[j];
+                    const uint32_t k = head_key(v);
+                    if (k > thr)
                     {
-                        cl[g + pe] = v;
-                        cid[g + pe] = v0 + j;
+                        cl[pg] = v;
+                        cid[pg] = v0 + j;
+                        ++pg;
                     }
-                    ++pe;
+                    else if (k == thr)
+                    {
+                        if (pe < take)
+                        {
+                            cl[g + pe] = v;
+                            cid[g + pe] = v0 + j;
+                        }
+                        ++pe;
+                    }
                 }
             }
-        }
-        __syncthreads();
-        // rank sort (ids are distinct, so the ranks are)
-        for (int i = t; i < n; i += 256)
-        {
-            const float li = cl[i];
-            const int ii = cid[i];
-            int r = 0;
-            for (int j = 0; j < n; ++j) r += (cl[j] > li) || (cl[j] == li && cid[j] < ii);
-            *reinterpret_cast<float*>(o + 16 + static_cast<size_t>(r) * 8) = li;
-            *reinterpret_cast<int*>(o + 20 + static_cast<size_t>(r) * 8) = ii;
+            __syncthreads();
+            for (int i = t; i < n; i += 256)
+            {
+                const float li = cl[i];
+                const int ii = cid[i];
+                int r = 0;
+                for (int j = 0; j < n; ++j) r += (cl[j] > li) || (cl[j] == li && cid[j] < ii);
+                *reinterpret_cast<float*>(o + 16 + static_cast<size_t>(r) * 8) = li;
+                *reinterpret_cast<int*>(o + 20 + static_cast<size_t>(r) * 8) = ii;
+            }
         }
     }
     for (int i = n + t; i < NC; i += 256) *reinterpret_cast<uint64_t*>(o + 16 + static_cast<size_t>(i) * 8) = 0ull;
@@ -201,10 +315,10 @@ __global__ void k_ink2_head_pack(const float* __restrict__ lg, int vr, int v0, i
 }
 
 // rows of logits [rows][vr] -> wire rows [rows][rb] on the device. NC <= INK2_HEAD_MAX_NC, rb = 16 + 8 * NC.
-inline void head_pack_dev(const float* lg, int rows, int vr, int v0, int NC, uint8_t* out, size_t rb, cudaStream_t st)
+inline void head_pack_dev(const float* lg, int rows, int vr, int v0, int NC, uint8_t* out, size_t rb, cudaStream_t st, bool need_sum = true)
 {
     if (rows <= 0) return;
-    k_ink2_head_pack<<<rows, 256, 0, st>>>(lg, vr, v0, NC, out, rb);
+    k_ink2_head_pack<<<rows, 256, 0, st>>>(lg, vr, v0, NC, out, rb, need_sum ? 1 : 0);
 }
 
 // Fast 100% bit-exact multi-CTA greedy argmax over logits[rows][vr]:

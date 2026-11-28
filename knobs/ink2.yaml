@@ -431,3 +431,12 @@ knobs:
       Pre-tail prefix checkpoint guard in tokens (floored to a 64-token page boundary) captured once during long
       cold Inkling-2 prefills when --reuse-prefix is active, so follow-up requests sharing the document prefix
       with a different trailing question hit the prefix cache. 0 disables pre-tail checkpoints. Every rank must agree.
+  GR8_INK2_MSG_TC:
+    scope: agree
+    kind: flag
+    default: "0"
+    values: "0|1"
+    legacy: []
+    doc: >-
+      1 = use the fused Blackwell Tensor Core message-gate kernel for looped Inkling-2 layers when M > 64.
+      0 (the default) uses the standard BF16/FP32 message-gate path. Every rank must agree.

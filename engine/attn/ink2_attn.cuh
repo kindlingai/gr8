@@ -1367,7 +1367,8 @@ inline void attn_forward(const AttnGeom& g, const AttnWeights& w, const AttnStat
         ProfScope _ps(prof, PS_ATTN_WO, st);
         if (use_mx8 && out != nullptr)
         {
-            if (M >= mx8::mx8_tc_min_m()) mx8::bf16_to_mx8_a(wk.og, mx8_w->x8_buf, M, nq, st);
+            if (M > 64) mx8::bf16_to_mx8_flat(wk.og, mx8_w->x8_buf, M, nq, st);
+            else if (M >= mx8::mx8_tc_min_m()) mx8::bf16_to_mx8_a(wk.og, mx8_w->x8_buf, M, nq, st);
             mx8::gemm_mx8<false>(wk.og, mx8_w->x8_buf, mx8_w->wo, out, M, st);
         }
         else if (out != nullptr) gemm_bf16(wk.og, w.wo, M, nq, H, out, st);
