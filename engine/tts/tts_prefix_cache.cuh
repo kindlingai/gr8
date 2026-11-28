@@ -112,7 +112,7 @@ struct PrefixCacheEntry {
     std::vector<__nv_bfloat16*> bb_k; // [n_bb_attn], each [kv_cap, bb_kvw]
     std::vector<__nv_bfloat16*> bb_v; // [n_bb_attn]
     std::vector<float*> gdn_S;        // [n_gdn], each [gdn_vh * gdn_kd * gdn_vd]
-    std::vector<float*> gdn_conv;     // [n_gdn], each [(gdn_conv - 1) * qkv_dim]
+    std::vector<float*> gdn_conv;     // [n_gdn], each [gdn_conv * qkv_dim] (4-slot ring)
     std::vector<__nv_bfloat16*> tw_k; // [n_tw], each [kv_cap, tw_kvw]
     std::vector<__nv_bfloat16*> tw_v; // [n_tw]
     __nv_bfloat16* last_hid = nullptr; // [H]
@@ -189,7 +189,7 @@ struct TtsPrefixCache {
         const size_t n_tw = static_cast<size_t>(n_tw_layers);
         const int qkv_dim = (2 * cfg.gdn_kh + cfg.gdn_vh) * cfg.gdn_kd;
         const size_t s_bytes = size_t(cfg.gdn_vh) * cfg.gdn_kd * cfg.gdn_vd * sizeof(float);
-        const size_t cv_bytes = size_t(cfg.gdn_conv - 1) * qkv_dim * sizeof(float);
+        const size_t cv_bytes = size_t(cfg.gdn_conv) * qkv_dim * sizeof(float);
 
         if (!e.last_hid) {
             TTS_CK(cudaMalloc(&e.last_hid, size_t(cfg.hidden_size) * sizeof(__nv_bfloat16)));
@@ -300,7 +300,7 @@ struct TtsPrefixCache {
         const size_t tw_kv_b = size_t(std::max(0, P - 1)) * tw_kvw * sizeof(__nv_bfloat16);
         const int qkv_dim = (2 * cfg.gdn_kh + cfg.gdn_vh) * cfg.gdn_kd;
         const size_t s_elems = size_t(cfg.gdn_vh) * cfg.gdn_kd * cfg.gdn_vd;
-        const size_t cv_elems = size_t(cfg.gdn_conv - 1) * qkv_dim;
+        const size_t cv_elems = size_t(cfg.gdn_conv) * qkv_dim;
 
         for (size_t i = 0; i < bb_attn_layers.size(); ++i) {
             const int l = bb_attn_layers[i];
@@ -367,7 +367,7 @@ struct TtsPrefixCache {
         const size_t tw_kv_b = size_t(std::max(0, P - 1)) * tw_kvw * sizeof(__nv_bfloat16);
         const int qkv_dim = (2 * cfg.gdn_kh + cfg.gdn_vh) * cfg.gdn_kd;
         const size_t s_elems = size_t(cfg.gdn_vh) * cfg.gdn_kd * cfg.gdn_vd;
-        const size_t cv_elems = size_t(cfg.gdn_conv - 1) * qkv_dim;
+        const size_t cv_elems = size_t(cfg.gdn_conv) * qkv_dim;
 
         for (size_t i = 0; i < bb_attn_layers.size(); ++i) {
             const int l = bb_attn_layers[i];
