@@ -458,12 +458,215 @@ __global__ void k_backbone_embed_f32(const int32_t* __restrict__ rows,
     }
 }
 
-// Non-coherent streaming 128-bit load bypassing L1 for weight streams (INT4 / FP8_ROW).
+// Non-coherent streaming loads bypassing L1 for weight streams (Trellis K4 / INT4 / FP8_ROW).
 __device__ __forceinline__ uint4 tts_dense_ld_nc_v4(const void* p) {
     uint4 v;
     asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
                  : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
     return v;
+}
+
+__device__ __forceinline__ uint32_t tts_dense_ld_nc_u32(const void* p) {
+    uint32_t v;
+    asm volatile("ld.global.nc.L1::no_allocate.u32 %0, [%1];" : "=r"(v) : "l"(p));
+    return v;
+}
+
+// ------------------------------------------------------------------------------------------------ Small-M (M <= 8) Trellis K4 Split-K kernels
+
+// Descriptor for fused 1/2/3-matrix Trellis K4 M <= 8 Split-K projections (same K, independent suh/x_h16/tw/svh/y).
+struct TtsMultiTr4Desc {
+    const uint8_t* x_h16[3];
+    const uint8_t* tw[3];
+    const __half* svh[3];
+    bf16* y[3];
+    int N[3];
+    int nb_end[3];
+    int64_t sB[3];
+    int64_t sG[3];
+};
+
+// Zero-SMEM, zero-barrier, register-decode Split-K Trellis K4 kernel for decode batches M <= 8.
+// Replaces g6embed's 35 KiB SMEM BM=4 prefill TensorCore kernel (which stalls at 2 CTAs/SM and 1.5 waves on
+// NB=72 tower.wqkv / attn.qkv) with 4-6 CTAs/SM streaming 4x128B L1::no_allocate loads per warp, 1-cycle
+// warp-shuffle trellis overlap decode (bit-exact EmbTr3Lane4<true>), and L1-cached x_h16 broadcast!
+// Grid: (total_NB, ks_parts), Block: 256 (8 warps = 8 trellis tiles c=0..7 covering 128 output cols).
+template <int MAX_M, int N_MAT>
+__global__ void __launch_bounds__(256, 4) k_tts_tr4_m8_splitk(
+    TtsMultiTr4Desc d,
+    float* __restrict__ partials,
+    int M, int K, int ks_parts) {
+    const int bx = blockIdx.x;
+    const int kp = blockIdx.y;
+    const int warp = threadIdx.x >> 5; // 0..7 -> tile c within 128-col output block
+    const int lane = threadIdx.x & 31; // 0..31 -> r8 = lane>>2 (0..7), q = lane&3 (0..3)
+    const int r8 = lane >> 2;
+    const int q = lane & 3;
+    const int prev_lane = (lane + 31) & 31;
+
+    const int nunits = K >> 6; // 64-K units (4 consecutive k16 steps inside one 128-K super-block)
+    const int u_per = (nunits + ks_parts - 1) / ks_parts;
+    const int u_lo = kp * u_per;
+    const int u_hi = min(nunits, u_lo + u_per);
+
+    int mi = 0;
+    if constexpr (N_MAT >= 2) {
+        if (bx >= d.nb_end[0]) mi = 1;
+    }
+    if constexpr (N_MAT >= 3) {
+        if (bx >= d.nb_end[1]) mi = 2;
+    }
+    const int lbx = (mi == 0) ? bx : (bx - d.nb_end[mi - 1]);
+    const uint8_t* tw_bx = d.tw[mi] + int64_t(lbx) * d.sB[mi];
+    const int64_t sG = d.sG[mi];
+    const uint4* x_h16_u4 = reinterpret_cast<const uint4*>(d.x_h16[mi]);
+
+    g6emb::EmbTr3Lane4<true> tl;
+    tl.init(lane);
+
+    float acc0[MAX_M];
+    float acc1[MAX_M];
+    #pragma unroll
+    for (int m = 0; m < MAX_M; ++m) {
+        acc0[m] = 0.0f;
+        acc1[m] = 0.0f;
+    }
+
+    for (int u = u_lo; u < u_hi; ++u) {
+        const int g = u >> 1;
+        const int j0 = (u & 1) << 2;
+        const uint8_t* tw_u = tw_bx + int64_t(g) * sG + int64_t(j0 * 8 + warp) * 128;
+
+        // Issue all 4 coalesced 128-byte non-allocating streaming weight loads up front to hide LPDDR5X latency!
+        uint32_t cur[4];
+        #pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            cur[s] = tts_dense_ld_nc_u32(tw_u + s * 1024 + lane * 4);
+        }
+
+        #pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const uint32_t prev = __shfl_sync(0xffffffffu, cur[s], prev_lane);
+            uint32_t f0[2], f1[2];
+            tl.decode(prev, cur[s], f0, f1);
+            const float2 w00 = __half22float2(g6emb::emb_as_h2(f0[0]));
+            const float2 w01 = __half22float2(g6emb::emb_as_h2(f0[1]));
+            const float2 w10 = __half22float2(g6emb::emb_as_h2(f1[0]));
+            const float2 w11 = __half22float2(g6emb::emb_as_h2(f1[1]));
+            const uint4* x_ks = x_h16_u4 + size_t(u * 4 + s) * 32;
+
+            #pragma unroll
+            for (int m = 0; m < MAX_M; ++m) {
+                if (m < M) {
+                    const uint4 xv = x_ks[m * 4 + q];
+                    const float2 x0 = __half22float2(g6emb::emb_as_h2(xv.x));
+                    const float2 x1 = __half22float2(g6emb::emb_as_h2(xv.z));
+                    acc0[m] = fmaf(x0.x, w00.x, fmaf(x0.y, w00.y, fmaf(x1.x, w01.x, fmaf(x1.y, w01.y, acc0[m]))));
+                    acc1[m] = fmaf(x0.x, w10.x, fmaf(x0.y, w10.y, fmaf(x1.x, w11.x, fmaf(x1.y, w11.y, acc1[m]))));
+                }
+            }
+        }
+    }
+
+    // 4-lane reduction over q = 0..3 (covers all 16 K elements per ks step) -> coalesced partial write.
+    float* p_base = partials + (size_t(bx) * ks_parts + kp) * size_t(M) * 128;
+    #pragma unroll
+    for (int m = 0; m < MAX_M; ++m) {
+        if (m < M) {
+            float v0 = acc0[m];
+            float v1 = acc1[m];
+            v0 += __shfl_xor_sync(0xffffffffu, v0, 1);
+            v0 += __shfl_xor_sync(0xffffffffu, v0, 2);
+            v1 += __shfl_xor_sync(0xffffffffu, v1, 1);
+            v1 += __shfl_xor_sync(0xffffffffu, v1, 2);
+            if (q == 0) {
+                float* dst = p_base + size_t(m) * 128;
+                dst[warp * 16 + r8] = v0;
+                dst[warp * 16 + r8 + 8] = v1;
+            }
+        }
+    }
+}
+
+// Split-K reducer + H128 * svh * row_scale -> BF16 for 1/2/3 Trellis K4 matrices (M <= 8).
+// Fuses `row_scale` inline, completely eliminating separate `k_tts_row_unscale_bf16` sweeps!
+// Grid: (total_NB), Block: 256 (8 warps = rows 0..7).
+template <int N_MAT>
+__global__ void __launch_bounds__(256) k_tts_tr4_splitk_reduce_bf16_multi(
+    TtsMultiTr4Desc d,
+    const float* __restrict__ partials,
+    const float* __restrict__ row_scale,
+    int M, int ks_parts) {
+    const int bx = blockIdx.x;
+    const int row = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    if (row >= M) return;
+
+    int mi = 0;
+    if constexpr (N_MAT >= 2) {
+        if (bx >= d.nb_end[0]) mi = 1;
+    }
+    if constexpr (N_MAT >= 3) {
+        if (bx >= d.nb_end[1]) mi = 2;
+    }
+    const int lbx = (mi == 0) ? bx : (bx - d.nb_end[mi - 1]);
+    const int c0 = lbx * 128;
+
+    float v[4] = {0.f, 0.f, 0.f, 0.f};
+    const float* base = partials + size_t(bx) * ks_parts * size_t(M) * 128 + size_t(row) * 128 + lane * 4;
+    for (int kp = 0; kp < ks_parts; ++kp) {
+        const float4 p = *reinterpret_cast<const float4*>(base + size_t(kp) * size_t(M) * 128);
+        v[0] += p.x; v[1] += p.y; v[2] += p.z; v[3] += p.w;
+    }
+    g6emb::emb_had128(v, lane);
+
+    const uint2 sr = *reinterpret_cast<const uint2*>(d.svh[mi] + c0 + lane * 4);
+    const float2 s01 = __half22float2(g6emb::emb_as_h2(sr.x));
+    const float2 s23 = __half22float2(g6emb::emb_as_h2(sr.y));
+    const float rsc = row_scale[row];
+    v[0] = v[0] * s01.x * rsc;
+    v[1] = v[1] * s01.y * rsc;
+    v[2] = v[2] * s23.x * rsc;
+    v[3] = v[3] * s23.y * rsc;
+
+    *reinterpret_cast<uint2*>(d.y[mi] + size_t(row) * d.N[mi] + c0 + lane * 4) =
+        make_uint2(g6emb::emb_pack_bf2(v[0], v[1]), g6emb::emb_pack_bf2(v[2], v[3]));
+}
+
+inline int pick_tr4_m8_ks(int total_NB, int M, int K, size_t acc_floats) {
+    const int nunits = K >> 6; // 64-K units (32 for K=2048, 64 for K=4096, 96 for K=6144)
+    if (nunits <= 1 || total_NB <= 0) return 1;
+    int ks = ((M <= 2 ? 288 : 192) + total_NB - 1) / total_NB;
+    // Exact 48-SM wave multiples for hot Drama 3 shapes (NB=72 tower.wqkv/attn.qkv, NB=96 dual, NB=16 o_proj/w2).
+    if (total_NB == 72) {
+        ks = (nunits >= 32) ? 4 : 2; // 288 = 6x48 SMs (zero tail wave!)
+    } else if (total_NB == 96) {
+        ks = (nunits >= 32) ? 2 : 1; // 192 = 4x48 SMs
+    } else if (total_NB == 16 && nunits >= 64) {
+        ks = (nunits == 96) ? 12 : 16; // 192 = 4x48 (K=6144 exact) / 256 (K=4096 exact)
+    }
+    ks = std::min(ks, std::max(1, nunits / 4));
+    const size_t max_ks = std::max<size_t>(1, acc_floats / (size_t(total_NB) * size_t(M) * 128));
+    ks = std::max(1, std::min(ks, static_cast<int>(max_ks)));
+    // Clamp to guarantee zero empty Split-K partitions!
+    const int u_per = (nunits + ks - 1) / ks;
+    ks = (nunits + u_per - 1) / u_per;
+    return std::max(1, ks);
+}
+
+template <int N_MAT>
+inline void launch_tr4_m8_splitk_partials(const TtsMultiTr4Desc& d, float* partials,
+                                          int total_NB, int M, int K, int ks, cudaStream_t st) {
+    const dim3 grid(total_NB, ks);
+    if (M <= 1) {
+        k_tts_tr4_m8_splitk<1, N_MAT><<<grid, 256, 0, st>>>(d, partials, M, K, ks);
+    } else if (M <= 2) {
+        k_tts_tr4_m8_splitk<2, N_MAT><<<grid, 256, 0, st>>>(d, partials, M, K, ks);
+    } else if (M <= 4) {
+        k_tts_tr4_m8_splitk<4, N_MAT><<<grid, 256, 0, st>>>(d, partials, M, K, ks);
+    } else {
+        k_tts_tr4_m8_splitk<8, N_MAT><<<grid, 256, 0, st>>>(d, partials, M, K, ks);
+    }
 }
 
 // Fast M==1 SMEM-cached FP8_ROW GEMV (`lm_head` [4097, 2048] and 9 residual heads [1024, 2048]).
@@ -720,6 +923,23 @@ inline void tts_native_linear_bf16(const bf16* X, const g6emb::DevMatrix& W, bf1
     if (W.fmt == g6emb::FMT_TRELLIS) {
         k_tts_scale_rot_h16_row<1><<<M, 256, 0, st>>>(
             X, W.suh, nullptr, nullptr, ws.emb_ws.x_rot, nullptr, nullptr, ws.d_row_scale, M, W.inp);
+        if (M <= 8 && (W.inp & 127) == 0 && (W.out & 127) == 0) {
+            const int NB = W.out / 128;
+            const int ks = pick_tr4_m8_ks(NB, M, W.inp, ws.emb_ws.acc_floats);
+            TtsMultiTr4Desc d{};
+            d.x_h16[0] = ws.emb_ws.x_rot;
+            d.tw[0] = W.data;
+            d.svh[0] = W.svh;
+            d.y[0] = Y;
+            d.N[0] = W.out;
+            d.nb_end[0] = NB;
+            d.sB[0] = W.sB;
+            d.sG[0] = W.sG;
+            launch_tr4_m8_splitk_partials<1>(d, ws.emb_ws.f32_acc, NB, M, W.inp, ks, st);
+            k_tts_tr4_splitk_reduce_bf16_multi<1><<<NB, 256, 0, st>>>(
+                d, ws.emb_ws.f32_acc, ws.d_row_scale, M, ks);
+            return;
+        }
         g6emb::launch_trellis_with_rot(W, nullptr, Y, M, false, ws.emb_ws, st);
         const size_t y_n = size_t(M) * W.out;
         k_tts_row_unscale_bf16<<<static_cast<unsigned>((y_n + 255) / 256), 256, 0, st>>>(Y, ws.d_row_scale, M, W.out);
@@ -733,6 +953,21 @@ inline void tts_native_trellis_f32_from_rot(const g6emb::DevMatrix& W, float* Y,
                                             int M, bool add_res, DenseWorkspace& ws, cudaStream_t st) {
     if (M <= 0) return;
     const int NB = W.out / 128;
+    if (M <= 8 && (W.inp & 127) == 0 && (W.out & 127) == 0) {
+        const int ks = pick_tr4_m8_ks(NB, M, W.inp, ws.emb_ws.acc_floats);
+        TtsMultiTr4Desc d{};
+        d.x_h16[0] = ws.emb_ws.x_rot;
+        d.tw[0] = W.data;
+        d.svh[0] = W.svh;
+        d.N[0] = W.out;
+        d.nb_end[0] = NB;
+        d.sB[0] = W.sB;
+        d.sG[0] = W.sG;
+        launch_tr4_m8_splitk_partials<1>(d, ws.emb_ws.f32_acc, NB, M, W.inp, ks, st);
+        k_tts_splitk_reduce_f32_scaled<<<dim3(NB, 1), 256, 0, st>>>(
+            ws.emb_ws.f32_acc, W.svh, ws.d_row_scale, Y, M, W.out, ks, add_res ? 1 : 0);
+        return;
+    }
     const int nst = std::max(1, W.inp / 32);
     int ks = (W.inp >= 4096) ? 6 : 4;
     if (NB * ks > 128) ks = std::max(1, 96 / std::max(1, NB));
@@ -777,6 +1012,12 @@ inline void tts_native_linear_f32(const bf16* X, const g6emb::DevMatrix& W, floa
         throw std::runtime_error("tts_native_linear_f32: partial row slice unsupported for format " + std::to_string(W.fmt));
     }
     if (W.fmt == g6emb::FMT_TRELLIS) {
+        if (M <= 8 && (W.inp & 127) == 0 && (W.out & 127) == 0) {
+            k_tts_scale_rot_h16_row<1><<<M, 256, 0, st>>>(
+                X, W.suh, nullptr, nullptr, ws.emb_ws.x_rot, nullptr, nullptr, ws.d_row_scale, M, W.inp);
+            tts_native_trellis_f32_from_rot(W, Y, M, add_res, ws, st);
+            return;
+        }
         const int NB = W.out / 128;
         const int nst = std::max(1, W.inp / 32);
         // Chunk M in slices of <= 64 rows so k_emb_tr_h16_splitk (BM=4 -> 64 rows) produces exact FP32 partials.
@@ -824,6 +1065,24 @@ inline void tts_native_linear_dual_bf16(const bf16* X,
             uint8_t* x1 = ws.emb_ws.x_rot + one_bytes;
             k_tts_scale_rot_h16_row<2><<<M, 256, 0, st>>>(
                 X, W0.suh, W1.suh, nullptr, x0, x1, nullptr, ws.d_row_scale, M, W0.inp);
+            if (M <= 8 && (W0.inp & 127) == 0 && (W0.out & 127) == 0 && (W1.out & 127) == 0) {
+                TtsMultiTr4Desc td{};
+                td.x_h16[0] = x0; td.x_h16[1] = x1;
+                td.tw[0] = W0.data; td.tw[1] = W1.data;
+                td.svh[0] = W0.svh; td.svh[1] = W1.svh;
+                td.y[0] = Y0; td.y[1] = Y1;
+                td.N[0] = W0.out; td.N[1] = W1.out;
+                td.nb_end[0] = W0.out / 128;
+                td.nb_end[1] = td.nb_end[0] + W1.out / 128;
+                td.sB[0] = W0.sB; td.sB[1] = W1.sB;
+                td.sG[0] = W0.sG; td.sG[1] = W1.sG;
+                const int total_NB = td.nb_end[1];
+                const int ks = pick_tr4_m8_ks(total_NB, M, W0.inp, ws.emb_ws.acc_floats);
+                launch_tr4_m8_splitk_partials<2>(td, ws.emb_ws.f32_acc, total_NB, M, W0.inp, ks, st);
+                k_tts_tr4_splitk_reduce_bf16_multi<2><<<total_NB, 256, 0, st>>>(
+                    td, ws.emb_ws.f32_acc, ws.d_row_scale, M, ks);
+                return;
+            }
             g6emb::MultiTrDesc d;
             d.x_h16[0] = x0; d.x_h16[1] = x1;
             d.tw[0] = W0.data; d.tw[1] = W1.data;
@@ -870,6 +1129,25 @@ inline void tts_native_linear_triple_bf16(const bf16* X,
             uint8_t* x2 = ws.emb_ws.x_rot + one_bytes * 2;
             k_tts_scale_rot_h16_row<3><<<M, 256, 0, st>>>(
                 X, W0.suh, W1.suh, W2.suh, x0, x1, x2, ws.d_row_scale, M, W0.inp);
+            if (M <= 8 && (W0.inp & 127) == 0 && (W0.out & 127) == 0 && (W1.out & 127) == 0 && (W2.out & 127) == 0) {
+                TtsMultiTr4Desc td{};
+                td.x_h16[0] = x0; td.x_h16[1] = x1; td.x_h16[2] = x2;
+                td.tw[0] = W0.data; td.tw[1] = W1.data; td.tw[2] = W2.data;
+                td.svh[0] = W0.svh; td.svh[1] = W1.svh; td.svh[2] = W2.svh;
+                td.y[0] = Y0; td.y[1] = Y1; td.y[2] = Y2;
+                td.N[0] = W0.out; td.N[1] = W1.out; td.N[2] = W2.out;
+                td.nb_end[0] = W0.out / 128;
+                td.nb_end[1] = td.nb_end[0] + W1.out / 128;
+                td.nb_end[2] = td.nb_end[1] + W2.out / 128;
+                td.sB[0] = W0.sB; td.sB[1] = W1.sB; td.sB[2] = W2.sB;
+                td.sG[0] = W0.sG; td.sG[1] = W1.sG; td.sG[2] = W2.sG;
+                const int total_NB = td.nb_end[2];
+                const int ks = pick_tr4_m8_ks(total_NB, M, W0.inp, ws.emb_ws.acc_floats);
+                launch_tr4_m8_splitk_partials<3>(td, ws.emb_ws.f32_acc, total_NB, M, W0.inp, ks, st);
+                k_tts_tr4_splitk_reduce_bf16_multi<3><<<total_NB, 256, 0, st>>>(
+                    td, ws.emb_ws.f32_acc, ws.d_row_scale, M, ks);
+                return;
+            }
             g6emb::MultiTrDesc d;
             d.x_h16[0] = x0; d.x_h16[1] = x1; d.x_h16[2] = x2;
             d.tw[0] = W0.data; d.tw[1] = W1.data; d.tw[2] = W2.data;
