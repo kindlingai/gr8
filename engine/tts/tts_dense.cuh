@@ -662,10 +662,8 @@ inline void launch_tr4_m8_splitk_partials(const TtsMultiTr4Desc& d, float* parti
         k_tts_tr4_m8_splitk<1, N_MAT><<<grid, 256, 0, st>>>(d, partials, M, K, ks);
     } else if (M <= 2) {
         k_tts_tr4_m8_splitk<2, N_MAT><<<grid, 256, 0, st>>>(d, partials, M, K, ks);
-    } else if (M <= 4) {
-        k_tts_tr4_m8_splitk<4, N_MAT><<<grid, 256, 0, st>>>(d, partials, M, K, ks);
     } else {
-        k_tts_tr4_m8_splitk<8, N_MAT><<<grid, 256, 0, st>>>(d, partials, M, K, ks);
+        k_tts_tr4_m8_splitk<4, N_MAT><<<grid, 256, 0, st>>>(d, partials, M, K, ks);
     }
 }
 
@@ -923,7 +921,7 @@ inline void tts_native_linear_bf16(const bf16* X, const g6emb::DevMatrix& W, bf1
     if (W.fmt == g6emb::FMT_TRELLIS) {
         k_tts_scale_rot_h16_row<1><<<M, 256, 0, st>>>(
             X, W.suh, nullptr, nullptr, ws.emb_ws.x_rot, nullptr, nullptr, ws.d_row_scale, M, W.inp);
-        if (M <= 8 && (W.inp & 127) == 0 && (W.out & 127) == 0) {
+        if (M <= 4 && (W.inp & 127) == 0 && (W.out & 127) == 0) {
             const int NB = W.out / 128;
             const int ks = pick_tr4_m8_ks(NB, M, W.inp, ws.emb_ws.acc_floats);
             TtsMultiTr4Desc d{};
@@ -953,7 +951,7 @@ inline void tts_native_trellis_f32_from_rot(const g6emb::DevMatrix& W, float* Y,
                                             int M, bool add_res, DenseWorkspace& ws, cudaStream_t st) {
     if (M <= 0) return;
     const int NB = W.out / 128;
-    if (M <= 8 && (W.inp & 127) == 0 && (W.out & 127) == 0) {
+    if (M <= 4 && (W.inp & 127) == 0 && (W.out & 127) == 0) {
         const int ks = pick_tr4_m8_ks(NB, M, W.inp, ws.emb_ws.acc_floats);
         TtsMultiTr4Desc d{};
         d.x_h16[0] = ws.emb_ws.x_rot;
@@ -1012,7 +1010,7 @@ inline void tts_native_linear_f32(const bf16* X, const g6emb::DevMatrix& W, floa
         throw std::runtime_error("tts_native_linear_f32: partial row slice unsupported for format " + std::to_string(W.fmt));
     }
     if (W.fmt == g6emb::FMT_TRELLIS) {
-        if (M <= 8 && (W.inp & 127) == 0 && (W.out & 127) == 0) {
+        if (M <= 4 && (W.inp & 127) == 0 && (W.out & 127) == 0) {
             k_tts_scale_rot_h16_row<1><<<M, 256, 0, st>>>(
                 X, W.suh, nullptr, nullptr, ws.emb_ws.x_rot, nullptr, nullptr, ws.d_row_scale, M, W.inp);
             tts_native_trellis_f32_from_rot(W, Y, M, add_res, ws, st);
@@ -1065,7 +1063,7 @@ inline void tts_native_linear_dual_bf16(const bf16* X,
             uint8_t* x1 = ws.emb_ws.x_rot + one_bytes;
             k_tts_scale_rot_h16_row<2><<<M, 256, 0, st>>>(
                 X, W0.suh, W1.suh, nullptr, x0, x1, nullptr, ws.d_row_scale, M, W0.inp);
-            if (M <= 8 && (W0.inp & 127) == 0 && (W0.out & 127) == 0 && (W1.out & 127) == 0) {
+            if (M <= 4 && (W0.inp & 127) == 0 && (W0.out & 127) == 0 && (W1.out & 127) == 0) {
                 TtsMultiTr4Desc td{};
                 td.x_h16[0] = x0; td.x_h16[1] = x1;
                 td.tw[0] = W0.data; td.tw[1] = W1.data;
@@ -1129,7 +1127,7 @@ inline void tts_native_linear_triple_bf16(const bf16* X,
             uint8_t* x2 = ws.emb_ws.x_rot + one_bytes * 2;
             k_tts_scale_rot_h16_row<3><<<M, 256, 0, st>>>(
                 X, W0.suh, W1.suh, W2.suh, x0, x1, x2, ws.d_row_scale, M, W0.inp);
-            if (M <= 8 && (W0.inp & 127) == 0 && (W0.out & 127) == 0 && (W1.out & 127) == 0 && (W2.out & 127) == 0) {
+            if (M <= 4 && (W0.inp & 127) == 0 && (W0.out & 127) == 0 && (W1.out & 127) == 0 && (W2.out & 127) == 0) {
                 TtsMultiTr4Desc td{};
                 td.x_h16[0] = x0; td.x_h16[1] = x1; td.x_h16[2] = x2;
                 td.tw[0] = W0.data; td.tw[1] = W1.data; td.tw[2] = W2.data;

@@ -220,6 +220,8 @@ __device__ int device_sample_row(const float* __restrict__ logits, int V,
                 int ptr = 0;
                 float cv = (lane < 8) ? s_cand_v[lane * K] : -3.402823466e+38f;
                 int ci = (lane < 8) ? s_cand_i[lane * K] : 0x7fffffff;
+                float my_l = -3.402823466e+38f;
+                int my_i = 0;
                 for (int k = 0; k < K; ++k) {
                     float gv = cv;
                     int gi = ci;
@@ -232,7 +234,14 @@ __device__ int device_sample_row(const float* __restrict__ logits, int V,
                             gi = oi;
                         }
                     }
-                    if (lane == 0) {
+                    if (K <= 32) {
+                        const float gvb = __shfl_sync(0xffffffffu, gv, 0);
+                        const int gib = __shfl_sync(0xffffffffu, gi, 0);
+                        if (lane == k) {
+                            my_l = gvb;
+                            my_i = gib;
+                        }
+                    } else if (lane == 0) {
                         s_top_l[k] = gv;
                         s_top_i[k] = gi;
                     }
@@ -245,6 +254,43 @@ __device__ int device_sample_row(const float* __restrict__ logits, int V,
                             cv = -3.402823466e+38f;
                             ci = 0x7fffffff;
                         }
+                    }
+                }
+                if (K <= 32) {
+                    // Parallel 1-warp softmax + Hillis-Steele inclusive scan + Philox4x32-10 exp-race + argmax
+                    // (eliminates 30x serial expf + 30x serial 10-round Philox on tid==0 while staying bit-identical!).
+                    const float p = (lane < K) ? (__expf((my_l - gmax) * inv_t) / tot_e) : 0.0f;
+                    float cum = p;
+                    #pragma unroll
+                    for (int off = 1; off < 32; off <<= 1) {
+                        const float prev = __shfl_up_sync(0xffffffffu, cum, off);
+                        if (lane >= off) cum += prev;
+                    }
+                    const unsigned drop_mask = __ballot_sync(
+                        0xffffffffu, (lane < K) && (lane > 0) && (top_p < 1.0f) && (cum > top_p));
+                    const int kept_n = drop_mask ? (__ffs(drop_mask) - 1) : K;
+                    const float kept_sum = __shfl_sync(0xffffffffu, cum, kept_n - 1);
+                    const bool keep = (lane < kept_n);
+                    float bsc = -1.0f;
+                    int bk = 0x7fffffff;
+                    if (keep) {
+                        const float e1 = philox_exp1(seed, frame, cb_tag, uint32_t(lane));
+                        bsc = (p / kept_sum) / e1;
+                        bk = lane;
+                    }
+                    #pragma unroll
+                    for (int off = 16; off > 0; off >>= 1) {
+                        const float osc = __shfl_xor_sync(0xffffffffu, bsc, off);
+                        const int ok = __shfl_xor_sync(0xffffffffu, bk, off);
+                        if (osc > bsc || (osc == bsc && ok < bk)) {
+                            bsc = osc;
+                            bk = ok;
+                        }
+                    }
+                    const int win_rank = (bk < kept_n) ? bk : 0;
+                    const int best_id = __shfl_sync(0xffffffffu, my_i, win_rank);
+                    if (lane == 0) {
+                        s_idx[0] = best_id;
                     }
                 }
             }
@@ -276,32 +322,70 @@ __device__ int device_sample_row(const float* __restrict__ logits, int V,
                 __syncthreads();
             }
         }
-        if (tid == 0) {
-            float cum = 0.0f;
-            float kept_sum = 0.0f;
-            int kept_n = 0;
-            for (int k = 0; k < K; ++k) {
-                const float p = __expf((s_top_l[k] - gmax) * inv_t) / tot_e;
-                cum += p;
-                if (k == 0 || cum <= top_p || top_p >= 1.0f) {
-                    kept_sum += p;
-                    kept_n = k + 1;
-                } else {
-                    break;
+        if (!(use_reg && K <= 32)) {
+            if (K <= 32 && warp == 0) {
+                const float my_l = (lane < K) ? s_top_l[lane] : -3.402823466e+38f;
+                const int my_i = (lane < K) ? s_top_i[lane] : 0;
+                const float p = (lane < K) ? (__expf((my_l - gmax) * inv_t) / tot_e) : 0.0f;
+                float cum = p;
+                #pragma unroll
+                for (int off = 1; off < 32; off <<= 1) {
+                    const float prev = __shfl_up_sync(0xffffffffu, cum, off);
+                    if (lane >= off) cum += prev;
                 }
-            }
-            float best_score = -1.0f;
-            int best_id = s_top_i[0];
-            for (int k = 0; k < kept_n; ++k) {
-                const float p = (__expf((s_top_l[k] - gmax) * inv_t) / tot_e) / kept_sum;
-                const float e1 = philox_exp1(seed, frame, cb_tag, uint32_t(k));
-                const float sc = p / e1;
-                if (sc > best_score) {
-                    best_score = sc;
-                    best_id = s_top_i[k];
+                const unsigned drop_mask = __ballot_sync(
+                    0xffffffffu, (lane < K) && (lane > 0) && (top_p < 1.0f) && (cum > top_p));
+                const int kept_n = drop_mask ? (__ffs(drop_mask) - 1) : K;
+                const float kept_sum = __shfl_sync(0xffffffffu, cum, kept_n - 1);
+                const bool keep = (lane < kept_n);
+                float bsc = -1.0f;
+                int bk = 0x7fffffff;
+                if (keep) {
+                    const float e1 = philox_exp1(seed, frame, cb_tag, uint32_t(lane));
+                    bsc = (p / kept_sum) / e1;
+                    bk = lane;
                 }
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    const float osc = __shfl_xor_sync(0xffffffffu, bsc, off);
+                    const int ok = __shfl_xor_sync(0xffffffffu, bk, off);
+                    if (osc > bsc || (osc == bsc && ok < bk)) {
+                        bsc = osc;
+                        bk = ok;
+                    }
+                }
+                const int win_rank = (bk < kept_n) ? bk : 0;
+                const int best_id = __shfl_sync(0xffffffffu, my_i, win_rank);
+                if (lane == 0) {
+                    s_idx[0] = best_id;
+                }
+            } else if (K > 32 && tid == 0) {
+                float cum = 0.0f;
+                float kept_sum = 0.0f;
+                int kept_n = 0;
+                for (int k = 0; k < K; ++k) {
+                    const float p = __expf((s_top_l[k] - gmax) * inv_t) / tot_e;
+                    cum += p;
+                    if (k == 0 || cum <= top_p || top_p >= 1.0f) {
+                        kept_sum += p;
+                        kept_n = k + 1;
+                    } else {
+                        break;
+                    }
+                }
+                float best_score = -1.0f;
+                int best_id = s_top_i[0];
+                for (int k = 0; k < kept_n; ++k) {
+                    const float p = (__expf((s_top_l[k] - gmax) * inv_t) / tot_e) / kept_sum;
+                    const float e1 = philox_exp1(seed, frame, cb_tag, uint32_t(k));
+                    const float sc = p / e1;
+                    if (sc > best_score) {
+                        best_score = sc;
+                        best_id = s_top_i[k];
+                    }
+                }
+                s_idx[0] = best_id;
             }
-            s_idx[0] = best_id;
         }
         __syncthreads();
         const int chosen_k = s_idx[0];
