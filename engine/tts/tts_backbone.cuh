@@ -15,6 +15,7 @@
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -85,6 +86,49 @@ __device__ __forceinline__ float tts_warp_sum(float v) {
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
     return v;
+}
+
+__device__ __forceinline__ float tts_warp_max(float v) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, off));
+    return v;
+}
+
+__device__ __forceinline__ float tts_block_max256(float v, float* red) {
+    v = tts_warp_max(v);
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = v;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        float mx = (threadIdx.x < 8) ? red[threadIdx.x] : 0.0f;
+        mx = tts_warp_max(mx);
+        if (threadIdx.x == 0) red[0] = mx;
+    }
+    __syncthreads();
+    const float out = red[0];
+    __syncthreads();
+    return out;
+}
+
+__device__ __forceinline__ uint8_t tts_f32_to_e4m3(float x) {
+    return static_cast<uint8_t>(__nv_cvt_float_to_fp8(x, __NV_SATFINITE, __NV_E4M3));
+}
+
+__device__ __forceinline__ void tts_unpack_e4m3x8(uint2 v, float out[8]) {
+    const uint32_t words[2] = {v.x, v.y};
+    #pragma unroll
+    for (int w = 0; w < 2; ++w) {
+        const uint16_t lo = static_cast<uint16_t>(words[w] & 0xffffu);
+        const uint16_t hi = static_cast<uint16_t>(words[w] >> 16);
+        uint32_t h0 = 0, h1 = 0;
+        asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h0) : "h"(lo));
+        asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h1) : "h"(hi));
+        const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&h0));
+        const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&h1));
+        out[w * 4 + 0] = f0.x;
+        out[w * 4 + 1] = f0.y;
+        out[w * 4 + 2] = f1.x;
+        out[w * 4 + 3] = f1.y;
+    }
 }
 
 __device__ __forceinline__ float tts_block_sum256(float v, float* red) {
@@ -342,6 +386,339 @@ __global__ void k_gqa_attn_gated(const bf16* __restrict__ q_in,
         g_val = __bfloat162float(gate_src[size_t(m) * gate_stride + gate_offset + size_t(hq) * hd + d]);
     }
     out[(size_t(m) * nq + hq) * hd + d] = __float2bfloat16_rn(tts_rbf16(attn_v) * tts_rbf16(tts_sigmoid(g_val)));
+}
+
+// Backbone FullAttention Q/K ZeroCenteredRMSNorm + NeoX half-split partial RoPE + FP8 E4M3 KV cache append.
+// Quantizes K and V per-(slot, pos, kv_head) into FP8 E4M3 (`uint8_t`) + FP32 absmax/448 scale (halves KV VRAM & BW).
+// Grid: (M, nq + nkv), Block: 256 (1 thread per head_dim element for hd=256).
+__global__ void k_bb_qk_norm_rope_kv_fp8(const bf16* __restrict__ qg_in,
+                                         const bf16* __restrict__ k_in,
+                                         const bf16* __restrict__ v_in,
+                                         const float* __restrict__ q_norm_w,
+                                         const float* __restrict__ k_norm_w,
+                                         bf16* __restrict__ q_out,
+                                         uint8_t* __restrict__ k_cache_fp8,
+                                         uint8_t* __restrict__ v_cache_fp8,
+                                         float* __restrict__ k_scales,
+                                         float* __restrict__ v_scales,
+                                         const int* __restrict__ d_slots,
+                                         const int* __restrict__ d_pos,
+                                         int M, int nq, int nkv, int hd, int rotary_dim,
+                                         float eps, float theta, int cap) {
+    __shared__ float red[8];
+    __shared__ float s_buf[256];
+    const int m = blockIdx.x;
+    const int h_glob = blockIdx.y;
+    const int d = threadIdx.x;
+    if (m >= M || h_glob >= nq + nkv || d >= hd) return;
+
+    const bool is_k = (h_glob >= nq);
+    const int h = is_k ? (h_glob - nq) : h_glob;
+    const int slot = d_slots[m];
+    const int pos = d_pos[m];
+
+    const bf16* src = is_k
+        ? (k_in + (size_t(m) * nkv + h) * hd)
+        : (qg_in + (size_t(m) * nq + h) * (2 * hd));
+    const float* nw = is_k ? k_norm_w : q_norm_w;
+
+    const float xv = __bfloat162float(src[d]);
+    const float rs = rsqrtf(tts_block_sum256(xv * xv, red) / float(hd) + eps);
+    const float normed = tts_rbf16(xv * rs * (1.0f + nw[d]));
+    s_buf[d] = normed;
+    __syncthreads();
+
+    float out_v = normed;
+    const int half_rot = rotary_dim >> 1;
+    if (d < rotary_dim) {
+        const int j = (d < half_rot) ? d : (d - half_rot);
+        const float inv_freq = 1.0f / powf(theta, float(2 * j) / float(rotary_dim));
+        float sn, cs;
+        sincosf(float(pos) * inv_freq, &sn, &cs);
+        const float first = s_buf[j];
+        const float second = s_buf[j + half_rot];
+        out_v = (d < half_rot) ? (first * cs - second * sn) : (second * cs + first * sn);
+    }
+
+    if (is_k) {
+        const float vv = __bfloat162float(v_in[(size_t(m) * nkv + h) * hd + d]);
+        const float k_max = tts_block_max256(fabsf(out_v), red);
+        const float v_max = tts_block_max256(fabsf(vv), red);
+        const float k_sc = (k_max > 0.0f) ? (k_max * (1.0f / 448.0f)) : 1.0f;
+        const float v_sc = (v_max > 0.0f) ? (v_max * (1.0f / 448.0f)) : 1.0f;
+        const float k_inv = (k_max > 0.0f) ? (448.0f / k_max) : 1.0f;
+        const float v_inv = (v_max > 0.0f) ? (448.0f / v_max) : 1.0f;
+        const size_t sc_off = (size_t(slot) * cap + pos) * nkv + h;
+        const size_t kv_off = sc_off * hd + d;
+        k_cache_fp8[kv_off] = tts_f32_to_e4m3(out_v * k_inv);
+        v_cache_fp8[kv_off] = tts_f32_to_e4m3(vv * v_inv);
+        if (d == 0) {
+            k_scales[sc_off] = k_sc;
+            v_scales[sc_off] = v_sc;
+        }
+    } else {
+        q_out[(size_t(m) * nq + h) * hd + d] = __float2bfloat16_rn(out_v);
+    }
+}
+
+// Flash-style warp-tiled Split-KV FP8 E4M3 GQA decode kernel (G = 8 Q heads per KV head, hd = 256).
+// All 8 warps in a CTA share 1 KV head's 8-token SMEM tile (4.1 KiB) -> 16x less KV DRAM traffic vs BF16 per-Q-head
+// and 0 per-token block barriers (pure warp-shuffle dot products + online softmax!).
+// Grid: (M, nkv, n_splits), Block: 256 (8 warps, 1 warp per Q head in the KV group).
+__global__ void __launch_bounds__(256) k_gqa_flash_fp8_split(
+    const bf16* __restrict__ q_in,
+    const uint8_t* __restrict__ k_cache_fp8,
+    const uint8_t* __restrict__ v_cache_fp8,
+    const float* __restrict__ k_scales,
+    const float* __restrict__ v_scales,
+    float* __restrict__ part_o, // [M, nq, n_splits, 256]
+    float* __restrict__ part_m, // [M, nq, n_splits]
+    float* __restrict__ part_l, // [M, nq, n_splits]
+    const int* __restrict__ d_slots,
+    const int* __restrict__ d_pos,
+    int M, int nq, int nkv, int cap, int n_splits) {
+    const int m = blockIdx.x;
+    const int hkv = blockIdx.y;
+    const int sp = blockIdx.z;
+    if (m >= M || hkv >= nkv || sp >= n_splits) return;
+
+    const int warp = threadIdx.x >> 5; // 0..7 = local Q head within KV group
+    const int lane = threadIdx.x & 31; // owns 8 dims: lane*8 .. lane*8+7
+    const int hq = hkv * 8 + warp;
+
+    const int slot = d_slots[m];
+    const int total_t = d_pos[m] + 1;
+    const int t_per = (total_t + n_splits - 1) / n_splits;
+    const int t_lo = sp * t_per;
+    const int t_hi = min(total_t, t_lo + t_per);
+
+    const size_t p_idx = (size_t(m) * nq + hq) * n_splits + sp;
+    if (t_lo >= t_hi) {
+        if (lane == 0) {
+            part_m[p_idx] = -1e30f;
+            part_l[p_idx] = 0.0f;
+        }
+        return;
+    }
+
+    // Load Q[m, hq, lane*8..+7] into registers and pre-scale by 1/sqrt(256) = 0.0625f.
+    const uint4 qv = *reinterpret_cast<const uint4*>(q_in + (size_t(m) * nq + hq) * 256 + lane * 8);
+    const float2 q01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&qv.x));
+    const float2 q23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&qv.y));
+    const float2 q45 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&qv.z));
+    const float2 q67 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&qv.w));
+    constexpr float inv_sqrt_hd = 0.0625f;
+    const float q_reg[8] = {
+        q01.x * inv_sqrt_hd, q01.y * inv_sqrt_hd, q23.x * inv_sqrt_hd, q23.y * inv_sqrt_hd,
+        q45.x * inv_sqrt_hd, q45.y * inv_sqrt_hd, q67.x * inv_sqrt_hd, q67.y * inv_sqrt_hd
+    };
+
+    __shared__ uint2 s_k[8][32];
+    __shared__ uint2 s_v[8][32];
+    __shared__ float s_ks[8];
+    __shared__ float s_vs[8];
+
+    const size_t sc_slot_base = size_t(slot) * cap * nkv + hkv;
+    float m_max = -1e30f;
+    float l_sum = 0.0f;
+    float o_reg[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    for (int t0 = t_lo; t0 < t_hi; t0 += 8) {
+        const int t_load = t0 + warp;
+        if (t_load < t_hi) {
+            const size_t sc_off = sc_slot_base + size_t(t_load) * nkv;
+            const size_t kv_off = sc_off * 256 + lane * 8;
+            s_k[warp][lane] = __ldg(reinterpret_cast<const uint2*>(k_cache_fp8 + kv_off));
+            s_v[warp][lane] = __ldg(reinterpret_cast<const uint2*>(v_cache_fp8 + kv_off));
+            if (lane == 0) {
+                s_ks[warp] = __ldg(k_scales + sc_off);
+                s_vs[warp] = __ldg(v_scales + sc_off);
+            }
+        }
+        __syncthreads();
+
+        const int tile_len = min(8, t_hi - t0);
+        for (int j = 0; j < tile_len; ++j) {
+            float k_f[8];
+            tts_unpack_e4m3x8(s_k[j][lane], k_f);
+            float dp = q_reg[0] * k_f[0];
+            #pragma unroll
+            for (int u = 1; u < 8; ++u) dp = fmaf(q_reg[u], k_f[u], dp);
+            const float score = tts_warp_sum(dp) * s_ks[j];
+
+            const float nmax = fmaxf(m_max, score);
+            const float alpha = __expf(m_max - nmax);
+            const float p = __expf(score - nmax);
+            m_max = nmax;
+            l_sum = l_sum * alpha + p;
+            const float pv = p * s_vs[j];
+
+            float v_f[8];
+            tts_unpack_e4m3x8(s_v[j][lane], v_f);
+            #pragma unroll
+            for (int u = 0; u < 8; ++u) o_reg[u] = fmaf(pv, v_f[u], o_reg[u] * alpha);
+        }
+        __syncthreads();
+    }
+
+    float* dst_o = part_o + p_idx * 256 + lane * 8;
+    *reinterpret_cast<float4*>(dst_o) = make_float4(o_reg[0], o_reg[1], o_reg[2], o_reg[3]);
+    *reinterpret_cast<float4*>(dst_o + 4) = make_float4(o_reg[4], o_reg[5], o_reg[6], o_reg[7]);
+    if (lane == 0) {
+        part_m[p_idx] = m_max;
+        part_l[p_idx] = l_sum;
+    }
+}
+
+// Split-KV log-sum-exp combine + sigmoid output gate -> BF16 `out[M, nq, 256]`.
+// Grid: (M, nq), Block: 256 (1 thread per head_dim element).
+__global__ void __launch_bounds__(256) k_gqa_flash_combine_gated(
+    const float* __restrict__ part_o,
+    const float* __restrict__ part_m,
+    const float* __restrict__ part_l,
+    const bf16* __restrict__ gate_src,
+    bf16* __restrict__ out,
+    int M, int nq, int n_splits,
+    bool gate_interleaved_per_head, int gate_stride, int gate_offset) {
+    const int m = blockIdx.x;
+    const int hq = blockIdx.y;
+    const int d = threadIdx.x;
+    if (m >= M || hq >= nq || d >= 256) return;
+
+    const size_t base = (size_t(m) * nq + hq) * n_splits;
+    float m_glob = -1e30f;
+    float pm[8], pl[8];
+    for (int sp = 0; sp < n_splits; ++sp) {
+        pm[sp] = part_m[base + sp];
+        pl[sp] = part_l[base + sp];
+        if (pl[sp] > 0.0f) m_glob = fmaxf(m_glob, pm[sp]);
+    }
+    float l_tot = 0.0f;
+    float acc = 0.0f;
+    for (int sp = 0; sp < n_splits; ++sp) {
+        if (pl[sp] > 0.0f) {
+            const float w = __expf(pm[sp] - m_glob);
+            l_tot += w * pl[sp];
+            acc = fmaf(w, part_o[(base + sp) * 256 + d], acc);
+        }
+    }
+    const float attn_v = (l_tot > 0.0f) ? (acc / l_tot) : 0.0f;
+    float g_val = 0.0f;
+    if (gate_interleaved_per_head) {
+        g_val = __bfloat162float(gate_src[(size_t(m) * nq + hq) * 512 + 256 + d]);
+    } else {
+        g_val = __bfloat162float(gate_src[size_t(m) * gate_stride + gate_offset + size_t(hq) * 256 + d]);
+    }
+    out[(size_t(m) * nq + hq) * 256 + d] = __float2bfloat16_rn(tts_rbf16(attn_v) * tts_rbf16(tts_sigmoid(g_val)));
+}
+
+// Single-pass warp-tiled FP8 E4M3 GQA + sigmoid output gate for prefill (`M > 8`, already saturates SMs).
+// Grid: (M, nkv), Block: 256 (8 warps, 1 warp per Q head in the KV group).
+__global__ void __launch_bounds__(256) k_gqa_flash_fp8_single(
+    const bf16* __restrict__ q_in,
+    const bf16* __restrict__ gate_src,
+    const uint8_t* __restrict__ k_cache_fp8,
+    const uint8_t* __restrict__ v_cache_fp8,
+    const float* __restrict__ k_scales,
+    const float* __restrict__ v_scales,
+    bf16* __restrict__ out,
+    const int* __restrict__ d_slots,
+    const int* __restrict__ d_pos,
+    int M, int nq, int nkv, int cap,
+    bool gate_interleaved_per_head, int gate_stride, int gate_offset) {
+    const int m = blockIdx.x;
+    const int hkv = blockIdx.y;
+    if (m >= M || hkv >= nkv) return;
+
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int hq = hkv * 8 + warp;
+
+    const int slot = d_slots[m];
+    const int total_t = d_pos[m] + 1;
+
+    const uint4 qv = *reinterpret_cast<const uint4*>(q_in + (size_t(m) * nq + hq) * 256 + lane * 8);
+    const float2 q01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&qv.x));
+    const float2 q23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&qv.y));
+    const float2 q45 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&qv.z));
+    const float2 q67 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&qv.w));
+    constexpr float inv_sqrt_hd = 0.0625f;
+    const float q_reg[8] = {
+        q01.x * inv_sqrt_hd, q01.y * inv_sqrt_hd, q23.x * inv_sqrt_hd, q23.y * inv_sqrt_hd,
+        q45.x * inv_sqrt_hd, q45.y * inv_sqrt_hd, q67.x * inv_sqrt_hd, q67.y * inv_sqrt_hd
+    };
+
+    __shared__ uint2 s_k[8][32];
+    __shared__ uint2 s_v[8][32];
+    __shared__ float s_ks[8];
+    __shared__ float s_vs[8];
+
+    const size_t sc_slot_base = size_t(slot) * cap * nkv + hkv;
+    float m_max = -1e30f;
+    float l_sum = 0.0f;
+    float o_reg[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    for (int t0 = 0; t0 < total_t; t0 += 8) {
+        const int t_load = t0 + warp;
+        if (t_load < total_t) {
+            const size_t sc_off = sc_slot_base + size_t(t_load) * nkv;
+            const size_t kv_off = sc_off * 256 + lane * 8;
+            s_k[warp][lane] = __ldg(reinterpret_cast<const uint2*>(k_cache_fp8 + kv_off));
+            s_v[warp][lane] = __ldg(reinterpret_cast<const uint2*>(v_cache_fp8 + kv_off));
+            if (lane == 0) {
+                s_ks[warp] = __ldg(k_scales + sc_off);
+                s_vs[warp] = __ldg(v_scales + sc_off);
+            }
+        }
+        __syncthreads();
+
+        const int tile_len = min(8, total_t - t0);
+        for (int j = 0; j < tile_len; ++j) {
+            float k_f[8];
+            tts_unpack_e4m3x8(s_k[j][lane], k_f);
+            float dp = q_reg[0] * k_f[0];
+            #pragma unroll
+            for (int u = 1; u < 8; ++u) dp = fmaf(q_reg[u], k_f[u], dp);
+            const float score = tts_warp_sum(dp) * s_ks[j];
+
+            const float nmax = fmaxf(m_max, score);
+            const float alpha = __expf(m_max - nmax);
+            const float p = __expf(score - nmax);
+            m_max = nmax;
+            l_sum = l_sum * alpha + p;
+            const float pv = p * s_vs[j];
+
+            float v_f[8];
+            tts_unpack_e4m3x8(s_v[j][lane], v_f);
+            #pragma unroll
+            for (int u = 0; u < 8; ++u) o_reg[u] = fmaf(pv, v_f[u], o_reg[u] * alpha);
+        }
+        __syncthreads();
+    }
+
+    const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    const bf16* g_ptr = gate_interleaved_per_head
+        ? (gate_src + (size_t(m) * nq + hq) * 512 + 256 + lane * 8)
+        : (gate_src + size_t(m) * gate_stride + gate_offset + size_t(hq) * 256 + lane * 8);
+    const uint4 gv = *reinterpret_cast<const uint4*>(g_ptr);
+    const float2 g01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&gv.x));
+    const float2 g23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&gv.y));
+    const float2 g45 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&gv.z));
+    const float2 g67 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&gv.w));
+    const float g_reg[8] = {g01.x, g01.y, g23.x, g23.y, g45.x, g45.y, g67.x, g67.y};
+
+    float y_reg[8];
+    #pragma unroll
+    for (int u = 0; u < 8; ++u) {
+        y_reg[u] = tts_rbf16(o_reg[u] * inv_l) * tts_rbf16(tts_sigmoid(g_reg[u]));
+    }
+    const __nv_bfloat162 b0 = __floats2bfloat162_rn(y_reg[0], y_reg[1]);
+    const __nv_bfloat162 b1 = __floats2bfloat162_rn(y_reg[2], y_reg[3]);
+    const __nv_bfloat162 b2 = __floats2bfloat162_rn(y_reg[4], y_reg[5]);
+    const __nv_bfloat162 b3 = __floats2bfloat162_rn(y_reg[6], y_reg[7]);
+    *reinterpret_cast<uint4*>(out + (size_t(m) * nq + hq) * 256 + lane * 8) = make_uint4(
+        *reinterpret_cast<const uint32_t*>(&b0), *reinterpret_cast<const uint32_t*>(&b1),
+        *reinterpret_cast<const uint32_t*>(&b2), *reinterpret_cast<const uint32_t*>(&b3));
 }
 
 // ------------------------------------------------------------------------------------------------ GDN kernels
@@ -1497,10 +1874,18 @@ struct BackboneRunner {
     int max_chunk = 128;
 
     // Persistent per-slot caches
-    std::vector<bf16*> k_caches;    // [L], non-null for full-attn layers: [max_slots, cap, 2, 256] BF16
+    bool use_fp8_kv = false;
+    std::vector<bf16*> k_caches;    // [L], non-null for full-attn layers when !use_fp8_kv: [max_slots, cap, 2, 256] BF16
     std::vector<bf16*> v_caches;    // [L]
+    std::vector<uint8_t*> k_caches_fp8; // [L], non-null for full-attn layers when use_fp8_kv: [max_slots, cap, 2, 256] E4M3
+    std::vector<uint8_t*> v_caches_fp8; // [L]
+    std::vector<float*> k_scales;   // [L], [max_slots, cap, 2] FP32
+    std::vector<float*> v_scales;   // [L]
     std::vector<float*> gdn_S;      // [L], non-null for GDN layers: [max_slots, 32, 128, 128]
-    std::vector<float*> gdn_conv;   // [L], non-null for GDN layers: [max_slots, 3, 8192]
+    std::vector<float*> gdn_conv;   // [L], non-null for GDN layers: [max_slots, 4, 8192]
+    float* d_attn_part_o = nullptr; // [max_graph_M, nq, 8, 256] Split-KV scratch
+    float* d_attn_part_m = nullptr; // [max_graph_M, nq, 8]
+    float* d_attn_part_l = nullptr; // [max_graph_M, nq, 8]
 
     // Scratch buffers (allocated for `max_chunk` rows)
     int32_t* d_rows = nullptr;          // [max_chunk, 11]
@@ -1576,9 +1961,18 @@ struct BackboneRunner {
         moe_sc.release();
         for (auto*& p : k_caches) freep(p);
         for (auto*& p : v_caches) freep(p);
+        for (auto*& p : k_caches_fp8) freep(p);
+        for (auto*& p : v_caches_fp8) freep(p);
+        for (auto*& p : k_scales) freep(p);
+        for (auto*& p : v_scales) freep(p);
         for (auto*& p : gdn_S) freep(p);
         for (auto*& p : gdn_conv) freep(p);
-        k_caches.clear(); v_caches.clear(); gdn_S.clear(); gdn_conv.clear();
+        k_caches.clear(); v_caches.clear();
+        k_caches_fp8.clear(); v_caches_fp8.clear();
+        k_scales.clear(); v_scales.clear();
+        gdn_S.clear(); gdn_conv.clear();
+        freep(d_attn_part_o); freep(d_attn_part_m); freep(d_attn_part_l);
+        use_fp8_kv = false;
         freep(d_rows); freep(d_slots); freep(d_pos); freep(d_residual); freep(d_res_delta);
         freep(d_moe_routed_f32); freep(d_ref_x_f32); freep(d_ref_y_f32); freep(d_norm);
         freep(d_qkv); freep(d_qkv2); freep(d_q_ready); freep(d_kv_tmp); freep(d_attn_out);
@@ -1624,20 +2018,39 @@ struct BackboneRunner {
         const int val_dim = c.gdn_vh * c.gdn_vd;
         const int n_cand = c.main_candidates();
 
+        use_fp8_kv = (W->mode == WeightMode::Native && c.head_dim == 256 && c.num_heads == c.num_kv_heads * 8);
         k_caches.assign(size_t(L), nullptr);
         v_caches.assign(size_t(L), nullptr);
+        k_caches_fp8.assign(size_t(L), nullptr);
+        v_caches_fp8.assign(size_t(L), nullptr);
+        k_scales.assign(size_t(L), nullptr);
+        v_scales.assign(size_t(L), nullptr);
         gdn_S.assign(size_t(L), nullptr);
         gdn_conv.assign(size_t(L), nullptr);
 
         state_bytes = 0;
         for (int l = 0; l < L; ++l) {
             if (c.is_full_attn[size_t(l)]) {
-                const size_t kv_b = size_t(max_slots) * cap * c.num_kv_heads * c.head_dim * sizeof(bf16);
-                TTS_CK(cudaMalloc(&k_caches[size_t(l)], kv_b));
-                TTS_CK(cudaMalloc(&v_caches[size_t(l)], kv_b));
-                TTS_CK(cudaMemset(k_caches[size_t(l)], 0, kv_b));
-                TTS_CK(cudaMemset(v_caches[size_t(l)], 0, kv_b));
-                state_bytes += 2 * kv_b;
+                if (use_fp8_kv) {
+                    const size_t kv_b = size_t(max_slots) * cap * c.num_kv_heads * c.head_dim * sizeof(uint8_t);
+                    const size_t sc_b = size_t(max_slots) * cap * c.num_kv_heads * sizeof(float);
+                    TTS_CK(cudaMalloc(&k_caches_fp8[size_t(l)], kv_b));
+                    TTS_CK(cudaMalloc(&v_caches_fp8[size_t(l)], kv_b));
+                    TTS_CK(cudaMalloc(&k_scales[size_t(l)], sc_b));
+                    TTS_CK(cudaMalloc(&v_scales[size_t(l)], sc_b));
+                    TTS_CK(cudaMemset(k_caches_fp8[size_t(l)], 0, kv_b));
+                    TTS_CK(cudaMemset(v_caches_fp8[size_t(l)], 0, kv_b));
+                    TTS_CK(cudaMemset(k_scales[size_t(l)], 0, sc_b));
+                    TTS_CK(cudaMemset(v_scales[size_t(l)], 0, sc_b));
+                    state_bytes += 2 * (kv_b + sc_b);
+                } else {
+                    const size_t kv_b = size_t(max_slots) * cap * c.num_kv_heads * c.head_dim * sizeof(bf16);
+                    TTS_CK(cudaMalloc(&k_caches[size_t(l)], kv_b));
+                    TTS_CK(cudaMalloc(&v_caches[size_t(l)], kv_b));
+                    TTS_CK(cudaMemset(k_caches[size_t(l)], 0, kv_b));
+                    TTS_CK(cudaMemset(v_caches[size_t(l)], 0, kv_b));
+                    state_bytes += 2 * kv_b;
+                }
             } else {
                 const size_t s_b = size_t(max_slots) * c.gdn_vh * c.gdn_kd * c.gdn_vd * sizeof(float);
                 const size_t cv_b = size_t(max_slots) * c.gdn_conv * qkv_dim * sizeof(float);
@@ -1690,6 +2103,12 @@ struct BackboneRunner {
         alloc_d(d_deq_u, size_t(I) * H);
         alloc_d(d_deq_d, size_t(H) * I);
         max_graph_M = std::min(max_chunk, std::max(16, max_slots));
+        if (use_fp8_kv) {
+            const size_t split_slots = size_t(max_graph_M) * size_t(c.num_heads) * 8;
+            alloc_d(d_attn_part_o, split_slots * 256);
+            alloc_d(d_attn_part_m, split_slots);
+            alloc_d(d_attn_part_l, split_slots);
+        }
         const size_t max_ref_routes = size_t(max_chunk) * c.top_k;
         alloc_d(d_route_act, max_ref_routes * I);
         alloc_d(d_route_out, max_ref_routes * H);
@@ -1905,17 +2324,43 @@ struct BackboneRunner {
                 }
 
                 dim3 qk_grid(M, c.num_heads + c.num_kv_heads);
-                k_bb_qk_norm_rope_kv<<<qk_grid, 256, 0, stream>>>(
-                    d_qkv, d_kv_tmp, d_kv_tmp + size_t(M) * kv_dim,
-                    LW.q_norm, LW.k_norm, d_q_ready, k_caches[size_t(l)], v_caches[size_t(l)],
-                    dev_slots, dev_pos, M, c.num_heads, c.num_kv_heads, c.head_dim, c.rotary_dim,
-                    c.rms_norm_eps, c.rope_theta, cap);
+                if (use_fp8_kv) {
+                    k_bb_qk_norm_rope_kv_fp8<<<qk_grid, 256, 0, stream>>>(
+                        d_qkv, d_kv_tmp, d_kv_tmp + size_t(M) * kv_dim,
+                        LW.q_norm, LW.k_norm, d_q_ready,
+                        k_caches_fp8[size_t(l)], v_caches_fp8[size_t(l)],
+                        k_scales[size_t(l)], v_scales[size_t(l)],
+                        dev_slots, dev_pos, M, c.num_heads, c.num_kv_heads, c.head_dim, c.rotary_dim,
+                        c.rms_norm_eps, c.rope_theta, cap);
+                    if (M <= 8 && M <= max_graph_M) {
+                        const int n_splits = (M <= 4) ? 8 : 4;
+                        k_gqa_flash_fp8_split<<<dim3(M, c.num_kv_heads, n_splits), 256, 0, stream>>>(
+                            d_q_ready, k_caches_fp8[size_t(l)], v_caches_fp8[size_t(l)],
+                            k_scales[size_t(l)], v_scales[size_t(l)],
+                            d_attn_part_o, d_attn_part_m, d_attn_part_l,
+                            dev_slots, dev_pos, M, c.num_heads, c.num_kv_heads, cap, n_splits);
+                        k_gqa_flash_combine_gated<<<dim3(M, c.num_heads), 256, 0, stream>>>(
+                            d_attn_part_o, d_attn_part_m, d_attn_part_l, d_qkv, d_attn_out,
+                            M, c.num_heads, n_splits, true, 0, 0);
+                    } else {
+                        k_gqa_flash_fp8_single<<<dim3(M, c.num_kv_heads), 256, 0, stream>>>(
+                            d_q_ready, d_qkv, k_caches_fp8[size_t(l)], v_caches_fp8[size_t(l)],
+                            k_scales[size_t(l)], v_scales[size_t(l)], d_attn_out,
+                            dev_slots, dev_pos, M, c.num_heads, c.num_kv_heads, cap, true, 0, 0);
+                    }
+                } else {
+                    k_bb_qk_norm_rope_kv<<<qk_grid, 256, 0, stream>>>(
+                        d_qkv, d_kv_tmp, d_kv_tmp + size_t(M) * kv_dim,
+                        LW.q_norm, LW.k_norm, d_q_ready, k_caches[size_t(l)], v_caches[size_t(l)],
+                        dev_slots, dev_pos, M, c.num_heads, c.num_kv_heads, c.head_dim, c.rotary_dim,
+                        c.rms_norm_eps, c.rope_theta, cap);
 
-                dim3 attn_grid(M, c.num_heads);
-                k_gqa_attn_gated<<<attn_grid, 256, 0, stream>>>(
-                    d_q_ready, d_qkv, k_caches[size_t(l)], v_caches[size_t(l)], d_attn_out,
-                    dev_slots, dev_pos, M, c.num_heads, c.num_kv_heads, c.head_dim, cap,
-                    true, 0, 0);
+                    dim3 attn_grid(M, c.num_heads);
+                    k_gqa_attn_gated<<<attn_grid, 256, 0, stream>>>(
+                        d_q_ready, d_qkv, k_caches[size_t(l)], v_caches[size_t(l)], d_attn_out,
+                        dev_slots, dev_pos, M, c.num_heads, c.num_kv_heads, c.head_dim, cap,
+                        true, 0, 0);
+                }
 
                 proj_f32(d_attn_out, LW.o_proj, LW.o_proj_nat, d_residual, M, H, c.num_heads * c.head_dim, true, stream);
                 toc(prof.attn_ms);
@@ -2067,17 +2512,43 @@ struct BackboneRunner {
                 }
 
                 dim3 qk_grid(M, c.num_heads + c.num_kv_heads);
-                k_bb_qk_norm_rope_kv<<<qk_grid, 256, 0, stream>>>(
-                    d_qkv, d_kv_tmp, d_kv_tmp + size_t(M) * kv_dim,
-                    LW.q_norm, LW.k_norm, d_q_ready, k_caches[size_t(l)], v_caches[size_t(l)],
-                    d_slots, d_pos, M, c.num_heads, c.num_kv_heads, c.head_dim, c.rotary_dim,
-                    c.rms_norm_eps, c.rope_theta, cap);
+                if (use_fp8_kv) {
+                    k_bb_qk_norm_rope_kv_fp8<<<qk_grid, 256, 0, stream>>>(
+                        d_qkv, d_kv_tmp, d_kv_tmp + size_t(M) * kv_dim,
+                        LW.q_norm, LW.k_norm, d_q_ready,
+                        k_caches_fp8[size_t(l)], v_caches_fp8[size_t(l)],
+                        k_scales[size_t(l)], v_scales[size_t(l)],
+                        d_slots, d_pos, M, c.num_heads, c.num_kv_heads, c.head_dim, c.rotary_dim,
+                        c.rms_norm_eps, c.rope_theta, cap);
+                    if (M <= 8 && M <= max_graph_M) {
+                        const int n_splits = (M <= 4) ? 8 : 4;
+                        k_gqa_flash_fp8_split<<<dim3(M, c.num_kv_heads, n_splits), 256, 0, stream>>>(
+                            d_q_ready, k_caches_fp8[size_t(l)], v_caches_fp8[size_t(l)],
+                            k_scales[size_t(l)], v_scales[size_t(l)],
+                            d_attn_part_o, d_attn_part_m, d_attn_part_l,
+                            d_slots, d_pos, M, c.num_heads, c.num_kv_heads, cap, n_splits);
+                        k_gqa_flash_combine_gated<<<dim3(M, c.num_heads), 256, 0, stream>>>(
+                            d_attn_part_o, d_attn_part_m, d_attn_part_l, d_qkv, d_attn_out,
+                            M, c.num_heads, n_splits, true, 0, 0);
+                    } else {
+                        k_gqa_flash_fp8_single<<<dim3(M, c.num_kv_heads), 256, 0, stream>>>(
+                            d_q_ready, d_qkv, k_caches_fp8[size_t(l)], v_caches_fp8[size_t(l)],
+                            k_scales[size_t(l)], v_scales[size_t(l)], d_attn_out,
+                            d_slots, d_pos, M, c.num_heads, c.num_kv_heads, cap, true, 0, 0);
+                    }
+                } else {
+                    k_bb_qk_norm_rope_kv<<<qk_grid, 256, 0, stream>>>(
+                        d_qkv, d_kv_tmp, d_kv_tmp + size_t(M) * kv_dim,
+                        LW.q_norm, LW.k_norm, d_q_ready, k_caches[size_t(l)], v_caches[size_t(l)],
+                        d_slots, d_pos, M, c.num_heads, c.num_kv_heads, c.head_dim, c.rotary_dim,
+                        c.rms_norm_eps, c.rope_theta, cap);
 
-                dim3 attn_grid(M, c.num_heads);
-                k_gqa_attn_gated<<<attn_grid, 256, 0, stream>>>(
-                    d_q_ready, d_qkv, k_caches[size_t(l)], v_caches[size_t(l)], d_attn_out,
-                    d_slots, d_pos, M, c.num_heads, c.num_kv_heads, c.head_dim, cap,
-                    true, 0, 0);
+                    dim3 attn_grid(M, c.num_heads);
+                    k_gqa_attn_gated<<<attn_grid, 256, 0, stream>>>(
+                        d_q_ready, d_qkv, k_caches[size_t(l)], v_caches[size_t(l)], d_attn_out,
+                        d_slots, d_pos, M, c.num_heads, c.num_kv_heads, c.head_dim, cap,
+                        true, 0, 0);
+                }
 
                 // o_proj accumulates into FP32 residual
                 if (trace.enabled && l == 3) {

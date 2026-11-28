@@ -38,7 +38,8 @@
 
 namespace g6tts {
 
-constexpr int GRAPH_BUCKETS[4] = {1, 2, 4, 8};
+constexpr int NUM_GRAPH_BUCKETS = 6;
+constexpr int GRAPH_BUCKETS[NUM_GRAPH_BUCKETS] = {1, 2, 3, 4, 6, 8};
 constexpr int CODEC_STRIDES[3] = {1, 2, 4};
 constexpr int CODE_RING_CAP = 16; // power-of-2 per-slot device code ring
 
@@ -52,8 +53,10 @@ inline int pick_graph_bucket(int active_m, int max_slots) {
 inline int bucket_index(int b) {
     if (b == 1) return 0;
     if (b == 2) return 1;
-    if (b == 4) return 2;
-    if (b == 8) return 3;
+    if (b == 3) return 2;
+    if (b == 4) return 3;
+    if (b == 6) return 4;
+    if (b == 8) return 5;
     return -1;
 }
 
@@ -326,15 +329,10 @@ struct TtsGraphRunner {
     AdmitParams* d_admit_params = nullptr; // [max_slots] device per-slot admission staging
 
     // Captured CUDA graphs: frame_exec[bucket_idx], split frame0 graphs, codec_exec[bucket_idx][stride_idx]
-    std::array<cudaGraphExec_t, 4> frame_exec = {nullptr, nullptr, nullptr, nullptr};
-    std::array<cudaGraphExec_t, 4> frame_tower_exec = {nullptr, nullptr, nullptr, nullptr};
-    std::array<cudaGraphExec_t, 4> frame_bb_exec = {nullptr, nullptr, nullptr, nullptr};
-    std::array<std::array<cudaGraphExec_t, 3>, 4> codec_exec = {{
-        {nullptr, nullptr, nullptr},
-        {nullptr, nullptr, nullptr},
-        {nullptr, nullptr, nullptr},
-        {nullptr, nullptr, nullptr},
-    }};
+    std::array<cudaGraphExec_t, NUM_GRAPH_BUCKETS> frame_exec{};
+    std::array<cudaGraphExec_t, NUM_GRAPH_BUCKETS> frame_tower_exec{};
+    std::array<cudaGraphExec_t, NUM_GRAPH_BUCKETS> frame_bb_exec{};
+    std::array<std::array<cudaGraphExec_t, 3>, NUM_GRAPH_BUCKETS> codec_exec{};
 
     cudaStream_t codec_stream = nullptr;
     cudaEvent_t ev_frame = nullptr;

@@ -1127,7 +1127,9 @@ int main(int argc, char** argv) {
                 int M = 1;
                 if (sc == "m1") M = 1;
                 else if (sc == "m2") M = 2;
+                else if (sc == "m3") M = 3;
                 else if (sc == "m4") M = 4;
+                else if (sc == "m6") M = 6;
                 else if (sc == "m8") M = 8;
                 else continue;
 
@@ -1174,7 +1176,9 @@ int main(int argc, char** argv) {
                 int M = 1;
                 if (sc == "m1") M = 1;
                 else if (sc == "m2") M = 2;
+                else if (sc == "m3") M = 3;
                 else if (sc == "m4") M = 4;
+                else if (sc == "m6") M = 6;
                 else if (sc == "m8") M = 8;
                 else continue;
 
