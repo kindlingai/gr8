@@ -1347,7 +1347,8 @@ static void test_core_long()
         float* part_buf = dev_alloc<float>(static_cast<size_t>(Mg) * gg.nh_q * smax * (gg.hd + 2));
         ink2::AttnCoreArgs ca{q_raw, r_raw, gate2, sink2, qc2, rc2, rp2, nullptr, nullptr, to_dev(pages), to_dev(table),
                               gr.view(), og_ref, part_buf, 0, Mg, gg.nh_q, gg.q0, gg.gqa, gg.kv0, nk2, gg.hd,
-                              gg.rel_dim, gg.rel_win, gg.window, gg.log_scale_base, 1, pps, smax};
+                              gg.rel_dim, gg.rel_win, gg.window, gg.log_scale_base, 1, pps, smax,
+                              ink2::KV_BF16, ink2::ATTN_SPAN, ink2::kv_page_bytes(ink2::KV_BF16, nk2, gg.hd)};
         ink2::k_ink2_attn_core<<<dim3(Mg * gg.nh_q, smax), ink2::ACT>>>(ca);
         ink2::k_ink2_attn_merge<<<Mg * gg.nh_q, ink2::ACT>>>(ca);
         CK(cudaMemset(part_buf, 0xff, static_cast<size_t>(Mg) * gg.nh_q * smax * (gg.hd + 2) * sizeof(float)));

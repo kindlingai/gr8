@@ -131,7 +131,9 @@ inline void serve_ink2(Ink2Context c, const BootstrapConfig& bc, int chunk) {
         KvStateDesc desc = ink2_kv_state(kl, uint32_t(slots), max_pps, uint32_t(c.engine.rank_nk(0)),
                                          uint32_t(c.engine.c.H), uint32_t(c.engine.c.window), uint32_t(c.engine.max_rank_nk()),
                                          ml, uint32_t(c.engine.c.mtp_window), K > 0 ? c.engine.mtp_last_taps() : nullptr,
-                                         K > 0 ? uint32_t(c.engine.mtp_taps()) : 0u);
+                                         K > 0 ? uint32_t(c.engine.mtp_taps()) : 0u,
+                                         uint64_t(c.engine.global_kv_page_bytes(0)),
+                                         uint64_t(c.engine.max_global_kv_page_bytes()));
         tiers = std::make_unique<KvStateTiers>(desc);
         stash = std::make_unique<StashPool>(uint32_t(c.kv_sys_after), 64, desc.state_blocks(), false);
         stash->set_rules(false, true, 0);
