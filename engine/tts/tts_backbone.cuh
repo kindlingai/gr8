@@ -357,26 +357,24 @@ __global__ void k_gdn_conv1d_seg(const bf16* __restrict__ qkv_raw,
     if (c >= qkv_dim) return;
     const float* wc = conv_w + size_t(c) * 4;
     const float w0 = wc[0], w1 = wc[1], w2 = wc[2], w3 = wc[3];
-    float* hb = conv_hist + size_t(slot) * 3 * qkv_dim;
-    float h0 = (pos0 > 0) ? hb[0 * qkv_dim + c] : 0.0f;
-    float h1 = (pos0 > 0) ? hb[1 * qkv_dim + c] : 0.0f;
-    float h2 = (pos0 > 0) ? hb[2 * qkv_dim + c] : 0.0f;
+    float* hb = conv_hist + size_t(slot) * 4 * qkv_dim;
+    float h0 = (pos0 >= 3) ? hb[((pos0 - 3) & 3) * qkv_dim + c] : 0.0f;
+    float h1 = (pos0 >= 2) ? hb[((pos0 - 2) & 3) * qkv_dim + c] : 0.0f;
+    float h2 = (pos0 >= 1) ? hb[((pos0 - 1) & 3) * qkv_dim + c] : 0.0f;
 
     for (int t = 0; t < len; ++t) {
         const size_t idx = size_t(row0 + t) * qkv_dim + c;
         const float x = __bfloat162float(qkv_raw[idx]);
         const float y = h0 * w0 + h1 * w1 + h2 * w2 + x * w3;
         qkv_out[idx] = __float2bfloat16_rn(tts_silu(tts_rbf16(y)));
+        hb[((pos0 + t) & 3) * qkv_dim + c] = x;
         h0 = h1;
         h1 = h2;
         h2 = x;
     }
-    hb[0 * qkv_dim + c] = h0;
-    hb[1 * qkv_dim + c] = h1;
-    hb[2 * qkv_dim + c] = h2;
 }
 
-// Batched single-token decode conv1d (k=4) + SiLU for M active slots in one launch.
+// Batched single-token decode conv1d (k=4) + SiLU (Ring-4 layout, kept for traced/non-fused paths).
 __global__ void k_gdn_conv1d_dec(const bf16* __restrict__ qkv_raw,
                                  const float* __restrict__ conv_w,
                                  float* __restrict__ conv_hist,
@@ -392,16 +390,14 @@ __global__ void k_gdn_conv1d_dec(const bf16* __restrict__ qkv_raw,
     const int pos = d_pos[m];
 
     const float* wc = conv_w + size_t(c) * 4;
-    float* hb = conv_hist + size_t(slot) * 3 * qkv_dim;
-    const float h0 = (pos > 0) ? hb[0 * qkv_dim + c] : 0.0f;
-    const float h1 = (pos > 0) ? hb[1 * qkv_dim + c] : 0.0f;
-    const float h2 = (pos > 0) ? hb[2 * qkv_dim + c] : 0.0f;
+    float* hb = conv_hist + size_t(slot) * 4 * qkv_dim;
+    const float h0 = (pos >= 3) ? hb[((pos - 3) & 3) * qkv_dim + c] : 0.0f;
+    const float h1 = (pos >= 2) ? hb[((pos - 2) & 3) * qkv_dim + c] : 0.0f;
+    const float h2 = (pos >= 1) ? hb[((pos - 1) & 3) * qkv_dim + c] : 0.0f;
     const float x = __bfloat162float(qkv_raw[idx]);
     const float y = h0 * wc[0] + h1 * wc[1] + h2 * wc[2] + x * wc[3];
     qkv_out[idx] = __float2bfloat16_rn(tts_silu(tts_rbf16(y)));
-    hb[0 * qkv_dim + c] = h1;
-    hb[1 * qkv_dim + c] = h2;
-    hb[2 * qkv_dim + c] = x;
+    hb[(pos & 3) * qkv_dim + c] = x;
 }
 
 // Recurrent Gated Delta Rule + GatedRMSNorm(plain weight * silu(z)) over a contiguous segment for one slot.
@@ -537,7 +533,205 @@ __global__ void k_gdn_rec_norm_seg(const bf16* __restrict__ qkv_conv,
     for (int i = 0; i < 64; ++i) S_head[(k_base + i) * 128 + v] = s_col[i];
 }
 
-// Batched single-token decode GDN recurrence + GatedRMSNorm across M slots in ONE launch.
+// Fused single-token decode GDN conv1d (Ring-4, k=4) + vectorized float4 S_head recurrence + single-warp
+// GatedRMSNorm + optional direct H128 rotation into Trellis `out_proj` A-fragment buffer (`x_rot_out`).
+// Eliminates:
+//   - separate `k_gdn_conv1d_dec` launch & `d_qkv2` DRAM round-trip (30 launches/step),
+//   - scalar 32-bit `S_head` loads/stores & 64-reg/thread spills (uses 512 threads, float4 LDG/STG.128, 32 regs/thread),
+//   - `d_attn_out` round-trip + `k_tts_scale_rot_h16_row` launch across all Trellis `out_proj` GDN layers!
+// Grid: (M * nh_v), Block: 512 (16 warps x 32 lanes).
+__global__ void __launch_bounds__(512) k_gdn_conv_rec_norm_dec(
+    const bf16* __restrict__ qkv_raw,
+    const float* __restrict__ conv_w,
+    float* __restrict__ conv_hist,
+    const float* __restrict__ a_in,
+    const float* __restrict__ b_in,
+    const bf16* __restrict__ z_in,
+    const float* __restrict__ A_log,
+    const float* __restrict__ dt_bias,
+    const float* __restrict__ norm_w,
+    float* __restrict__ S_all,
+    bf16* __restrict__ core_out,
+    const __half* __restrict__ out_proj_suh,
+    uint8_t* __restrict__ x_rot_out,
+    float* __restrict__ row_scale_out,
+    const int* __restrict__ d_slots,
+    const int* __restrict__ d_pos,
+    int M, int nh_k, int nh_v, float eps) {
+    const int idx = blockIdx.x;
+    if (idx >= M * nh_v) return;
+    const int m = idx / nh_v;
+    const int hv = idx % nh_v;
+    const int v_per_k = nh_v / nh_k;
+    const int hk = hv / v_per_k;
+    const bool write_qk = (hv % v_per_k) == 0;
+    const int slot = d_slots[m];
+    const int pos = d_pos[m];
+    const int qkv_dim = (2 * nh_k + nh_v) * 128;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;   // 0..15
+    const int lane = tid & 31;   // 0..31
+
+    __shared__ float sq[128], sk[128], sv_in[128];
+    __shared__ float4 sp_red[16][32];
+    __shared__ float4 sp_delta[32];
+    __shared__ float s_meta[2], qwarp[4], kwarp[4];
+
+    // Phase 1: Fused Ring-4 conv1d (k=4) + SiLU directly from `qkv_raw` (zero `d_qkv2`, zero race on `pos & 3`).
+    const int seg = tid >> 7;   // 0=Q, 1=K, 2=V, 3=meta
+    const int c_off = tid & 127;
+    if (seg < 3) {
+        const int c = (seg == 0) ? (hk * 128 + c_off)
+                    : (seg == 1) ? ((nh_k + hk) * 128 + c_off)
+                                 : ((2 * nh_k + hv) * 128 + c_off);
+        const float4 w = *reinterpret_cast<const float4*>(conv_w + size_t(c) * 4);
+        float* hb = conv_hist + size_t(slot) * 4 * qkv_dim;
+        const float h0 = (pos >= 3) ? hb[((pos - 3) & 3) * qkv_dim + c] : 0.0f;
+        const float h1 = (pos >= 2) ? hb[((pos - 2) & 3) * qkv_dim + c] : 0.0f;
+        const float h2 = (pos >= 1) ? hb[((pos - 1) & 3) * qkv_dim + c] : 0.0f;
+        const float x = __bfloat162float(qkv_raw[size_t(m) * qkv_dim + c]);
+        const float y = fmaf(h0, w.x, fmaf(h1, w.y, fmaf(h2, w.z, x * w.w)));
+        const float out_v = tts_rbf16(tts_silu(tts_rbf16(y)));
+        if (seg == 0) {
+            sq[c_off] = out_v;
+            if (write_qk) hb[(pos & 3) * qkv_dim + c] = x;
+        } else if (seg == 1) {
+            sk[c_off] = out_v;
+            if (write_qk) hb[(pos & 3) * qkv_dim + c] = x;
+        } else {
+            sv_in[c_off] = out_v;
+            hb[(pos & 3) * qkv_dim + c] = x;
+        }
+    } else if (tid == 384) {
+        const float av = tts_rbf16(a_in[size_t(m) * nh_v + hv]);
+        const float bv = tts_rbf16(b_in[size_t(m) * nh_v + hv]);
+        s_meta[0] = expf(-expf(A_log[hv]) * tts_softplus(av + dt_bias[hv]));
+        s_meta[1] = tts_sigmoid(bv);
+    }
+    __syncthreads();
+
+    // Phase 2: L2-normalize `sq` (warps 0..3) and `sk` (warps 4..7) in parallel.
+    constexpr float inv_sqrt_dk = 0.08838834764831845f;
+    float qv = 0.0f, kv = 0.0f;
+    if (seg == 0) {
+        qv = sq[c_off];
+        const float q2 = tts_warp_sum(qv * qv);
+        if (lane == 0) qwarp[warp] = q2;
+    } else if (seg == 1) {
+        kv = sk[c_off];
+        const float k2 = tts_warp_sum(kv * kv);
+        if (lane == 0) kwarp[warp - 4] = k2;
+    }
+    __syncthreads();
+    if (seg == 0) {
+        sq[c_off] = qv * rsqrtf((qwarp[0] + qwarp[1] + qwarp[2] + qwarp[3]) + 1e-6f) * inv_sqrt_dk;
+    } else if (seg == 1) {
+        sk[c_off] = kv * rsqrtf((kwarp[0] + kwarp[1] + kwarp[2] + kwarp[3]) + 1e-6f);
+    }
+    __syncthreads();
+
+    // Phase 3: Vectorized 128-bit float4 `S_head` decay + kv read + delta update + out read.
+    // 16 warps x 8 rows/warp = 128 rows; 32 lanes x float4 = 128 cols; only 32 floats/thread in registers!
+    const float decay = s_meta[0];
+    const float beta = s_meta[1];
+    float4* S4 = reinterpret_cast<float4*>(S_all + (size_t(slot) * nh_v + hv) * (128 * 128));
+    const int k_base = warp * 8;
+    float4 s_col[8];
+    float4 kv_part = make_float4(0.f, 0.f, 0.f, 0.f);
+    if (pos == 0) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) s_col[i] = make_float4(0.f, 0.f, 0.f, 0.f);
+    } else {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int k = k_base + i;
+            const float4 raw = S4[k * 32 + lane];
+            const float4 sv = make_float4(raw.x * decay, raw.y * decay, raw.z * decay, raw.w * decay);
+            s_col[i] = sv;
+            const float k_val = sk[k];
+            kv_part.x = fmaf(sv.x, k_val, kv_part.x);
+            kv_part.y = fmaf(sv.y, k_val, kv_part.y);
+            kv_part.z = fmaf(sv.z, k_val, kv_part.z);
+            kv_part.w = fmaf(sv.w, k_val, kv_part.w);
+        }
+    }
+    sp_red[warp][lane] = kv_part;
+    __syncthreads();
+
+    if (warp == 0) {
+        float4 kt = make_float4(0.f, 0.f, 0.f, 0.f);
+        #pragma unroll
+        for (int w = 0; w < 16; ++w) {
+            const float4 p = sp_red[w][lane];
+            kt.x += p.x; kt.y += p.y; kt.z += p.z; kt.w += p.w;
+        }
+        const int v0 = lane * 4;
+        sp_delta[lane] = make_float4(
+            (sv_in[v0 + 0] - kt.x) * beta,
+            (sv_in[v0 + 1] - kt.y) * beta,
+            (sv_in[v0 + 2] - kt.z) * beta,
+            (sv_in[v0 + 3] - kt.w) * beta);
+    }
+    __syncthreads();
+
+    const float4 dv = sp_delta[lane];
+    float4 out_part = make_float4(0.f, 0.f, 0.f, 0.f);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int k = k_base + i;
+        const float k_val = sk[k];
+        const float q_val = sq[k];
+        float4 sv;
+        sv.x = fmaf(k_val, dv.x, s_col[i].x);
+        sv.y = fmaf(k_val, dv.y, s_col[i].y);
+        sv.z = fmaf(k_val, dv.z, s_col[i].z);
+        sv.w = fmaf(k_val, dv.w, s_col[i].w);
+        S4[k * 32 + lane] = sv;
+        out_part.x = fmaf(sv.x, q_val, out_part.x);
+        out_part.y = fmaf(sv.y, q_val, out_part.y);
+        out_part.z = fmaf(sv.z, q_val, out_part.z);
+        out_part.w = fmaf(sv.w, q_val, out_part.w);
+    }
+    sp_red[warp][lane] = out_part;
+    __syncthreads();
+
+    // Phase 4: Single-warp GatedRMSNorm (+ direct H128 rotation into Trellis `out_proj` when enabled).
+    if (warp == 0) {
+        float4 ot = make_float4(0.f, 0.f, 0.f, 0.f);
+        #pragma unroll
+        for (int w = 0; w < 16; ++w) {
+            const float4 p = sp_red[w][lane];
+            ot.x += p.x; ot.y += p.y; ot.z += p.z; ot.w += p.w;
+        }
+        const float o0 = tts_rbf16(ot.x), o1 = tts_rbf16(ot.y), o2 = tts_rbf16(ot.z), o3 = tts_rbf16(ot.w);
+        const float ss = tts_warp_sum(o0 * o0 + o1 * o1 + o2 * o2 + o3 * o3);
+        const float inv = rsqrtf(ss / 128.0f + eps);
+        const float4 nw = *reinterpret_cast<const float4*>(norm_w + lane * 4);
+        const size_t zoff = size_t(idx) * 128 + lane * 4;
+        const uint2 zv = *reinterpret_cast<const uint2*>(z_in + zoff);
+        const float2 z01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&zv.x));
+        const float2 z23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&zv.y));
+        const float y0 = tts_rbf16(tts_rbf16(nw.x * tts_rbf16(o0 * inv)) * tts_silu(z01.x));
+        const float y1 = tts_rbf16(tts_rbf16(nw.y * tts_rbf16(o1 * inv)) * tts_silu(z01.y));
+        const float y2 = tts_rbf16(tts_rbf16(nw.z * tts_rbf16(o2 * inv)) * tts_silu(z23.x));
+        const float y3 = tts_rbf16(tts_rbf16(nw.w * tts_rbf16(o3 * inv)) * tts_silu(z23.y));
+        if (out_proj_suh != nullptr && x_rot_out != nullptr) {
+            const uint2 sr = *reinterpret_cast<const uint2*>(out_proj_suh + size_t(hv) * 128 + lane * 4);
+            const float2 s01 = __half22float2(g6emb::emb_as_h2(sr.x));
+            const float2 s23 = __half22float2(g6emb::emb_as_h2(sr.y));
+            float v[4] = {y0 * s01.x, y1 * s01.y, y2 * s23.x, y3 * s23.y};
+            g6emb::emb_had128(v, lane);
+            g6emb::emb_store_h16_row(v, lane, m & 15, true, m >> 4, nh_v * 8, hv * 8, x_rot_out);
+            if (hv == 0 && lane == 0) row_scale_out[m] = 1.0f;
+        } else {
+            *reinterpret_cast<uint2*>(core_out + zoff) = make_uint2(
+                g6emb::emb_pack_bf2(y0, y1), g6emb::emb_pack_bf2(y2, y3));
+        }
+    }
+}
+
+// Batched single-token decode GDN recurrence + GatedRMSNorm (kept for traced/non-fused paths).
 // Grid: (M * nh_v), Block: 256.
 __global__ void k_gdn_rec_norm_dec(const bf16* __restrict__ qkv_conv,
                                    const float* __restrict__ a_in,
@@ -1446,7 +1640,7 @@ struct BackboneRunner {
                 state_bytes += 2 * kv_b;
             } else {
                 const size_t s_b = size_t(max_slots) * c.gdn_vh * c.gdn_kd * c.gdn_vd * sizeof(float);
-                const size_t cv_b = size_t(max_slots) * (c.gdn_conv - 1) * qkv_dim * sizeof(float);
+                const size_t cv_b = size_t(max_slots) * c.gdn_conv * qkv_dim * sizeof(float);
                 TTS_CK(cudaMalloc(&gdn_S[size_t(l)], s_b));
                 TTS_CK(cudaMalloc(&gdn_conv[size_t(l)], cv_b));
                 TTS_CK(cudaMemset(gdn_S[size_t(l)], 0, s_b));
@@ -1736,15 +1930,22 @@ struct BackboneRunner {
                 }
                 proj_gdn_ab(LW, M, stream);
 
-                const size_t tot = size_t(M) * qkv_dim;
-                k_gdn_conv1d_dec<<<int((tot + 255) / 256), 256, 0, stream>>>(
-                    d_qkv, LW.conv1d, gdn_conv[size_t(l)], d_qkv2, dev_slots, dev_pos, M, qkv_dim);
-                k_gdn_rec_norm_dec<<<M * c.gdn_vh, 256, 0, stream>>>(
-                    d_qkv2, d_ab, d_ab + size_t(M) * c.gdn_vh, d_q_ready,
+                const bool fuse_out_rot = (W->mode == WeightMode::Native && LW.out_proj_nat.valid() &&
+                                           LW.out_proj_nat.fmt == g6emb::FMT_TRELLIS && M <= 64);
+                k_gdn_conv_rec_norm_dec<<<M * c.gdn_vh, 512, 0, stream>>>(
+                    d_qkv, LW.conv1d, gdn_conv[size_t(l)],
+                    d_ab, d_ab + size_t(M) * c.gdn_vh, d_q_ready,
                     LW.A_log, LW.dt_bias, LW.gdn_norm, gdn_S[size_t(l)], d_attn_out,
+                    fuse_out_rot ? LW.out_proj_nat.suh : nullptr,
+                    fuse_out_rot ? dense_ws.emb_ws.x_rot : nullptr,
+                    fuse_out_rot ? dense_ws.d_row_scale : nullptr,
                     dev_slots, dev_pos, M, c.gdn_kh, c.gdn_vh, c.rms_norm_eps);
 
-                proj_f32(d_attn_out, LW.out_proj, LW.out_proj_nat, d_residual, M, H, val_dim, true, stream);
+                if (fuse_out_rot) {
+                    tts_native_trellis_f32_from_rot(LW.out_proj_nat, d_residual, M, true, dense_ws, stream);
+                } else {
+                    proj_f32(d_attn_out, LW.out_proj, LW.out_proj_nat, d_residual, M, H, val_dim, true, stream);
+                }
                 toc(prof.gdn_ms);
             }
 
@@ -1903,6 +2104,7 @@ struct BackboneRunner {
                 }
                 proj_gdn_ab(LW, M, stream);
 
+                bool fused_out_done = false;
                 if (is_single_slot_seg) {
                     k_gdn_conv1d_seg<<<(qkv_dim + 255) / 256, 256, 0, stream>>>(
                         d_qkv, LW.conv1d, gdn_conv[size_t(l)], d_qkv2, qkv_dim, seg_slot, 0, seg_pos0, M);
@@ -1910,6 +2112,21 @@ struct BackboneRunner {
                         d_qkv2, d_ab, d_ab + size_t(M) * c.gdn_vh, d_q_ready,
                         LW.A_log, LW.dt_bias, LW.gdn_norm, gdn_S[size_t(l)], d_attn_out,
                         c.gdn_kh, c.gdn_vh, seg_slot, 0, seg_pos0, M, c.rms_norm_eps);
+                } else if (!trace.enabled) {
+                    const bool fuse_out_rot = (W->mode == WeightMode::Native && LW.out_proj_nat.valid() &&
+                                               LW.out_proj_nat.fmt == g6emb::FMT_TRELLIS && M <= 64);
+                    k_gdn_conv_rec_norm_dec<<<M * c.gdn_vh, 512, 0, stream>>>(
+                        d_qkv, LW.conv1d, gdn_conv[size_t(l)],
+                        d_ab, d_ab + size_t(M) * c.gdn_vh, d_q_ready,
+                        LW.A_log, LW.dt_bias, LW.gdn_norm, gdn_S[size_t(l)], d_attn_out,
+                        fuse_out_rot ? LW.out_proj_nat.suh : nullptr,
+                        fuse_out_rot ? dense_ws.emb_ws.x_rot : nullptr,
+                        fuse_out_rot ? dense_ws.d_row_scale : nullptr,
+                        d_slots, d_pos, M, c.gdn_kh, c.gdn_vh, c.rms_norm_eps);
+                    if (fuse_out_rot) {
+                        tts_native_trellis_f32_from_rot(LW.out_proj_nat, d_residual, M, true, dense_ws, stream);
+                        fused_out_done = true;
+                    }
                 } else {
                     const size_t tot = size_t(M) * qkv_dim;
                     k_gdn_conv1d_dec<<<int((tot + 255) / 256), 256, 0, stream>>>(
@@ -1932,7 +2149,9 @@ struct BackboneRunner {
                     dl_bf(d_attn_out, size_t(M) * val_dim, trace.l0_core_out);
                 }
                 // out_proj accumulates into FP32 residual
-                proj_f32(d_attn_out, LW.out_proj, LW.out_proj_nat, d_residual, M, H, val_dim, true, stream);
+                if (!fused_out_done) {
+                    proj_f32(d_attn_out, LW.out_proj, LW.out_proj_nat, d_residual, M, H, val_dim, true, stream);
+                }
                 toc(prof.gdn_ms);
             }
 

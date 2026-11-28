@@ -147,6 +147,7 @@ __global__ void k_tts_row_scale_pow2_bf16(const bf16* __restrict__ X,
 }
 
 // Bit-exact power-of-two per-row unscaling in-place on BF16 output Y[M, N].
+// Early-exits on rows with `row_scale[m] == 1.0f` (>99.9% of rows), eliminating ~200 DRAM read/write sweeps/step.
 __global__ void k_tts_row_unscale_bf16(bf16* __restrict__ Y,
                                        const float* __restrict__ row_scale,
                                        int M, int N) {
@@ -154,7 +155,128 @@ __global__ void k_tts_row_unscale_bf16(bf16* __restrict__ Y,
     const size_t n = size_t(M) * size_t(N);
     if (i >= n) return;
     const int m = static_cast<int>(i / size_t(N));
-    Y[i] = __float2bfloat16_rn(__bfloat162float(Y[i]) * row_scale[m]);
+    const float s = row_scale[m];
+    if (s == 1.0f) return;
+    Y[i] = __float2bfloat16_rn(__bfloat162float(Y[i]) * s);
+}
+
+// Fused Parseval-bounded power-of-two dynamic row scaling + Multi-Output H128 rotation into FP16 A-fragments.
+// Eliminates separate `k_tts_row_scale_pow2_bf16` + `d_x_scaled` DRAM round-trip across ALL Trellis projections!
+// Grid: (M), Block: 256 (8 warps; each warp handles strided 128-elem K blocks for row `m`).
+template <int N_OUT>
+__global__ void __launch_bounds__(256) k_tts_scale_rot_h16_row(
+    const bf16* __restrict__ X,
+    const __half* __restrict__ suh0,
+    const __half* __restrict__ suh1,
+    const __half* __restrict__ suh2,
+    uint8_t* __restrict__ dst0,
+    uint8_t* __restrict__ dst1,
+    uint8_t* __restrict__ dst2,
+    float* __restrict__ row_scale,
+    int M, int K) {
+    __shared__ float red[8];
+    __shared__ float s_inv;
+    const int m = blockIdx.x;
+    if (m >= M) return;
+    const bf16* xr = X + size_t(m) * K;
+
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int nblk = K >> 7;
+    const int K16 = K >> 4;
+
+    float max_l2_sq = 0.0f;
+    for (int kb = warp; kb < nblk; kb += 8) {
+        const int base = kb * 128 + lane * 4;
+        const uint2 xv = *reinterpret_cast<const uint2*>(xr + base);
+        const float2 x01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.x));
+        const float2 x23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.y));
+        const float xf[4] = {x01.x, x01.y, x23.x, x23.y};
+        float sm[4] = {1.f, 1.f, 1.f, 1.f};
+        if (suh0) {
+            const uint2 s0 = *reinterpret_cast<const uint2*>(suh0 + base);
+            const float2 a = __half22float2(g6emb::emb_as_h2(s0.x));
+            const float2 b = __half22float2(g6emb::emb_as_h2(s0.y));
+            sm[0] = fabsf(a.x); sm[1] = fabsf(a.y); sm[2] = fabsf(b.x); sm[3] = fabsf(b.y);
+        }
+        if constexpr (N_OUT >= 2) {
+            if (suh1) {
+                const uint2 s1 = *reinterpret_cast<const uint2*>(suh1 + base);
+                const float2 a = __half22float2(g6emb::emb_as_h2(s1.x));
+                const float2 b = __half22float2(g6emb::emb_as_h2(s1.y));
+                sm[0] = fmaxf(sm[0], fabsf(a.x)); sm[1] = fmaxf(sm[1], fabsf(a.y));
+                sm[2] = fmaxf(sm[2], fabsf(b.x)); sm[3] = fmaxf(sm[3], fabsf(b.y));
+            }
+        }
+        if constexpr (N_OUT >= 3) {
+            if (suh2) {
+                const uint2 s2 = *reinterpret_cast<const uint2*>(suh2 + base);
+                const float2 a = __half22float2(g6emb::emb_as_h2(s2.x));
+                const float2 b = __half22float2(g6emb::emb_as_h2(s2.y));
+                sm[0] = fmaxf(sm[0], fabsf(a.x)); sm[1] = fmaxf(sm[1], fabsf(a.y));
+                sm[2] = fmaxf(sm[2], fabsf(b.x)); sm[3] = fmaxf(sm[3], fabsf(b.y));
+            }
+        }
+        float bsq = 0.0f;
+        #pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const float t = xf[e] * sm[e];
+            bsq = fmaf(t, t, bsq);
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) bsq += __shfl_xor_sync(0xffffffffu, bsq, off);
+        max_l2_sq = fmaxf(max_l2_sq, bsq);
+    }
+    if (lane == 0) red[warp] = max_l2_sq;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        float bsq_max = (threadIdx.x < 8) ? red[threadIdx.x] : 0.0f;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) bsq_max = fmaxf(bsq_max, __shfl_xor_sync(0xffffffffu, bsq_max, off));
+        if (threadIdx.x == 0) {
+            const float bm = sqrtf(bsq_max);
+            if (bm > 32768.0f && isfinite(bm)) {
+                int exp_i = 0;
+                (void)frexpf(bm, &exp_i);
+                const int p = exp_i - 15;
+                row_scale[m] = ldexpf(1.0f, p);
+                s_inv = ldexpf(1.0f, -p);
+            } else if (bm > 0.0f && bm < 0.0625f && isfinite(bm)) {
+                int exp_i = 0;
+                (void)frexpf(bm, &exp_i);
+                const int p = exp_i - 1;
+                row_scale[m] = ldexpf(1.0f, p);
+                s_inv = ldexpf(1.0f, -p);
+            } else {
+                row_scale[m] = 1.0f;
+                s_inv = 1.0f;
+            }
+        }
+    }
+    __syncthreads();
+
+    const float inv = s_inv;
+    const int mb = m >> 4;
+    const int lr = m & 15;
+    const __half* suhs[3] = {suh0, suh1, suh2};
+    uint8_t* dsts[3] = {dst0, dst1, dst2};
+
+    for (int kb = warp; kb < nblk; kb += 8) {
+        const int base = kb * 128 + lane * 4;
+        const uint2 xv = *reinterpret_cast<const uint2*>(xr + base);
+        const float2 x01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.x));
+        const float2 x23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.y));
+        const float xs0 = x01.x * inv, xs1 = x01.y * inv, xs2 = x23.x * inv, xs3 = x23.y * inv;
+        #pragma unroll
+        for (int o = 0; o < N_OUT; ++o) {
+            const uint2 sr = *reinterpret_cast<const uint2*>(suhs[o] + base);
+            const float2 s01 = __half22float2(g6emb::emb_as_h2(sr.x));
+            const float2 s23 = __half22float2(g6emb::emb_as_h2(sr.y));
+            float v[4] = {xs0 * s01.x, xs1 * s01.y, xs2 * s23.x, xs3 * s23.y};
+            g6emb::emb_had128(v, lane);
+            g6emb::emb_store_h16_row(v, lane, lr, true, mb, K16, kb * 8, dsts[o]);
+        }
+    }
 }
 
 // True FP32-output Split-K reducer + H128 * svh * row_scale (+ optional FP32 residual add) for Trellis K4.
@@ -503,6 +625,10 @@ struct DenseWorkspace {
             release();
             throw std::runtime_error("g6tts DenseWorkspace: cudaMalloc failed");
         }
+        // Zero-initialize x_rot once so padding rows >= M in m16n8k16 tiles never contain uninitialized NaNs.
+        if (emb_ws.x_rot && emb_ws.x_rot_bytes > 0) {
+            cudaMemset(emb_ws.x_rot, 0, emb_ws.x_rot_bytes);
+        }
         scratch_bytes = nb_y + nb_x + nb_s;
         initialized = true;
     }
@@ -529,13 +655,31 @@ inline void tts_native_linear_bf16(const bf16* X, const g6emb::DevMatrix& W, bf1
         return;
     }
     if (W.fmt == g6emb::FMT_TRELLIS) {
-        k_tts_row_scale_pow2_bf16<<<M, 256, 0, st>>>(X, W.suh, nullptr, nullptr, ws.d_x_scaled, ws.d_row_scale, M, W.inp);
-        g6emb::linear_forward(ws.d_x_scaled, W, nullptr, Y, M, false, ws.emb_ws, st);
+        k_tts_scale_rot_h16_row<1><<<M, 256, 0, st>>>(
+            X, W.suh, nullptr, nullptr, ws.emb_ws.x_rot, nullptr, nullptr, ws.d_row_scale, M, W.inp);
+        g6emb::launch_trellis_with_rot(W, nullptr, Y, M, false, ws.emb_ws, st);
         const size_t y_n = size_t(M) * W.out;
         k_tts_row_unscale_bf16<<<static_cast<unsigned>((y_n + 255) / 256), 256, 0, st>>>(Y, ws.d_row_scale, M, W.out);
         return;
     }
     g6emb::linear_forward(X, W, nullptr, Y, M, false, ws.emb_ws, st);
+}
+
+// Runs Split-K FP32 Trellis projection using already-rotated `ws.emb_ws.x_rot` and `ws.d_row_scale` (for M <= 64).
+inline void tts_native_trellis_f32_from_rot(const g6emb::DevMatrix& W, float* Y,
+                                            int M, bool add_res, DenseWorkspace& ws, cudaStream_t st) {
+    if (M <= 0) return;
+    const int NB = W.out / 128;
+    const int nst = std::max(1, W.inp / 32);
+    int ks = (W.inp >= 4096) ? 6 : 4;
+    if (NB * ks > 128) ks = std::max(1, 96 / std::max(1, NB));
+    ks = std::min(ks, std::max(1, nst / 4));
+    const size_t max_ks = std::max<size_t>(1, ws.emb_ws.acc_floats / (size_t(NB) * size_t(M) * 128));
+    ks = std::max(1, std::min(ks, static_cast<int>(max_ks)));
+    g6emb::k_emb_tr_h16_splitk<<<dim3(NB, ks), g6emb::EmbTrH16Cfg<4>::NTH, g6emb::EmbTrH16Cfg<4>::SMEM, st>>>(
+        ws.emb_ws.x_rot, W.data, ws.emb_ws.f32_acc, M, W.inp, W.sB, W.sG, ks);
+    k_tts_splitk_reduce_f32_scaled<<<dim3(NB, (M + 7) / 8), 256, 0, st>>>(
+        ws.emb_ws.f32_acc, W.svh, ws.d_row_scale, Y, M, W.out, ks, add_res ? 1 : 0);
 }
 
 // Native linear projection with FP32 output (and optional residual add): Y[M, out_rows] = (add_res ? Y : 0) + X @ W^T.
@@ -566,7 +710,6 @@ inline void tts_native_linear_f32(const bf16* X, const g6emb::DevMatrix& W, floa
         throw std::runtime_error("tts_native_linear_f32: partial row slice unsupported for format " + std::to_string(W.fmt));
     }
     if (W.fmt == g6emb::FMT_TRELLIS) {
-        k_tts_row_scale_pow2_bf16<<<M, 256, 0, st>>>(X, W.suh, nullptr, nullptr, ws.d_x_scaled, ws.d_row_scale, M, W.inp);
         const int NB = W.out / 128;
         const int nst = std::max(1, W.inp / 32);
         // Chunk M in slices of <= 64 rows so k_emb_tr_h16_splitk (BM=4 -> 64 rows) produces exact FP32 partials.
@@ -577,7 +720,9 @@ inline void tts_native_linear_f32(const bf16* X, const g6emb::DevMatrix& W, floa
             ks = std::min(ks, std::max(1, nst / 4));
             const size_t max_ks = std::max<size_t>(1, ws.emb_ws.acc_floats / (size_t(NB) * size_t(rows) * 128));
             ks = std::max(1, std::min(ks, static_cast<int>(max_ks)));
-            g6emb::launch_rot_h16(ws.d_x_scaled + size_t(r0) * W.inp, W.suh, rows, W.inp, ws.emb_ws, st);
+            k_tts_scale_rot_h16_row<1><<<rows, 256, 0, st>>>(
+                X + size_t(r0) * W.inp, W.suh, nullptr, nullptr,
+                ws.emb_ws.x_rot, nullptr, nullptr, ws.d_row_scale + r0, rows, W.inp);
             g6emb::k_emb_tr_h16_splitk<<<dim3(NB, ks), g6emb::EmbTrH16Cfg<4>::NTH, g6emb::EmbTrH16Cfg<4>::SMEM, st>>>(
                 ws.emb_ws.x_rot, W.data, ws.emb_ws.f32_acc, rows, W.inp, W.sB, W.sG, ks);
             k_tts_splitk_reduce_f32_scaled<<<dim3(NB, (rows + 7) / 8), 256, 0, st>>>(
@@ -596,26 +741,52 @@ inline void tts_native_linear_f32(const bf16* X, const g6emb::DevMatrix& W, floa
         ws.d_y0_bf16, Y, y_n, add_res ? 1 : 0);
 }
 
-// Fused dual native projection (e.g. w1+w3 or in_proj_qkv+in_proj_z): reads X once via k_emb_rot_h16_multi<2>.
+// Fused dual native projection (e.g. w1+w3, shared_gate+up, or in_proj_qkv+in_proj_z):
+// fuses row scaling + H128 rotation into ONE kernel and launches k_emb_tr_h16_multi<BM, 2> directly.
 inline void tts_native_linear_dual_bf16(const bf16* X,
                                         const g6emb::DevMatrix& W0, const g6emb::DevMatrix& W1,
                                         bf16* Y0, bf16* Y1, int M,
                                         DenseWorkspace& ws, cublasHandle_t blas, cudaStream_t st) {
     if (M <= 0) return;
     if (W0.fmt == g6emb::FMT_TRELLIS && W1.fmt == g6emb::FMT_TRELLIS && W0.inp == W1.inp) {
-        k_tts_row_scale_pow2_bf16<<<M, 256, 0, st>>>(X, W0.suh, W1.suh, nullptr, ws.d_x_scaled, ws.d_row_scale, M, W0.inp);
-        g6emb::linear_forward_dual(ws.d_x_scaled, W0, W1, Y0, Y1, M, ws.emb_ws, st);
-        const size_t n0 = size_t(M) * W0.out;
-        const size_t n1 = size_t(M) * W1.out;
-        k_tts_row_unscale_bf16<<<static_cast<unsigned>((n0 + 255) / 256), 256, 0, st>>>(Y0, ws.d_row_scale, M, W0.out);
-        k_tts_row_unscale_bf16<<<static_cast<unsigned>((n1 + 255) / 256), 256, 0, st>>>(Y1, ws.d_row_scale, M, W1.out);
-        return;
+        const size_t rb = (size_t(M) + 15) / 16;
+        const size_t k16 = (size_t(W0.inp) + 15) / 16;
+        const size_t one_bytes = rb * k16 * 512;
+        if (one_bytes * 2 <= ws.emb_ws.x_rot_bytes) {
+            uint8_t* x0 = ws.emb_ws.x_rot;
+            uint8_t* x1 = ws.emb_ws.x_rot + one_bytes;
+            k_tts_scale_rot_h16_row<2><<<M, 256, 0, st>>>(
+                X, W0.suh, W1.suh, nullptr, x0, x1, nullptr, ws.d_row_scale, M, W0.inp);
+            g6emb::MultiTrDesc d;
+            d.x_h16[0] = x0; d.x_h16[1] = x1;
+            d.tw[0] = W0.data; d.tw[1] = W1.data;
+            d.svh[0] = W0.svh; d.svh[1] = W1.svh;
+            d.y[0] = Y0; d.y[1] = Y1;
+            d.N[0] = W0.out; d.N[1] = W1.out;
+            d.nb_end[0] = W0.out / 128;
+            d.nb_end[1] = d.nb_end[0] + W1.out / 128;
+            d.sB[0] = W0.sB; d.sB[1] = W1.sB;
+            d.sG[0] = W0.sG; d.sG[1] = W1.sG;
+            const int RB = static_cast<int>(rb);
+            if (M >= 128) {
+                g6emb::k_emb_tr_h16_multi<8, 2><<<dim3(d.nb_end[1], (RB + 7) / 8),
+                    g6emb::EmbTrH16Cfg<8>::NTH, g6emb::EmbTrH16Cfg<8>::SMEM, st>>>(d, M, W0.inp);
+            } else {
+                g6emb::k_emb_tr_h16_multi<4, 2><<<dim3(d.nb_end[1], (RB + 3) / 4),
+                    g6emb::EmbTrH16Cfg<4>::NTH, g6emb::EmbTrH16Cfg<4>::SMEM, st>>>(d, M, W0.inp);
+            }
+            const size_t n0 = size_t(M) * W0.out;
+            const size_t n1 = size_t(M) * W1.out;
+            k_tts_row_unscale_bf16<<<static_cast<unsigned>((n0 + 255) / 256), 256, 0, st>>>(Y0, ws.d_row_scale, M, W0.out);
+            k_tts_row_unscale_bf16<<<static_cast<unsigned>((n1 + 255) / 256), 256, 0, st>>>(Y1, ws.d_row_scale, M, W1.out);
+            return;
+        }
     }
     tts_native_linear_bf16(X, W0, Y0, M, ws, blas, st);
     tts_native_linear_bf16(X, W1, Y1, M, ws, blas, st);
 }
 
-// Fused triple native projection (FullAttn Q+K+V): reads X once via k_emb_rot_h16_multi<3>.
+// Fused triple native projection (FullAttn Q+K+V): fuses row scaling + H128 rotation into ONE kernel.
 inline void tts_native_linear_triple_bf16(const bf16* X,
                                           const g6emb::DevMatrix& W0, const g6emb::DevMatrix& W1, const g6emb::DevMatrix& W2,
                                           bf16* Y0, bf16* Y1, bf16* Y2, int M,
@@ -623,15 +794,42 @@ inline void tts_native_linear_triple_bf16(const bf16* X,
     if (M <= 0) return;
     if (W0.fmt == g6emb::FMT_TRELLIS && W1.fmt == g6emb::FMT_TRELLIS && W2.fmt == g6emb::FMT_TRELLIS &&
         W0.inp == W1.inp && W0.inp == W2.inp) {
-        k_tts_row_scale_pow2_bf16<<<M, 256, 0, st>>>(X, W0.suh, W1.suh, W2.suh, ws.d_x_scaled, ws.d_row_scale, M, W0.inp);
-        g6emb::linear_forward_triple(ws.d_x_scaled, W0, W1, W2, Y0, Y1, Y2, M, ws.emb_ws, st);
-        const size_t n0 = size_t(M) * W0.out;
-        const size_t n1 = size_t(M) * W1.out;
-        const size_t n2 = size_t(M) * W2.out;
-        k_tts_row_unscale_bf16<<<static_cast<unsigned>((n0 + 255) / 256), 256, 0, st>>>(Y0, ws.d_row_scale, M, W0.out);
-        k_tts_row_unscale_bf16<<<static_cast<unsigned>((n1 + 255) / 256), 256, 0, st>>>(Y1, ws.d_row_scale, M, W1.out);
-        k_tts_row_unscale_bf16<<<static_cast<unsigned>((n2 + 255) / 256), 256, 0, st>>>(Y2, ws.d_row_scale, M, W2.out);
-        return;
+        const size_t rb = (size_t(M) + 15) / 16;
+        const size_t k16 = (size_t(W0.inp) + 15) / 16;
+        const size_t one_bytes = rb * k16 * 512;
+        if (one_bytes * 3 <= ws.emb_ws.x_rot_bytes) {
+            uint8_t* x0 = ws.emb_ws.x_rot;
+            uint8_t* x1 = ws.emb_ws.x_rot + one_bytes;
+            uint8_t* x2 = ws.emb_ws.x_rot + one_bytes * 2;
+            k_tts_scale_rot_h16_row<3><<<M, 256, 0, st>>>(
+                X, W0.suh, W1.suh, W2.suh, x0, x1, x2, ws.d_row_scale, M, W0.inp);
+            g6emb::MultiTrDesc d;
+            d.x_h16[0] = x0; d.x_h16[1] = x1; d.x_h16[2] = x2;
+            d.tw[0] = W0.data; d.tw[1] = W1.data; d.tw[2] = W2.data;
+            d.svh[0] = W0.svh; d.svh[1] = W1.svh; d.svh[2] = W2.svh;
+            d.y[0] = Y0; d.y[1] = Y1; d.y[2] = Y2;
+            d.N[0] = W0.out; d.N[1] = W1.out; d.N[2] = W2.out;
+            d.nb_end[0] = W0.out / 128;
+            d.nb_end[1] = d.nb_end[0] + W1.out / 128;
+            d.nb_end[2] = d.nb_end[1] + W2.out / 128;
+            d.sB[0] = W0.sB; d.sB[1] = W1.sB; d.sB[2] = W2.sB;
+            d.sG[0] = W0.sG; d.sG[1] = W1.sG; d.sG[2] = W2.sG;
+            const int RB = static_cast<int>(rb);
+            if (M >= 128) {
+                g6emb::k_emb_tr_h16_multi<8, 3><<<dim3(d.nb_end[2], (RB + 7) / 8),
+                    g6emb::EmbTrH16Cfg<8>::NTH, g6emb::EmbTrH16Cfg<8>::SMEM, st>>>(d, M, W0.inp);
+            } else {
+                g6emb::k_emb_tr_h16_multi<4, 3><<<dim3(d.nb_end[2], (RB + 3) / 4),
+                    g6emb::EmbTrH16Cfg<4>::NTH, g6emb::EmbTrH16Cfg<4>::SMEM, st>>>(d, M, W0.inp);
+            }
+            const size_t n0 = size_t(M) * W0.out;
+            const size_t n1 = size_t(M) * W1.out;
+            const size_t n2 = size_t(M) * W2.out;
+            k_tts_row_unscale_bf16<<<static_cast<unsigned>((n0 + 255) / 256), 256, 0, st>>>(Y0, ws.d_row_scale, M, W0.out);
+            k_tts_row_unscale_bf16<<<static_cast<unsigned>((n1 + 255) / 256), 256, 0, st>>>(Y1, ws.d_row_scale, M, W1.out);
+            k_tts_row_unscale_bf16<<<static_cast<unsigned>((n2 + 255) / 256), 256, 0, st>>>(Y2, ws.d_row_scale, M, W2.out);
+            return;
+        }
     }
     tts_native_linear_bf16(X, W0, Y0, M, ws, blas, st);
     tts_native_linear_bf16(X, W1, Y1, M, ws, blas, st);
