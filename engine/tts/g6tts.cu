@@ -245,7 +245,7 @@ struct TtsEngine {
         const int chunk = bb.max_chunk;
         const int32_t* rows = st.req.rows.data();
 
-        codec.reset_slot(slot, stream);
+        codec.reset_slot(slot, graph.codec_stream);
 
         int hit_P = 0;
         const int hit_idx = prefix_cache.find_longest_prefix(rows, T, rw, hit_P);
@@ -366,6 +366,43 @@ struct TtsEngine {
         std::vector<SlotState> slots(static_cast<size_t>(S));
         std::vector<int> active_slots;
 
+        // Tracks at most one in-flight async codec decode batch running on `graph.codec_stream`
+        // concurrently with the next autoregressive frame on `stream`.
+        struct PendingCodecBatch {
+            bool active = false;
+            int stride = 0;
+            std::vector<int> slots;
+        } pending_codec;
+
+        auto drain_pending_codec = [&]() {
+            if (!pending_codec.active) return;
+            graph.wait_codec_batch();
+            const int stride = pending_codec.stride;
+            const size_t n_ready = pending_codec.slots.size();
+            for (size_t i = 0; i < n_ready; ++i) {
+                const int s = pending_codec.slots[i];
+                SlotState& st = slots[size_t(s)];
+                const bool want_codes = (st.req.emit == g6tts::EmitMode::Codes || st.req.emit == g6tts::EmitMode::Both);
+                const int16_t* pcm_ptr = graph.h_codec_pcm + i * size_t(stride) * g6tts::geom::FRAME_SAMPLES;
+                safe_send(g6tts::make_audio_json(
+                    st.req.id, stride, pcm_ptr,
+                    want_codes ? st.pending_codes.data() : nullptr));
+                st.ring_read_pos += stride;
+                st.ring_unflushed -= stride;
+                if (st.ring_unflushed <= 0) {
+                    st.ring_unflushed = 0;
+                    st.pending_codes.clear();
+                } else {
+                    st.pending_codes.erase(st.pending_codes.begin(),
+                                           st.pending_codes.begin() + ptrdiff_t(stride * g6tts::geom::NCB));
+                }
+                if (st.stride_idx + 1 < voc_strides.size()) ++st.stride_idx;
+            }
+            pending_codec.active = false;
+            pending_codec.stride = 0;
+            pending_codec.slots.clear();
+        };
+
         for (;;) {
             // 1. Service pending encode_audio requests (between frames)
             g6tts::EncodeAudioRequest enc_req;
@@ -384,9 +421,10 @@ struct TtsEngine {
                                                       "codec not loaded in engine", 503));
                     continue;
                 }
+                drain_pending_codec();
                 std::vector<int32_t> codes_10xF;
                 const int F = codec.encode_pcm(enc_req.pcm.data(), static_cast<int>(enc_req.pcm.size()),
-                                               codes_10xF, stream);
+                                               codes_10xF, graph.codec_stream);
                 queue.mark_done(enc_req.id);
                 if (F < 0) {
                     metrics.req_error.fetch_add(1);
@@ -418,6 +456,7 @@ struct TtsEngine {
                     --s;
                     continue;
                 }
+                drain_pending_codec();
                 if (!sreq.has_seed) {
                     sreq.seed = next_auto_seed;
                     next_auto_seed = next_auto_seed * 6364136223846793005ull + 1442695040888963407ull;
@@ -442,15 +481,18 @@ struct TtsEngine {
             }
             metrics.running.store(active_slots.size());
             if (active_slots.empty()) {
+                drain_pending_codec();
                 if (queue.is_closed()) break;
                 if (!queue.wait_for_work()) break;
                 continue;
             }
 
             // 4. Launch frame step:
-            //    When all active slots are on frame 0 and first stride is 1, split frame 0 into
-            //    (tower+sample -> immediate stride-1 codec + safe_send -> pipelined backbone forward)
-            //    so first-audio arrives before the 40L backbone runs for frame 1 (bit-identical state).
+            //    - Steady-state (!all_frame0): launch next frame non-blocking on `stream`, overlap draining
+            //      any prior in-flight codec batch (GPU completion + base64 + socket send) on `codec_stream`,
+            //      then wait for `ev_frame`.
+            //    - Frame 0 (all_frame0): split into tower+sample -> stride-1 codec + send (uncontested BW for
+            //      minimum TTFA) -> pipelined backbone on `stream`.
             bool all_frame0 = (!voc_strides.empty() && voc_strides[0] == 1);
             if (all_frame0) {
                 for (int s : active_slots) {
@@ -460,9 +502,15 @@ struct TtsEngine {
                     }
                 }
             }
-            const int step_M = all_frame0
-                ? graph.step_frame_tower_only(active_slots, stream)
-                : graph.step_frame(active_slots, stream);
+            int step_M = 0;
+            if (all_frame0) {
+                drain_pending_codec();
+                step_M = graph.step_frame_tower_only(active_slots, stream);
+            } else {
+                step_M = graph.step_frame_launch(active_slots, stream);
+                drain_pending_codec();
+                graph.step_frame_wait();
+            }
             const int n_act = static_cast<int>(active_slots.size());
 
             // 5. Inspect pinned [n_act, 11] results; group codec-ready slots by stride in {1, 2, 4}.
@@ -533,34 +581,23 @@ struct TtsEngine {
                 }
             }
 
-            // 6. Launch batched codec stride CUDA graphs for each stride in {1, 2, 4} with ready slots.
+            // 6. Launch batched codec stride CUDA graphs asynchronously on `graph.codec_stream`.
+            //    If multiple strides fire on the same frame, drain earlier ones first; the last stays in-flight
+            //    concurrently with the next frame step on `stream`!
             for (int si = 0; si < 3; ++si) {
                 if (ready_slots[size_t(si)].empty()) continue;
+                drain_pending_codec();
                 const int stride = g6tts::CODEC_STRIDES[si];
-                graph.decode_codec_batch(ready_slots[size_t(si)], ready_starts[size_t(si)], stride, stream);
-                const size_t n_ready = ready_slots[size_t(si)].size();
-                for (size_t i = 0; i < n_ready; ++i) {
-                    const int s = ready_slots[size_t(si)][i];
-                    SlotState& st = slots[size_t(s)];
-                    const bool want_codes = (st.req.emit == g6tts::EmitMode::Codes || st.req.emit == g6tts::EmitMode::Both);
-                    const int16_t* pcm_ptr = graph.h_codec_pcm + i * size_t(stride) * g6tts::geom::FRAME_SAMPLES;
-                    safe_send(g6tts::make_audio_json(
-                        st.req.id, stride, pcm_ptr,
-                        want_codes ? st.pending_codes.data() : nullptr));
-                    st.ring_read_pos += stride;
-                    st.ring_unflushed -= stride;
-                    if (st.ring_unflushed <= 0) {
-                        st.ring_unflushed = 0;
-                        st.pending_codes.clear();
-                    } else {
-                        st.pending_codes.erase(st.pending_codes.begin(),
-                                               st.pending_codes.begin() + ptrdiff_t(stride * g6tts::geom::NCB));
-                    }
-                    if (st.stride_idx + 1 < voc_strides.size()) ++st.stride_idx;
-                }
+                graph.decode_codec_batch_async(ready_slots[size_t(si)], ready_starts[size_t(si)], stride, stream);
+                pending_codec.active = true;
+                pending_codec.stride = stride;
+                pending_codec.slots = ready_slots[size_t(si)];
             }
 
-            // 7. Retire slots that reached max_frames (flush any remaining tail < target_stride).
+            // 7. Retire slots that reached max_frames (drain in-flight codec first so audio precedes finish!).
+            if (!finish_length_slots.empty()) {
+                drain_pending_codec();
+            }
             for (int s : finish_length_slots) {
                 SlotState& st = slots[size_t(s)];
                 if (!st.active) continue;
@@ -577,8 +614,10 @@ struct TtsEngine {
                                                   -1, "", 0, st.prefill_s, dec_s));
             }
 
-            // 8. Complete pipelined frame-0 backbone forward after first audio chunk has been sent.
+            // 8. Drain & emit frame-0 audio first (uncontested GPU BW for min TTFA), then launch
+            //    pipelined frame-0 backbone forward asynchronously on `stream`.
             if (all_frame0) {
+                drain_pending_codec();
                 bool any_still_active = false;
                 for (int s : active_slots) {
                     if (slots[size_t(s)].active) {

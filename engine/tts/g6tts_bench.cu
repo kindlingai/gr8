@@ -478,7 +478,7 @@ ScenarioRun run_graph_scenario(const g6tts::TtsWeights& W, const BenchOpts& opts
     std::vector<int> active_slots(static_cast<size_t>(M));
     for (int m = 0; m < M; ++m) {
         active_slots[size_t(m)] = m;
-        if (has_codec) codec.reset_slot(m, stream);
+        if (has_codec) codec.reset_slot(m, gr.codec_stream);
         const auto pr = make_synthetic_rows(opts.prompt_len, uint32_t(100 + m));
         bb.forward(pr.data(), opts.prompt_len, true, m, 0, nullptr, nullptr, false, false, stream);
         tw.prefill_chunk(bb.d_final_bf16, pr.data(), pr.data() + rw, m, 0, opts.prompt_len - 1, nullptr, stream);
@@ -523,13 +523,27 @@ ScenarioRun run_graph_scenario(const g6tts::TtsWeights& W, const BenchOpts& opts
     out.codec_loaded = has_codec;
     out.codes.resize(size_t(opts.gen_frames) * M * rw);
 
+    if (has_codec) {
+        TTS_CK(cudaStreamSynchronize(gr.codec_stream));
+    }
     cudaEvent_t ev0 = nullptr, ev1 = nullptr;
     TTS_CK(cudaEventCreate(&ev0));
     TTS_CK(cudaEventCreate(&ev1));
     TTS_CK(cudaEventRecord(ev0, stream));
 
+    int pending_codec_stride = 0;
+    auto drain_bench_codec = [&]() {
+        if (pending_codec_stride <= 0) return;
+        gr.wait_codec_batch();
+        const size_t n_samp = size_t(M) * size_t(pending_codec_stride) * g6tts::geom::FRAME_SAMPLES;
+        out.pcm.insert(out.pcm.end(), gr.h_codec_pcm, gr.h_codec_pcm + n_samp);
+        pending_codec_stride = 0;
+    };
+
     for (int step = 0; step < opts.gen_frames; ++step) {
-        gr.step_frame(active_slots, stream);
+        gr.step_frame_launch(active_slots, stream);
+        drain_bench_codec();
+        gr.step_frame_wait();
         std::memcpy(out.codes.data() + size_t(step) * M * rw,
                     gr.h_out_rows, size_t(M) * rw * sizeof(int32_t));
         if (has_codec) {
@@ -537,15 +551,21 @@ ScenarioRun run_graph_scenario(const g6tts::TtsWeights& W, const BenchOpts& opts
             const int target_stride = voc_strides[std::min(stride_idx, voc_strides.size() - 1)];
             if (ring_unflushed >= target_stride) {
                 std::vector<int> starts(static_cast<size_t>(M), ring_read_pos);
-                gr.decode_codec_batch(active_slots, starts, target_stride, stream);
-                const size_t n_samp = size_t(M) * target_stride * g6tts::geom::FRAME_SAMPLES;
-                out.pcm.insert(out.pcm.end(), gr.h_codec_pcm, gr.h_codec_pcm + n_samp);
+                if (enable_profile) {
+                    gr.decode_codec_batch(active_slots, starts, target_stride, stream);
+                    const size_t n_samp = size_t(M) * target_stride * g6tts::geom::FRAME_SAMPLES;
+                    out.pcm.insert(out.pcm.end(), gr.h_codec_pcm, gr.h_codec_pcm + n_samp);
+                } else {
+                    gr.decode_codec_batch_async(active_slots, starts, target_stride, stream);
+                    pending_codec_stride = target_stride;
+                }
                 ring_read_pos += target_stride;
                 ring_unflushed -= target_stride;
                 if (stride_idx + 1 < voc_strides.size()) ++stride_idx;
             }
         }
     }
+    drain_bench_codec();
     if (has_codec && ring_unflushed > 0) {
         while (ring_unflushed > 0) {
             const int s = (ring_unflushed >= 4) ? 4 : ((ring_unflushed >= 2) ? 2 : 1);
@@ -556,6 +576,9 @@ ScenarioRun run_graph_scenario(const g6tts::TtsWeights& W, const BenchOpts& opts
             ring_read_pos += s;
             ring_unflushed -= s;
         }
+    }
+    if (has_codec) {
+        TTS_CK(cudaStreamSynchronize(gr.codec_stream));
     }
 
     TTS_CK(cudaEventRecord(ev1, stream));
