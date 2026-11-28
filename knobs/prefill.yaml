@@ -41,6 +41,15 @@ knobs:
     doc: >-
       Sets the fewest rows a prefill fc1 pass needs to use the A-operand share. Smaller passes run the stock fc1, with
       the same bytes.
+  GR8_PF_ATTN_FP8:
+    scope: agree
+    kind: flag
+    default: "0"
+    values: "0|1"
+    doc: >-
+      1 runs native FP8 E4M3 tensor-core prefill attention (mma.m16n8k32, 2 CTAs/SM, single per-key latent scale with
+      FP16 RoPE, inspired by Arlo Gilbert) on long-context prefill (QO path for context > 1024, and non-QO sparse path
+      past GR8_PF_DENSE); short prompts stay bit-exact FP16. 0 runs the stock FP16 attention kernels.
   GR8_PF_ATTN_OPT:
     scope: agree
     kind: flag

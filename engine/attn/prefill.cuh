@@ -8,13 +8,14 @@
 #include "prefill-index-team-profile.cuh"
 #include "selx.cuh"
 #include "prefill-opt.cuh"
+#include "prefill-fp8.cuh"
 #ifndef G6_PF_MARK
 #define G6_PF_MARK(stage, stream) ((void)0)
 #endif
 struct G6AttnPrefillScratch {
     void* data=nullptr;size_t bytes=0;int H=0,cap=0,maxrows=0,R=0,dense_limit=0,device=0;bool full_index=false;
     cublasHandle_t blas=nullptr;std::atomic<unsigned> refs{1};
-    const G6AttnPrefill* cached_p=nullptr;int cached_ctx=0;bool cached_full_idx=false;
+    const G6AttnPrefill* cached_p=nullptr;int cached_ctx=0;bool cached_full_idx=false,cached_fp8=false;
 };
 struct G6AttnPrefill {
     gp::PrefillProfile profile;
@@ -414,8 +415,12 @@ static int g6a_bind_prefill_trace_impl(G6AttnPrefill* p,G6AttnBinding* b,const G
     if(!p)return int(cudaErrorInvalidValue);gp::profile_reset(p->profile);
     if(p->owner!=b||!step)return int(cudaErrorInvalidValue);int rc=g6a_bind_prepare(b,step,s);if(rc)return rc;G6Attn a=b->args;if(a.rows>p->maxrows||a.context>p->cap)return int(cudaErrorInvalidValue);
     const bool full_idx=!a.reuse_indices;
+    G6AttnTrace tr=trace?*trace:G6AttnTrace{};
+    const bool dense=a.context<=p->dense_limit;
+    const bool opt=knob::pf_attn_opt();
+    const bool fp8_attn=knob::pf_attn_fp8()&&!dense&&!tr.scores&&!tr.probs&&!tr.context;
     const bool cont=prev_ctx>0&&p->workspace->cached_p==p&&p->workspace->cached_ctx==prev_ctx&&
-        p->workspace->cached_full_idx==full_idx&&a.context>=prev_ctx;
+        p->workspace->cached_full_idx==full_idx&&p->workspace->cached_fp8==fp8_attn&&a.context>=prev_ctx;
     p->workspace->cached_p=nullptr;p->workspace->cached_ctx=0;
     cudaStream_t st=(cudaStream_t)s;rc=gp::blas_status(cublasSetStream(p->blas,st));if(rc)return rc;
     bool profiling=false;rc=int(gp::profile_begin(p->profile,st,a.rows,a.context,a.heads,p->R,!a.reuse_indices,trace!=nullptr,profiling));if(rc)return rc;
@@ -432,20 +437,29 @@ static int g6a_bind_prefill_trace_impl(G6AttnPrefill* p,G6AttnBinding* b,const G
     a.query_tile=p->R;int expanded=(a.context+31)&~31;
     const int pos0=cont?(prev_ctx&~31):0;
     const int nexp=expanded-pos0;
+    const gqfp8::TableView tv=gqfp8::table_view(p->cache,p->C);
     G6_PF_MARK(1,st);
     if(nexp>0){
+        if(fp8_attn){
 #if G6_KV4
-        if(ga::kv4_fold())gp::expand<true><<<(nexp+7)/8,256,0,st>>>(a,p->cache,p->ikey,p->kscale,pos0,expanded);
-        else
+            if(ga::kv4_fold())gqfp8::expand_paged_kv4<true,true><<<(nexp+7)/8,256,0,st>>>(a,tv.table8,tv.kscale,tv.bad,p->ikey,p->kscale,pos0,expanded);
+            else gqfp8::expand_paged_kv4<false,true><<<(nexp+7)/8,256,0,st>>>(a,tv.table8,tv.kscale,tv.bad,p->ikey,p->kscale,pos0,expanded);
+#else
+            gqfp8::expand_paged_fp8<true><<<(nexp+7)/8,256,0,st>>>(a,tv.table8,tv.kscale,tv.bad,p->ikey,p->kscale,pos0,expanded);
 #endif
-        gp::expand<false><<<(nexp+7)/8,256,0,st>>>(a,p->cache,p->ikey,p->kscale,pos0,expanded);
+        }else{
+#if G6_KV4
+            if(ga::kv4_fold())gp::expand<true><<<(nexp+7)/8,256,0,st>>>(a,p->cache,p->ikey,p->kscale,pos0,expanded);
+            else
+#endif
+            gp::expand<false><<<(nexp+7)/8,256,0,st>>>(a,p->cache,p->ikey,p->kscale,pos0,expanded);
+        }
     }
-    auto w=gp::index_workspace(a,p->indexwork,p->full_index);float one=1,zero=0,scale=1.f/16;G6AttnTrace tr=trace?*trace:G6AttnTrace{};
+    auto w=gp::index_workspace(a,p->indexwork,p->full_index);float one=1,zero=0,scale=1.f/16;
 #define GP_BLAS(call) do{rc=gp::blas_status(call);if(rc)return rc;}while(0)
     for(int start=0;start<a.rows;start+=p->R){int n=std::min(p->R,a.rows-start),R=p->R,H=a.heads;
         GP_PROFILE();G6_PF_MARK(2,st);if(a.reuse_indices)ga::reuse<<<n,256,0,st>>>(a,start);else{
             ga::prep_index<<<dim3(n,32),128,0,st>>>(a,start,w.iq,w.weights);
-            const bool opt=knob::pf_attn_opt();
 #if defined(PF_ISGRT) && PF_ISGRT
             const bool clean=!opt&&gp::isg_clean(a);G6_PF_MARK(3,st);
             if(opt){auto e=pf_attn_opt::launch_idx_n64(a,start,n,w.iq,w.weights,p->ikey,p->kscale,w.si,st);if(e!=cudaSuccess)return int(e);}
@@ -462,21 +476,28 @@ static int g6a_bind_prefill_trace_impl(G6AttnPrefill* p,G6AttnBinding* b,const G
         GP_PROFILE();G6_PF_MARK(5,st);gp::pack_uk_input<<<(H*R*192+255)/256,256,0,st>>>(a,start,n,R,p->q);GP_BLAS(cublasGemmStridedBatchedEx(p->blas,CUBLAS_OP_T,CUBLAS_OP_N,512,R,192,&one,p->uk,CUDA_R_16F,192,512*192,
             p->q,CUDA_R_16F,576,(long long)R*576,&zero,p->qf,CUDA_R_32F,512,(long long)R*512,H,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT_TENSOR_OP));
         gp::trace_h(tr.q,p->qf,start,n,R,H,512,st);gp::pack_q<<<(R*H*576+255)/256,256,0,st>>>(a,start,n,R,p->qf,p->q);
-        GP_PROFILE();G6_PF_MARK(6,st);const bool dense=a.context<=p->dense_limit;const int D=expanded;
-        const bool mapped=dense&&a.context>0&&D<=8192&&H*ga::TOP>=a.context;
-        if(dense){GP_BLAS(cublasGemmEx(p->blas,CUBLAS_OP_T,CUBLAS_OP_N,D,H*R,576,&scale,p->cache,CUDA_R_16F,576,p->q,CUDA_R_16F,576,&zero,p->dense,CUDA_R_32F,D,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-            if(!mapped)gp::dense_gather<<<(n*H*ga::TOP+255)/256,256,0,st>>>(a,start,n,R,p->dense,p->prob);
-        }else {if(a.heads>32)return int(cudaErrorNotSupported);   // sparse_qk / sparse_pv cover 32 heads a block
-            if(a.heads>16)gp::sparse_qk<2><<<dim3(ga::TOP/64,n),128,0,st>>>(a,start,R,p->q,p->cache,p->prob);else gp::sparse_qk<1><<<dim3(ga::TOP/64,n),128,0,st>>>(a,start,R,p->q,p->cache,p->prob);}
-        G6_PF_MARK(7,st);if(mapped){
-            cudaMemsetAsync(p->prob,0xff,(size_t)R*a.context*4,st);
-            gp::dense_links<<<(n*ga::TOP+255)/256,256,0,st>>>(a,start,n,(int*)p->prob,p->next);
-            gpmap::normalize_expand<<<R*H,256,std::max(D,ga::TOP)*4,st>>>(a,start,n,R,D,p->dense,(const int*)p->prob,p->next,p->densep,tr.scores,tr.probs);
-        }else{gp::trace_copy(tr.scores,p->prob,start,n,H,ga::TOP,st);ga::normalize<<<n*H,256,0,st>>>(a,p->prob);gp::trace_copy(tr.probs,p->prob,start,n,H,ga::TOP,st);}
-        G6_PF_MARK(8,st);if(dense){if(!mapped){cudaMemsetAsync(p->dense,0xff,(size_t)R*a.context*4,st);gp::dense_links<<<(n*ga::TOP+255)/256,256,0,st>>>(a,start,n,(int*)p->dense,p->next);gp::dense_probabilities<<<(H*R*D+255)/256,256,0,st>>>(a,n,R,D,p->prob,(const int*)p->dense,p->next,p->densep);}
-            GP_BLAS(cublasGemmEx(p->blas,CUBLAS_OP_N,CUBLAS_OP_N,512,H*R,D,&one,p->cache,CUDA_R_16F,576,p->densep,CUDA_R_16F,D,&zero,p->ctx,CUDA_R_32F,512,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-        }else {if(a.heads>16)gp::sparse_pv<2><<<dim3(8,n),128,0,st>>>(a,start,R,p->prob,p->cache,p->ctx);else gp::sparse_pv<1><<<dim3(8,n),128,0,st>>>(a,start,R,p->prob,p->cache,p->ctx);}
-        GP_PROFILE();G6_PF_MARK(9,st);gp::trace_h(tr.context,p->ctx,start,n,R,H,512,st);gp::cast_half<<<(H*R*512+255)/256,256,0,st>>>(p->ctx,p->ctxh,H*R*512);
+        GP_PROFILE();G6_PF_MARK(6,st);const int D=expanded;
+        if(fp8_attn){
+            G6_PF_MARK(7,st);G6_PF_MARK(8,st);
+            gqfp8::Args fa{p->q,tv.table8,tv.kscale,tv.bad,a.indices+(int64_t)start*ga::TOP,a.positions+start,p->ctxh,a.error,n,H,a.context,R};
+            auto fe=gqfp8::run<true>(fa,st);if(fe!=cudaSuccess)return int(fe);
+            GP_PROFILE();G6_PF_MARK(9,st);
+        }else{
+            const bool mapped=dense&&a.context>0&&D<=8192&&H*ga::TOP>=a.context;
+            if(dense){GP_BLAS(cublasGemmEx(p->blas,CUBLAS_OP_T,CUBLAS_OP_N,D,H*R,576,&scale,p->cache,CUDA_R_16F,576,p->q,CUDA_R_16F,576,&zero,p->dense,CUDA_R_32F,D,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                if(!mapped)gp::dense_gather<<<(n*H*ga::TOP+255)/256,256,0,st>>>(a,start,n,R,p->dense,p->prob);
+            }else {if(a.heads>32)return int(cudaErrorNotSupported);   // sparse_qk / sparse_pv cover 32 heads a block
+                if(a.heads>16)gp::sparse_qk<2><<<dim3(ga::TOP/64,n),128,0,st>>>(a,start,R,p->q,p->cache,p->prob);else gp::sparse_qk<1><<<dim3(ga::TOP/64,n),128,0,st>>>(a,start,R,p->q,p->cache,p->prob);}
+            G6_PF_MARK(7,st);if(mapped){
+                cudaMemsetAsync(p->prob,0xff,(size_t)R*a.context*4,st);
+                gp::dense_links<<<(n*ga::TOP+255)/256,256,0,st>>>(a,start,n,(int*)p->prob,p->next);
+                gpmap::normalize_expand<<<R*H,256,std::max(D,ga::TOP)*4,st>>>(a,start,n,R,D,p->dense,(const int*)p->prob,p->next,p->densep,tr.scores,tr.probs);
+            }else{gp::trace_copy(tr.scores,p->prob,start,n,H,ga::TOP,st);ga::normalize<<<n*H,256,0,st>>>(a,p->prob);gp::trace_copy(tr.probs,p->prob,start,n,H,ga::TOP,st);}
+            G6_PF_MARK(8,st);if(dense){if(!mapped){cudaMemsetAsync(p->dense,0xff,(size_t)R*a.context*4,st);gp::dense_links<<<(n*ga::TOP+255)/256,256,0,st>>>(a,start,n,(int*)p->dense,p->next);gp::dense_probabilities<<<(H*R*D+255)/256,256,0,st>>>(a,n,R,D,p->prob,(const int*)p->dense,p->next,p->densep);}
+                GP_BLAS(cublasGemmEx(p->blas,CUBLAS_OP_N,CUBLAS_OP_N,512,H*R,D,&one,p->cache,CUDA_R_16F,576,p->densep,CUDA_R_16F,D,&zero,p->ctx,CUDA_R_32F,512,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            }else {if(a.heads>16)gp::sparse_pv<2><<<dim3(8,n),128,0,st>>>(a,start,R,p->prob,p->cache,p->ctx);else gp::sparse_pv<1><<<dim3(8,n),128,0,st>>>(a,start,R,p->prob,p->cache,p->ctx);}
+            GP_PROFILE();G6_PF_MARK(9,st);gp::trace_h(tr.context,p->ctx,start,n,R,H,512,st);gp::cast_half<<<(H*R*512+255)/256,256,0,st>>>(p->ctx,p->ctxh,H*R*512);
+        }
         GP_BLAS(cublasGemmStridedBatchedEx(p->blas,CUBLAS_OP_T,CUBLAS_OP_N,256,R,512,&one,p->uv,CUDA_R_16F,512,256*512,p->ctxh,CUDA_R_16F,512,(long long)R*512,&zero,p->q,CUDA_R_16F,256,(long long)R*256,H,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT_TENSOR_OP));
         gp::unpack_uv<<<(n*H*256+255)/256,256,0,st>>>(a,start,n,R,p->q);GP_PROFILE();
     }
@@ -484,7 +505,7 @@ static int g6a_bind_prefill_trace_impl(G6AttnPrefill* p,G6AttnBinding* b,const G
 #undef GP_BLAS
 #undef GP_PROFILE
     rc=int(cudaGetLastError());
-    if(!rc){p->workspace->cached_p=p;p->workspace->cached_ctx=a.context;p->workspace->cached_full_idx=full_idx;if(profiling)p->profile.report.status=G6_PF_PROFILE_READY;}
+    if(!rc){p->workspace->cached_p=p;p->workspace->cached_ctx=a.context;p->workspace->cached_full_idx=full_idx;p->workspace->cached_fp8=fp8_attn;if(profiling)p->profile.report.status=G6_PF_PROFILE_READY;}
     return rc;
 }
 extern "C" int g6a_bind_prefill_trace(G6AttnPrefill* p,G6AttnBinding* b,const G6AttnStep* step,const G6AttnTrace* trace,void* s){return g6a_bind_prefill_trace_impl(p,b,step,trace,0,s);}
