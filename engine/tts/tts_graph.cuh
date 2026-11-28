@@ -336,7 +336,9 @@ struct TtsGraphRunner {
         {nullptr, nullptr, nullptr},
     }};
 
+    cudaStream_t codec_stream = nullptr;
     cudaEvent_t ev_frame = nullptr;
+    cudaEvent_t ev_codes_ready = nullptr;
     cudaEvent_t ev_codec = nullptr;
     cudaEvent_t ev_p0 = nullptr, ev_p1 = nullptr;
     FrameProfile prof;
@@ -379,9 +381,11 @@ struct TtsGraphRunner {
         freeh(h_slot_of_row); freeh(h_out_rows); freeh(h_out_active);
         freeh(h_codec_slots); freeh(h_codec_start); freeh(h_codec_pcm); freeh(h_admit_params);
         if (ev_frame) { cudaEventDestroy(ev_frame); ev_frame = nullptr; }
+        if (ev_codes_ready) { cudaEventDestroy(ev_codes_ready); ev_codes_ready = nullptr; }
         if (ev_codec) { cudaEventDestroy(ev_codec); ev_codec = nullptr; }
         if (ev_p0) { cudaEventDestroy(ev_p0); ev_p0 = nullptr; }
         if (ev_p1) { cudaEventDestroy(ev_p1); ev_p1 = nullptr; }
+        if (codec_stream) { cudaStreamDestroy(codec_stream); codec_stream = nullptr; }
     }
 
     // Note: Caller must initialize `bb`, `tower`, and `codec` with `max_slots + 1` slots so `pad_slot = max_slots` is valid!
@@ -450,7 +454,9 @@ struct TtsGraphRunner {
         TTS_CK(cudaHostAlloc(&h_codec_pcm, size_t(max_slots) * 4 * geom::FRAME_SAMPLES * sizeof(int16_t), cudaHostAllocDefault));
         TTS_CK(cudaHostAlloc(&h_admit_params, size_t(max_slots) * sizeof(AdmitParams), cudaHostAllocDefault));
 
-        TTS_CK(cudaEventCreate(&ev_frame));
+        TTS_CK(cudaStreamCreateWithFlags(&codec_stream, cudaStreamNonBlocking));
+        TTS_CK(cudaEventCreateWithFlags(&ev_frame, cudaEventDisableTiming));
+        TTS_CK(cudaEventCreateWithFlags(&ev_codes_ready, cudaEventDisableTiming));
         TTS_CK(cudaEventCreate(&ev_codec));
         TTS_CK(cudaEventCreate(&ev_p0));
         TTS_CK(cudaEventCreate(&ev_p1));
@@ -659,6 +665,9 @@ struct TtsGraphRunner {
                 }
             }
         }
+        if (codec && codec->loaded()) {
+            TTS_CK(cudaStreamSynchronize(codec_stream));
+        }
         TTS_CK(cudaStreamSynchronize(stream));
     }
 
@@ -692,9 +701,9 @@ struct TtsGraphRunner {
         prof.enabled = saved_fr_prof;
     }
 
-    // Launches ONE autoregressive frame over `active_slots` (automatically padded to bucket M in {1, 2, 4, 8}
-    // when `use_graph` is true), waits on ONE event, and leaves `[M_active, 11]` rows in `h_out_rows`.
-    int step_frame(const std::vector<int>& active_slots, cudaStream_t stream) {
+    // Launches ONE autoregressive frame over `active_slots` without blocking the host (records `ev_frame`).
+    // Call `step_frame_wait()` before reading `h_out_rows` / `h_out_active`.
+    int step_frame_launch(const std::vector<int>& active_slots, cudaStream_t stream) {
         const int n_act = static_cast<int>(active_slots.size());
         if (n_act <= 0) return 0;
 
@@ -716,21 +725,32 @@ struct TtsGraphRunner {
             record_frame_ops(M, stream);
         }
         TTS_CK(cudaEventRecord(ev_frame, stream));
-        TTS_CK(cudaEventSynchronize(ev_frame));
         return M;
     }
 
-    // Records all GPU ops of ONE codec stride decode for `(M, stride)`.
-    void record_codec_ops(int M, int stride, cudaStream_t stream) {
-        k_graph_gather_codec_codes<<<M * stride, 32, 0, stream>>>(
-            d_codec_slots, d_codec_start, d_code_ring, d_codec_codes, M, stride);
-        codec->decode_frames(d_codec_codes, M, stride, d_codec_slots, d_codec_pcm, stream);
-        TTS_CK(cudaMemcpyAsync(h_codec_pcm, d_codec_pcm,
-                               size_t(M) * stride * geom::FRAME_SAMPLES * sizeof(int16_t),
-                               cudaMemcpyDeviceToHost, stream));
+    void step_frame_wait() {
+        TTS_CK(cudaEventSynchronize(ev_frame));
     }
 
-    void ensure_codec_graph(int M, int stride, cudaStream_t stream) {
+    // Launches ONE autoregressive frame over `active_slots` (automatically padded to bucket M in {1, 2, 4, 8}
+    // when `use_graph` is true), waits on ONE event, and leaves `[M_active, 11]` rows in `h_out_rows`.
+    int step_frame(const std::vector<int>& active_slots, cudaStream_t stream) {
+        const int M = step_frame_launch(active_slots, stream);
+        if (M > 0) step_frame_wait();
+        return M;
+    }
+
+    // Records all GPU ops of ONE codec stride decode for `(M, stride)` on `cstream` (`codec_stream`).
+    void record_codec_ops(int M, int stride, cudaStream_t cstream) {
+        k_graph_gather_codec_codes<<<M * stride, 32, 0, cstream>>>(
+            d_codec_slots, d_codec_start, d_code_ring, d_codec_codes, M, stride);
+        codec->decode_frames(d_codec_codes, M, stride, d_codec_slots, d_codec_pcm, cstream);
+        TTS_CK(cudaMemcpyAsync(h_codec_pcm, d_codec_pcm,
+                               size_t(M) * stride * geom::FRAME_SAMPLES * sizeof(int16_t),
+                               cudaMemcpyDeviceToHost, cstream));
+    }
+
+    void ensure_codec_graph(int M, int stride, cudaStream_t /*unused_main_stream*/) {
         const int bi = bucket_index(M);
         const int si = stride_index(stride);
         if (bi < 0 || si < 0 || codec_exec[size_t(bi)][size_t(si)] != nullptr) return;
@@ -739,22 +759,23 @@ struct TtsGraphRunner {
             h_codec_slots[m] = pad_slot;
             h_codec_start[m] = 0;
         }
-        TTS_CK(cudaMemcpyAsync(d_codec_slots, h_codec_slots, size_t(M) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
-        TTS_CK(cudaMemcpyAsync(d_codec_start, h_codec_start, size_t(M) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
-        TTS_CK(cudaStreamSynchronize(stream));
+        TTS_CK(cudaMemcpyAsync(d_codec_slots, h_codec_slots, size_t(M) * sizeof(int32_t), cudaMemcpyHostToDevice, codec_stream));
+        TTS_CK(cudaMemcpyAsync(d_codec_start, h_codec_start, size_t(M) * sizeof(int32_t), cudaMemcpyHostToDevice, codec_stream));
+        TTS_CK(cudaStreamSynchronize(codec_stream));
 
         cudaGraph_t graph = nullptr;
-        TTS_CK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-        record_codec_ops(M, stride, stream);
-        TTS_CK(cudaStreamEndCapture(stream, &graph));
+        TTS_CK(cudaStreamBeginCapture(codec_stream, cudaStreamCaptureModeThreadLocal));
+        record_codec_ops(M, stride, codec_stream);
+        TTS_CK(cudaStreamEndCapture(codec_stream, &graph));
         TTS_CK(cudaGraphInstantiate(&codec_exec[size_t(bi)][size_t(si)], graph, 0));
         TTS_CK(cudaGraphDestroy(graph));
     }
 
-    // Decodes `stride` (in {1, 2, 4}) newest frames from the device code ring for `slots` starting at `ring_starts`.
-    // Output lands in `h_codec_pcm[m * stride * 2048 .. +(stride*2048)]` for `m = 0..slots.size()-1`.
-    void decode_codec_batch(const std::vector<int>& slots, const std::vector<int>& ring_starts,
-                            int stride, cudaStream_t stream) {
+    // Enqueues `stride` (in {1, 2, 4}) codec decode asynchronously on dedicated `codec_stream`, waiting on
+    // `producer_stream`'s latest code-ring writes via `ev_codes_ready` and recording `ev_codec` on completion.
+    // Caller MUST call `wait_codec_batch()` before reusing `h_codec_pcm` / launching another codec batch / resetting slots.
+    void decode_codec_batch_async(const std::vector<int>& slots, const std::vector<int>& ring_starts,
+                                  int stride, cudaStream_t producer_stream) {
         const int n = static_cast<int>(slots.size());
         if (n <= 0 || stride <= 0) return;
 
@@ -764,7 +785,7 @@ struct TtsGraphRunner {
         const int si = stride_index(stride);
 
         if (run_graph && bi >= 0 && si >= 0) {
-            ensure_codec_graph(M, stride, stream);
+            ensure_codec_graph(M, stride, producer_stream);
         }
 
         for (int m = 0; m < n; ++m) {
@@ -775,22 +796,36 @@ struct TtsGraphRunner {
             h_codec_slots[m] = pad_slot;
             h_codec_start[m] = 0;
         }
-        TTS_CK(cudaMemcpyAsync(d_codec_slots, h_codec_slots, size_t(M) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
-        TTS_CK(cudaMemcpyAsync(d_codec_start, h_codec_start, size_t(M) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        TTS_CK(cudaEventRecord(ev_codes_ready, producer_stream));
+        TTS_CK(cudaStreamWaitEvent(codec_stream, ev_codes_ready, 0));
+        TTS_CK(cudaMemcpyAsync(d_codec_slots, h_codec_slots, size_t(M) * sizeof(int32_t), cudaMemcpyHostToDevice, codec_stream));
+        TTS_CK(cudaMemcpyAsync(d_codec_start, h_codec_start, size_t(M) * sizeof(int32_t), cudaMemcpyHostToDevice, codec_stream));
 
-        if (prof.enabled) cudaEventRecord(ev_p0, stream);
+        if (prof.enabled) cudaEventRecord(ev_p0, codec_stream);
         if (run_graph && bi >= 0 && si >= 0 && codec_exec[size_t(bi)][size_t(si)] != nullptr) {
-            TTS_CK(cudaGraphLaunch(codec_exec[size_t(bi)][size_t(si)], stream));
+            TTS_CK(cudaGraphLaunch(codec_exec[size_t(bi)][size_t(si)], codec_stream));
         } else {
-            record_codec_ops(M, stride, stream);
+            record_codec_ops(M, stride, codec_stream);
         }
-        TTS_CK(cudaEventRecord(ev_codec, stream));
+        TTS_CK(cudaEventRecord(ev_codec, codec_stream));
+    }
+
+    void wait_codec_batch() {
         TTS_CK(cudaEventSynchronize(ev_codec));
         if (prof.enabled) {
             float ms = 0.0f;
             cudaEventElapsedTime(&ms, ev_p0, ev_codec);
             prof.codec_ms += double(ms);
         }
+    }
+
+    // Synchronous convenience wrapper (backwards-compatible with tail flush & profiling).
+    void decode_codec_batch(const std::vector<int>& slots, const std::vector<int>& ring_starts,
+                            int stride, cudaStream_t producer_stream) {
+        const int n = static_cast<int>(slots.size());
+        if (n <= 0 || stride <= 0) return;
+        decode_codec_batch_async(slots, ring_starts, stride, producer_stream);
+        wait_codec_batch();
     }
 };
 
