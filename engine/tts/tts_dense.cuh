@@ -458,10 +458,73 @@ __global__ void k_backbone_embed_f32(const int32_t* __restrict__ rows,
     }
 }
 
+// Non-coherent streaming 128-bit load bypassing L1 for weight streams (INT4 / FP8_ROW).
+__device__ __forceinline__ uint4 tts_dense_ld_nc_v4(const void* p) {
+    uint4 v;
+    asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+    return v;
+}
+
+// Fast M==1 SMEM-cached FP8_ROW GEMV (`lm_head` [4097, 2048] and 9 residual heads [1024, 2048]).
+// Caches X[0, 0..K-1] (4 KiB for K=2048) in SMEM once per 8-warp block and streams FP8 weights via L1::no_allocate.
+// Grid: (ceil(N / 8)), Block: 256 (8 warps, 1 warp per output row).
+__global__ void __launch_bounds__(256) k_tts_fp8_row_gemv_f32(
+    const bf16* __restrict__ X,
+    const uint8_t* __restrict__ Wq,
+    const float* __restrict__ Wsc,
+    float* __restrict__ Y,
+    int N, int K, int add_res) {
+    __shared__ uint4 s_x[256]; // 4 KiB = 2048 BF16 elements
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int n = blockIdx.x * 8 + warp;
+    if (tid * 8 < K) {
+        s_x[tid] = reinterpret_cast<const uint4*>(X)[tid];
+    }
+    __syncthreads();
+    if (n >= N) return;
+
+    const uint8_t* wrow = Wq + size_t(n) * K;
+    const int K16 = K >> 4;
+    float acc = 0.0f;
+
+    #pragma unroll 4
+    for (int i = lane; i < K16; i += 32) {
+        const uint4 wv = tts_dense_ld_nc_v4(wrow + size_t(i) * 16);
+        const uint4 x0 = s_x[2 * i + 0];
+        const uint4 x1 = s_x[2 * i + 1];
+        const uint32_t words[4] = {wv.x, wv.y, wv.z, wv.w};
+        const uint32_t xs[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+        #pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            const uint16_t lo = static_cast<uint16_t>(words[w] & 0xffffu);
+            const uint16_t hi = static_cast<uint16_t>(words[w] >> 16);
+            uint32_t h0 = 0, h1 = 0;
+            asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h0) : "h"(lo));
+            asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h1) : "h"(hi));
+            const float2 wf0 = __half22float2(*reinterpret_cast<const __half2*>(&h0));
+            const float2 wf1 = __half22float2(*reinterpret_cast<const __half2*>(&h1));
+            const float2 xv0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xs[2 * w + 0]));
+            const float2 xv1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xs[2 * w + 1]));
+            acc = fmaf(xv0.x, wf0.x, fmaf(xv0.y, wf0.y, fmaf(xv1.x, wf1.x, fmaf(xv1.y, wf1.y, acc))));
+        }
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, off);
+    if (lane == 0) {
+        const float out_v = acc * Wsc[n];
+        if (add_res) Y[n] += out_v;
+        else Y[n] = out_v;
+    }
+}
+
 // Exact FP8_ROW GEMM: Y[M, N] (FP32) = (add_res ? Y : 0) + X[M, K] (BF16) @ (Wq[N, K] * Wsc[N])^T.
 // Supports arbitrary N (including odd N = 4097 for sliced lm_head, N = 1024 for residual heads, N = 1)
-// and any K divisible by 16. Grid: (ceil(N / 4), ceil(M / 8)), Block: 128 (4 warps, 1 warp per output row).
-__global__ void __launch_bounds__(128) k_tts_fp8_row_gemm_f32(
+// and any K divisible by 16. Grid: (ceil(N / 8), ceil(M / 8)), Block: 256 (8 warps, 1 warp per output row).
+__global__ void __launch_bounds__(256) k_tts_fp8_row_gemm_f32(
     const bf16* __restrict__ X,
     const uint8_t* __restrict__ Wq,
     const float* __restrict__ Wsc,
@@ -469,17 +532,17 @@ __global__ void __launch_bounds__(128) k_tts_fp8_row_gemm_f32(
     int M, int N, int K, int add_res) {
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    const int n = blockIdx.x * 4 + warp;
+    const int n = blockIdx.x * 8 + warp;
     const int m0 = blockIdx.y * 8;
     if (n >= N || m0 >= M) return;
     const int mcnt = min(8, M - m0);
 
-    const uint4* wrow = reinterpret_cast<const uint4*>(Wq + size_t(n) * K);
+    const uint8_t* wrow = Wq + size_t(n) * K;
     const int K16 = K >> 4;
     float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
     for (int i = lane; i < K16; i += 32) {
-        const uint4 wv = __ldg(wrow + i);
+        const uint4 wv = tts_dense_ld_nc_v4(wrow + size_t(i) * 16);
         const uint32_t words[4] = {wv.x, wv.y, wv.z, wv.w};
         float2 wf[8];
         #pragma unroll
@@ -690,8 +753,12 @@ inline void tts_native_linear_f32(const bf16* X, const g6emb::DevMatrix& W, floa
     if (M <= 0) return;
     const int N = (out_rows > 0) ? std::min(out_rows, W.out) : W.out;
     if (W.fmt == g6emb::FMT_FP8_ROW) {
-        const dim3 grid((N + 3) / 4, (M + 7) / 8);
-        k_tts_fp8_row_gemm_f32<<<grid, 128, 0, st>>>(X, W.data, W.scale, Y, M, N, W.inp, add_res ? 1 : 0);
+        if (M == 1 && W.inp <= 2048) {
+            k_tts_fp8_row_gemv_f32<<<(N + 7) / 8, 256, 0, st>>>(X, W.data, W.scale, Y, N, W.inp, add_res ? 1 : 0);
+        } else {
+            const dim3 grid((N + 7) / 8, (M + 7) / 8);
+            k_tts_fp8_row_gemm_f32<<<grid, 256, 0, st>>>(X, W.data, W.scale, Y, M, N, W.inp, add_res ? 1 : 0);
+        }
         return;
     }
     if (W.fmt == g6emb::FMT_BF16) {
