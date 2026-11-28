@@ -1025,16 +1025,20 @@ async fn chat(st: &'static State, req: Request<Incoming>) -> Response<HttpBody> 
     } else if prompt_think_open {
         if let Some(end) = st.tok.think_end {
             let limit = usize::try_from(cr.budget).unwrap_or(usize::MAX);
-            if limit > 0 && !st.tok.think_close.is_empty() && st.engine.inserts() {
+            // When a grammar arms on `end` (`</think>`), any trailing tokens after `end` in `think_close`
+            // (e.g. GLM's "\n\n") are committed verbatim by InsertRule after the grammar arms and fail
+            // XGrammar's AcceptToken, setting `broken = true` so the reply runs unconstrained.
+            let close = close_for_grammar(&st.tok.think_close, end, gen.params.gen.grammar.as_ref());
+            if limit > 0 && !close.is_empty() && st.engine.inserts() {
                 // the engine puts the close in place of the budget-th reply token itself: no second run
                 gen.params.gen.insert = Some(InsertRule {
                     after_tokens: limit as u64 - 1,
                     unless_emitted: Some(end),
-                    tokens: st.tok.think_close.clone(),
+                    tokens: close.to_vec(),
                 });
                 gen.thinking(end, None);
             } else {
-                gen.thinking(end, (limit > 0).then_some(Budget { limit, close: &st.tok.think_close }));
+                gen.thinking(end, (limit > 0).then_some(Budget { limit, close }));
             }
         }
     }
@@ -4576,4 +4580,31 @@ mod http_tokenize_chat_tests {
         let _ = std::fs::remove_dir_all(&voices_dir);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn thinking_budget_close_trims_trailing_tokens_for_grammar() {
+        let close = [198u32, 154842, 271]; // "\n", "</think>", "\n\n"
+        let armed = crate::wire::GrammarReq {
+            kind: "json_schema",
+            schema: Some(r#"{"type":"object"}"#.into()),
+            strict: true,
+            after_token: Some(154842),
+        };
+        let immediate = crate::wire::GrammarReq { after_token: None, ..armed.clone() };
+        assert_eq!(close_for_grammar(&close, 154842, Some(&armed)), &[198, 154842]);
+        assert_eq!(close_for_grammar(&close, 154842, None), &close);
+        assert_eq!(close_for_grammar(&close, 154842, Some(&immediate)), &close);
+        assert_eq!(close_for_grammar(&[154842], 154842, Some(&armed)), &[154842]);
+    }
+}
+
+/// Truncate a forced think-close sequence right after `end` when a grammar arms on `end`, so trailing tokens
+/// (such as GLM's `"\n\n"`) are not committed after arming and rejected by XGrammar.
+fn close_for_grammar<'a>(close: &'a [u32], end: u32, grammar: Option<&crate::wire::GrammarReq>) -> &'a [u32] {
+    if grammar.is_some_and(|g| g.after_token == Some(end)) {
+        if let Some(i) = close.iter().position(|&t| t == end) {
+            return &close[..=i];
+        }
+    }
+    close
 }
