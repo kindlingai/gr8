@@ -471,17 +471,70 @@ class Gif(unittest.TestCase):
             with Image.open(out) as im:
                 return p.stdout, im.size, im.n_frames
 
-    def test_concurrency_recording(self):
+    @staticmethod
+    def concurrency(n):
         def stream(i, t0):
             ev = [[0.3 + k * 0.05, 'think', 'hmm '] for k in range(5)]
             ev += [[0.6 + k * 0.05, 'answer', f'word{k} '] for k in range(30)]
             return {'i': i, 't0': t0, 'messages': [], 'tokens': 35,
                     'events': ev + [[2.2, 'finish', 'length'], [2.2, 'usage', {'completion_tokens': 35}]]}
-        rec = {'format': 'gr8bench-record-1', 'meta': {'model': 'fake'}, 'stage': 'concurrency', 'streams': 4,
-               'batches': [{'i': 0, 'start': 0, 'streams': [stream(i, 0.1 * i) for i in range(4)]}]}
-        out, size, frames = self.render(rec, '--cols', '20', '--rows', '5', '--title', 'test')
+        return {'format': 'gr8bench-record-1', 'meta': {'model': 'fake'}, 'stage': 'concurrency', 'streams': n,
+                'batches': [{'i': 0, 'start': 0, 'streams': [stream(i, 0.1 * i) for i in range(n)]}]}
+
+    def test_concurrency_recording(self):
+        out, size, frames = self.render(self.concurrency(4), '--cols', '20', '--rows', '5', '--title', 'test')
         self.assertIn('4 panes in 2x2', out)
         self.assertGreater(frames, 5)
+
+    def ramp(self, counts, files, *args):
+        with tempfile.TemporaryDirectory() as d:
+            for n in files:
+                (Path(d) / f'concurrency-c{n}.json').write_text(json.dumps(self.concurrency(n)))
+            out = Path(d) / 'ramp.gif'
+            p = subprocess.run([sys.executable, str(GIF), d, '--concurrency', counts, '--out', str(out), '--fps', '5',
+                                '--hold', '1', '--cols', '20', '--rows', '5', *args],
+                               capture_output=True, text=True, timeout=120)
+            if p.returncode:
+                return p, None, None
+            from PIL import Image
+            with Image.open(out) as im:
+                return p, im.size, im.n_frames
+
+    def test_concurrency_ramp_with_intro_and_engine(self):
+        p, size, frames = self.ramp('1,2,4', (1, 2, 4), '--engine', 'tessera', '--intro', 'both')
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn('4 panes in 2x2 over 3 stream counts (c1, c2, c4)', p.stdout)
+        _, plain, plain_frames = self.render(self.concurrency(4), '--cols', '20', '--rows', '5')
+        self.assertEqual(size[0], plain[0])         # laid out for the last count
+        self.assertGreater(size[1], plain[1])       # plus the row comparing each count's total
+        self.assertGreater(frames, 2 * plain_frames)
+
+    def test_concurrency_ramp_rejects_bad_counts(self):
+        for counts, files, err in (('1,3', (1, 3), 'rising powers of two'), ('2,1', (1, 2), 'rising powers of two'),
+                                   ('1,2', (1,), 'concurrency-c2.json')):
+            p, _, _ = self.ramp(counts, files)
+            self.assertNotEqual(p.returncode, 0)
+            self.assertIn(err, p.stderr)
+
+    def test_ramp_slots_keep_old_panes_in_place(self):
+        sys.path.insert(0, str(GIF.parent))
+        import gif
+        c1, c2, c4, c8 = gif.ramp_slots([1, 2, 4, 8])   # on c8's 4x2 grid: (column, row, columns, rows)
+        self.assertEqual(c1, [(0, 0, 4, 2)])
+        self.assertEqual(c2, [(0, 0, 2, 2), (2, 0, 2, 2)])
+        self.assertEqual(c4, [(0, 0, 2, 1), (2, 0, 2, 1), (0, 1, 2, 1), (2, 1, 2, 1)])
+        self.assertEqual(c8[:4], [(0, 0, 1, 1), (1, 0, 1, 1), (0, 1, 1, 1), (1, 1, 1, 1)])   # c4's, left half
+        self.assertEqual(c8[4:], [(2, 0, 1, 1), (3, 0, 1, 1), (2, 1, 1, 1), (3, 1, 1, 1)])   # new, right half
+        self.assertEqual(gif.ramp_slots([2, 8])[0], [(0, 0, 2, 2), (2, 0, 2, 2)])
+
+    def test_brand_headers_split_mark_from_wordmark(self):
+        sys.path.insert(0, str(GIF.parent))
+        import gif
+        k, t = gif.Logo('kindling'), gif.Logo('tessera')
+        self.assertEqual((k.split, k.h, len(k.letters())), (20, 20, 10))   # KINDLING AI
+        self.assertEqual((t.split, t.h, len(t.letters())), (24, 28, 7))    # TESSERA
+        self.assertTrue(all(c for x, y, c in k.letters()[-1] + k.letters()[-2]))   # AI in ember
+        self.assertIsNone(k.px[(4, 0)])                                       # a bracket: the theme's text color
 
     def test_query_recording(self):
         rec = {'prompt': 'hi', 'events': [[0.1, 'think', 'Thinking about it. '], [0.5, 'answer', 'Hello there.']]}
