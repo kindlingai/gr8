@@ -51,6 +51,11 @@
       "id": "qwen3.8-flash-next-exlr8-1x-spark",
       "nodes": 1,
       "card": true
+    },
+    {
+      "id": "drama-3-exlr8-1x-spark",
+      "nodes": 1,
+      "card": true
     }
   ]
 }

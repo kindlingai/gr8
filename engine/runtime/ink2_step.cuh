@@ -778,6 +778,10 @@ public:
         ink2::fast_res_enabled() = knob::ink2_fast_res();
         ink2::msg_bf16_enabled() = knob::ink2_msg_bf16();
         ink2::mx8::mx8_tc_min_m_ref() = static_cast<int>(knob::ink2_mx8_tc_min_m());
+        ink2::msg_tc_enabled() = knob::ink2_msg_tc();
+        ink2::pf_attn_v2_enabled() = knob::ink2_pf_attn_v2();
+        ink2::pf_attn_fp8_enabled() = knob::ink2_pf_attn_fp8() && ink2::mx8::mx8_supported();
+        ink2::dec_grp_tc_enabled() = knob::ink2_dec_grp_tc();
         {
             const std::string kf = o.kv_fmt.empty() ? std::string(knob::ink2_kv_fmt()) : o.kv_fmt;
             kv_fmt = ink2::KV_BF16;
@@ -913,7 +917,7 @@ public:
             for (int q = 0; q < 4; ++q) f32_msg[q] = dalloc<float>(mh);
             f32_mlp = dalloc<float>(mh);
             gate_cat = dalloc<uint16_t>(mh * 2);
-            gate_g = dalloc<uint16_t>(static_cast<size_t>(o.max_rows) * c.loop_gate_rank);
+            gate_g = dalloc<uint16_t>(static_cast<size_t>(3) * o.max_rows * c.loop_gate_rank);
             gate_sf = dalloc<float>(mh);
             gate_sm = dalloc<float>(mh);
         }
@@ -1113,7 +1117,8 @@ public:
         }
         const bool chunk = one_run(rh);   // a prefill chunk: the speed paths that depend on M are for these rows only
         const bool tc = use_tc && chunk && M >= 16;
-        const bool want_blas = use_blas && chunk && M >= 32;
+        const bool mx8_no_blas = (T == 1 && o.nloc == 1 && samples != nullptr && !chunk && M <= 256 && knob::ink2_mx8_dense() > 0);
+        const bool want_blas = !mx8_no_blas && use_blas && M >= 32 && (chunk || M > 64);
         bool all_greedy = (samples != nullptr);
         for (int m = 0; m < M && all_greedy; ++m)
             if (samples[m].inv_temp > 0.f) all_greedy = false;
@@ -1124,10 +1129,29 @@ public:
         const bool compact_commit = (M > keep_rows);
         if (compact_commit && !chunk) die("step with M > keep_rows must be a single contiguous run");
         last_compact_commit = compact_commit;
+        last_chunk = chunk;
         const bool graph_ok = use_graph && !prof.enabled && T == 1 && o.nloc == 1 && st != nullptr && h_head_pin != nullptr &&
                               samples != nullptr && !vis_rows && !compact_commit && M <= 256 && !tc && !want_blas && use_ghp;
         const int pf_mx8_min_m = static_cast<int>(knob::ink2_pf_mx8_min_m());
         const bool use_stream_mx8 = (T == 1 && o.nloc == 1 && mx8_moe_slots > 0 && M >= pf_mx8_min_m && first_tr3_layer >= 0 && !graph_ok);
+        int dec_grp_rows = 1;
+        if (!tc && ink2::dec_grp_tc_enabled())
+        {
+            int max_rl = 1, cur_rl = 1;
+            for (int m = 1; m < M; ++m)
+            {
+                if (rh.slot[static_cast<size_t>(m)] == rh.slot[static_cast<size_t>(m - 1)] && rh.run0[static_cast<size_t>(m)] == rh.run0[static_cast<size_t>(m - 1)])
+                {
+                    ++cur_rl;
+                    if (cur_rl > max_rl) max_rl = cur_rl;
+                }
+                else cur_rl = 1;
+            }
+            if (max_rl >= 6) dec_grp_rows = 8;
+            else if (max_rl >= 3) dec_grp_rows = 4;
+            else if (max_rl == 2) dec_grp_rows = 2;
+            else dec_grp_rows = 1;
+        }
 
         auto enqueue_mx8_unpack = [&](int slot, int vj) {
             const Layer& tl = L[static_cast<size_t>(vj)];
@@ -1175,7 +1199,68 @@ public:
                         ink2::copy_bf16(h, step_taps + static_cast<size_t>(t) * o.max_rows * c.H, n, st);
                     }
                 const bool gated = s.loop_pass >= 1;
-                if (gated)
+                const bool l2_tile_msg = gated && !ink2::stock_msg_gate_enabled() && ink2::msg_tc_enabled() &&
+                                         M > 256 && c.loop_gate_rank == 64 && (c.H % 64) == 0 && c.H <= 2560;
+                if (l2_tile_msg)
+                {
+                    const int m_blk = 256;
+                    const int np = static_cast<int>(prev_states.size());
+                    for (int m0 = 0; m0 < M; m0 += m_blk)
+                    {
+                        const int mb = std::min(m_blk, M - m0);
+                        const size_t off = static_cast<size_t>(m0) * c.H;
+                        {
+                            ink2::ProfScope _ps(pf, ink2::PS_ATTN_RES, st);
+                            ink2::AttnResF32Args ma{};
+                            for (int d = 0; d < np; ++d) ma.rows[d] = prev_states[static_cast<size_t>(d)] + off;
+                            ma.rows[np] = prev_h + off;
+                            ma.query = msg_queries + static_cast<size_t>(s.loop_j) * 4 * c.H;
+                            ma.D = np + 1;
+                            ma.Q = 4;
+                            ma.H = c.H;
+                            for (int q = 0; q < 3; ++q) ma.out[q] = f32_msg[q];
+                            ma.out[3] = f32_msg[3] + off;
+                            ink2::attn_res_f32(ma, mb, st);
+
+                            ink2::AttnResF32Args ar{};
+                            for (int d = 0; d < cur_nb; ++d) ar.rows[d] = states[static_cast<size_t>(d)] + off;
+                            ar.rows[cur_nb] = h + off;
+                            ar.query = s.attn_query;
+                            ar.D = cur_nb + 1;
+                            ar.Q = s.glob ? 3 : 1;
+                            ar.H = c.H;
+                            for (int q = 0; q < ar.Q; ++q) ar.out[q] = f32_attn[q];
+                            ink2::attn_res_f32(ar, mb, st);
+                        }
+                        {
+                            ink2::ProfScope _ps(pf, ink2::PS_LOOP_MSG_GATE, st);
+                            ink2::MsgGate3Args mg3{};
+                            mg3.h_f32[0] = f32_attn[0];
+                            mg3.h_f32[1] = f32_attn[s.glob ? 1 : 0];
+                            mg3.h_f32[2] = f32_attn[s.glob ? 2 : 0];
+                            mg3.msg_f32[0] = f32_msg[0];
+                            mg3.msg_f32[1] = f32_msg[1];
+                            mg3.msg_f32[2] = f32_msg[2];
+                            mg3.down_w[0] = s.ctrl_q.down;
+                            mg3.down_w[1] = s.ctrl_k.down;
+                            mg3.down_w[2] = s.ctrl_v.down;
+                            mg3.forget_w[0] = s.ctrl_q.forget;
+                            mg3.forget_w[1] = s.ctrl_k.forget;
+                            mg3.forget_w[2] = s.ctrl_v.forget;
+                            mg3.gain_w[0] = s.ctrl_q.gain;
+                            mg3.gain_w[1] = s.ctrl_k.gain;
+                            mg3.gain_w[2] = s.ctrl_v.gain;
+                            mg3.norm_w[0] = s.glob ? s.q_norm : s.attn_norm;
+                            mg3.norm_w[1] = s.glob ? s.k_norm : s.attn_norm;
+                            mg3.norm_w[2] = s.glob ? s.v_norm : s.attn_norm;
+                            mg3.out_bf16[0] = qi + off;
+                            mg3.out_bf16[1] = ki + off;
+                            mg3.out_bf16[2] = vi + off;
+                            ink2::msg_gate_norm_tc_3(mg3, gate_g, mb, c.H, st);
+                        }
+                    }
+                }
+                else if (gated)
                 {
                     {
                         ink2::ProfScope _ps(pf, ink2::PS_ATTN_RES, st);
@@ -1202,7 +1287,8 @@ public:
                     }
                     {
                         ink2::ProfScope _ps(pf, ink2::PS_LOOP_MSG_GATE, st);
-                        if (!ink2::stock_msg_gate_enabled() && M <= 64 && c.loop_gate_rank == 64 && c.H <= 4096 && 3 * M <= o.max_rows && gate_sf != nullptr && gate_sm != nullptr)
+                        if (!ink2::stock_msg_gate_enabled() && ((M <= 64 && c.loop_gate_rank == 64 && c.H <= 4096 && 3 * M <= o.max_rows && gate_sf != nullptr && gate_sm != nullptr) ||
+                            (ink2::msg_tc_enabled() && M > 64 && c.loop_gate_rank == 64 && (c.H % 64) == 0 && c.H <= 2560)))
                         {
                             ink2::MsgGate3Args mg3{};
                             mg3.h_f32[0] = f32_attn[0];
@@ -1226,7 +1312,8 @@ public:
                             mg3.out_bf16[0] = qi;
                             mg3.out_bf16[1] = ki;
                             mg3.out_bf16[2] = vi;
-                            ink2::msg_gate_norm_3(mg3, gate_cat, gate_g, gate_sf, gate_sm, M, c.H, st);
+                            if (M <= 64) ink2::msg_gate_norm_3(mg3, gate_cat, gate_g, gate_sf, gate_sm, M, c.H, st);
+                            else ink2::msg_gate_norm_tc_3(mg3, gate_g, M, c.H, st);
                         }
                         else
                         {
@@ -1277,7 +1364,7 @@ public:
                     }
                     float* part_out = (T == 1) ? nullptr : (parts + static_cast<size_t>(o.rank0 + i) * n);
                     ink2::attn_forward(x.g, x.aw, x.as, wk_run, rw, rh.max_pos, qi, split_kv ? ki : qi, split_kv ? vi : qi, M, T == 1 ? att_dst : nullptr,
-                                       part_out, st, tc, pf, T == 1 ? &x.mx8_aw : nullptr, glob_span);
+                                       part_out, st, tc, pf, T == 1 ? &x.mx8_aw : nullptr, glob_span, dec_grp_rows);
                 }
                 if (T > 1)
                 {
@@ -1291,7 +1378,33 @@ public:
                     ink2::attn_block_step(h, a_, bstart, states[static_cast<size_t>(cur_nb)], mid, n, st);
                     if (bstart) ++cur_nb;
                 }
-                if (gated)
+                if (l2_tile_msg)
+                {
+                    constexpr int m_blk = 768;
+                    for (int m0 = 0; m0 < M; m0 += m_blk)
+                    {
+                        const int mb = std::min(m_blk, M - m0);
+                        const size_t off = static_cast<size_t>(m0) * c.H;
+                        {
+                            ink2::ProfScope _ps(pf, ink2::PS_ATTN_RES, st);
+                            ink2::AttnResF32Args ar{};
+                            for (int d = 0; d < cur_nb; ++d) ar.rows[d] = states[static_cast<size_t>(d)] + off;
+                            ar.rows[cur_nb] = mid + off;
+                            ar.query = s.mlp_query;
+                            ar.D = cur_nb + 1;
+                            ar.Q = 1;
+                            ar.H = c.H;
+                            ar.out[0] = f32_mlp;
+                            ink2::attn_res_f32(ar, mb, st);
+                        }
+                        {
+                            ink2::ProfScope _ps(pf, ink2::PS_LOOP_MSG_GATE, st);
+                            ink2::msg_gate_norm_tc_1(f32_mlp, f32_msg[3] + off, s.ctrl_mlp.down, s.ctrl_mlp.forget, s.ctrl_mlp.gain,
+                                                     s.mlp_norm, gate_g, xm + off, mb, c.H, st);
+                        }
+                    }
+                }
+                else if (gated)
                 {
                     {
                         ink2::ProfScope _ps(pf, ink2::PS_ATTN_RES, st);
@@ -1461,10 +1574,21 @@ public:
         if (graph_ok)
         {
             const int eff_glob_span = ink2::attn_effective_glob_span(glob_span, rh.max_pos);
-            const int sm_loc = ink2::attn_splits(false, c.window, rh.max_pos);
+            const int eff_grp_r = std::max(1, std::min(8, dec_grp_rows));
+            const auto g0 = rank_geom(o.rank0, false);
+            int max_gq0 = 1;
+            for (int lkv = 0; lkv < g0.nh_kv; ++lkv)
+            {
+                const int lq0 = std::max(0, (g0.kv0 + lkv) * g0.gqa - g0.q0);
+                const int lq1 = std::min(g0.nh_q, (g0.kv0 + lkv + 1) * g0.gqa - g0.q0);
+                if (lq1 - lq0 > max_gq0) max_gq0 = lq1 - lq0;
+            }
+            const bool grp_tc_dec0 = ink2::dec_grp_tc_enabled() && ink2::attn_sm80_supported() && g0.hd == ink2::ATTN_MAX_HD && g0.rel_dim == ink2::TC_RD && max_gq0 <= 3;
+            const bool loc_single = grp_tc_dec0 && ((M + eff_grp_r - 1) / eff_grp_r) * g0.nh_kv >= 48;
+            const int sm_loc = ink2::attn_splits(false, c.window, rh.max_pos, ink2::attn_effective_local_span(c.window, loc_single));
             const int sm_glb = ink2::attn_splits(true, c.window, rh.max_pos, eff_glob_span);
             const int loc_flag = (rh.max_pos < c.window) ? 1 : 0;
-            const FwdGraphKey gk{M, sm_loc, sm_glb, eff_glob_span, loc_flag, head_mode};
+            const FwdGraphKey gk{M, sm_loc, sm_glb, eff_glob_span, loc_flag, head_mode, dec_grp_rows};
             cudaGraphExec_t exec = fwd_graphs.find_touch(gk);
             if (!exec)
             {
@@ -1594,7 +1718,7 @@ public:
                 if (!skip_df2_mtp)
                 {
                     ink2::ProfScope _ps(pf, ink2::PS_COMMIT_MTP, st);
-                    df2.commit(step_taps, static_cast<size_t>(o.max_rows) * c.H, rw, acc, M, blas, st);
+                    df2.commit(step_taps, static_cast<size_t>(o.max_rows) * c.H, rw, acc, M, blas, st, last_chunk);
                 }
             }
             else
@@ -1623,7 +1747,7 @@ public:
         if (pf) pf->begin_op(4, S);
         if (df2.loaded)
         {
-            df2.draft(slots, q_pos, golden, K, embed, embed_norm, lm[0], blas, out, st);
+            df2.draft(slots, q_pos, golden, K, embed, embed_norm, lm[0], blas, out, st, (o.nr == 1 && lm_mx8.ready()) ? &lm_mx8 : nullptr);
             if (pf) pf->end_op(st);
             return;
         }
@@ -2269,8 +2393,10 @@ private:
         dopts.use_q8 = knob::ink2_df2_q8() ? 1 : 0;
         dopts.use_dp = knob::ink2_df2_dp() ? 1 : 0;
         dopts.use_graph = knob::ink2_df2_graph() ? 1 : 0;
+        dopts.use_mx8_body = knob::ink2_df2_mx8() ? 1 : 0;
+        dopts.use_attn_tc = knob::ink2_df2_attn_tc() ? 1 : 0;
         dopts.sel_alpha = static_cast<float>(knob::ink2_df2_sel_alpha());
-        if (!df2.init(df2_path, o.slots, o.max_rows, c.valid, lm[0], dopts, stream))
+        if (!df2.init(df2_path, o.slots, o.max_rows, c.valid, lm[0], dopts, stream, lm_mx8.ready() ? lm_mx8.N : 0))
             die("failed to load DFlash2 drafter from " + df2_path);
     }
 
@@ -2897,7 +3023,7 @@ private:
     bool use_graph = false;
     size_t max_graphs = 64;
     bool graph_oom_warned = false;
-    using FwdGraphKey = std::tuple<int, int, int, int, int, int>;
+    using FwdGraphKey = std::tuple<int, int, int, int, int, int, int>;
     using MtpGraphKey = std::tuple<int, int, int, int>;
     GraphLruCache<FwdGraphKey, cudaGraphExec_t> fwd_graphs;
     GraphLruCache<MtpGraphKey, cudaGraphExec_t> mtp_graphs;
@@ -2918,6 +3044,7 @@ private:
     std::vector<int> next_tr3_layer;
     int keep_rows = 0, kv_keep_rows = 0, head_cap_rows = 0;
     bool last_compact_commit = false;
+    bool last_chunk = false;
     std::vector<ink2::AttnWork> shared_aw;
     uint16_t *shared_att = nullptr, *shared_mo = nullptr;
     uint8_t* mx8_x8 = nullptr;

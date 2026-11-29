@@ -6,6 +6,17 @@ for versioning, release gates, and optional machine-readable specs in [`releases
 
 ---
 
+## [1.7.1](https://github.com/kindlingai/gr8/compare/v1.7.0...v1.7.1) (2026-11-29)
+
+
+### Performance
+
+* **ink2:** Blackwell MXFP8 body and tensor-core attention for DFlash2 drafter ([#695](https://github.com/kindlingai/gr8/issues/695)) ([865817e](https://github.com/kindlingai/gr8/commit/865817ee2e0d7246a6e7a4f3bf1b4088bf3c05e8))
+* **ink2:** Blackwell MXFP8 flat prefill, TC message-gate, head pack, and norm_res kernels ([#686](https://github.com/kindlingai/gr8/issues/686)) ([d4af4c6](https://github.com/kindlingai/gr8/commit/d4af4c696e4978e259fe10cd389486d324e4d69e))
+* **ink2:** grouped multi-session FlashDecode tensor-core attention ([#693](https://github.com/kindlingai/gr8/issues/693)) ([38d9c89](https://github.com/kindlingai/gr8/commit/38d9c8909bf8032ee6f0c4784458744cd9a3e707))
+* **ink2:** zero-spill v2 and double-buffered FP8 tensor-core prefill attention ([#692](https://github.com/kindlingai/gr8/issues/692)) ([87cb77b](https://github.com/kindlingai/gr8/commit/87cb77b42a3bbfee2d510300187aba2a990f70b7))
+* **prefill:** add opt-in FP8 cross-rank prefill AG compression (GR8_COMM_FP8=1) ([#688](https://github.com/kindlingai/gr8/issues/688)) ([2dff3c2](https://github.com/kindlingai/gr8/commit/2dff3c2c9b61872df2be0d4e9e01bcceb65ad0a5))
+
 ## [1.7.0](https://github.com/kindlingai/gr8/compare/v1.6.1...v1.7.0) (2026-11-29)
 
 

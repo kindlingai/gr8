@@ -80,6 +80,11 @@ INK2_ATTN_HD inline int attn_effective_glob_span(int span, int max_pos)
 {
     return (span >= 1536 && max_pos < 65536) ? 1024 : span;
 }
+// Effective split-K span for local attention.
+INK2_ATTN_HD inline int attn_effective_local_span(int window, bool single_split)
+{
+    return single_split ? window : ATTN_SPAN;
+}
 #undef INK2_ATTN_HD
 
 struct AttnGeom

@@ -73,6 +73,28 @@ __device__ __forceinline__ float2 attn_e4m3x2_to_f2(uint32_t b2)
 #endif
 }
 
+__device__ __forceinline__ void attn_ldsm_x4(const void* p, uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3)
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint32_t a = static_cast<uint32_t>(__cvta_generic_to_shared(p));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(a));
+#else
+    (void)p; r0 = r1 = r2 = r3 = 0u;
+#endif
+}
+
+__device__ __forceinline__ void attn_ldsm_x4_trans(const void* p, uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3)
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint32_t a = static_cast<uint32_t>(__cvta_generic_to_shared(p));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(a));
+#else
+    (void)p; r0 = r1 = r2 = r3 = 0u;
+#endif
+}
+
 // CTA = (row, K / V head). kv_new [M][2][nk]. pages != nullptr: also into the row's page in format kv_fmt.
 __global__ void __launch_bounds__(ACT) k_ink2_kv_prep(const uint16_t* kc, const uint16_t* vc, uint16_t* kv_new, uint16_t* pages, const int* page_table, int max_pps, Rows rw, int nkv, int hd, int kv_fmt)
 {
@@ -1195,9 +1217,31 @@ inline bool& pf_fast_attn_enabled()
     static bool on = true;
     return on;
 }
+inline bool& pf_attn_v2_enabled()
+{
+    static bool on = false;
+    return on;
+}
+inline bool& pf_attn_fp8_enabled()
+{
+    static bool on = mx8::mx8_supported();
+    return on;
+}
 inline bool& dec_fast_attn_enabled()
 {
     static bool on = true;
+    return on;
+}
+inline bool attn_sm80_supported()
+{
+    int dev = 0, major = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return false;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) return false;
+    return major >= 8;
+}
+inline bool& dec_grp_tc_enabled()
+{
+    static bool on = false;
     return on;
 }
 
@@ -1205,7 +1249,7 @@ inline bool& dec_fast_attn_enabled()
 // tensor-core kernel for them (ink2_attn_tc.cuh). Geometries it does not cover take the stock kernels.
 inline void attn_forward(const AttnGeom& g, const AttnWeights& w, const AttnState& s, AttnWork& wk, const Rows& rw, int max_pos, const uint16_t* qi,
                          const uint16_t* ki, const uint16_t* vi, int M, uint16_t* out, float* out_f32, cudaStream_t st, bool tc = false, Prof* prof = nullptr,
-                         const mx8::Mx8AttnMats* mx8_w = nullptr, int span = ATTN_SPAN)
+                         const mx8::Mx8AttnMats* mx8_w = nullptr, int span = ATTN_SPAN, int dec_grp_rows = 8)
 {
     attn_check(g);
     if (M < 1 || M > wk.M) throw std::runtime_error("ink2::attn_forward: rows");
@@ -1305,9 +1349,13 @@ inline void attn_forward(const AttnGeom& g, const AttnWeights& w, const AttnStat
     }
     const bool use_tc = tc && hd == TC_HD && g.rel_dim == TC_RD && g.gqa <= TC_MAX_GQ;
     const bool fast_dec_attn = dec_fast_attn_enabled();
-    const uint16_t* rpt = mx8_w ? mx8_w->rel_proj_t : nullptr;
     const int eff_glob_span = attn_effective_glob_span(span, max_pos);
-    const int use_span = g.global ? eff_glob_span : ATTN_SPAN;
+    const bool grp_tc_dec = dec_grp_tc_enabled() && attn_sm80_supported() && hd == ATTN_MAX_HD && g.rel_dim == TC_RD && max_gq <= 3 &&
+                            (!g.global || (eff_glob_span % KV_PAGE_TOKENS) == 0);
+    const int eff_grp_r = std::max(1, std::min(8, dec_grp_rows));
+    const uint16_t* rpt = mx8_w ? mx8_w->rel_proj_t : nullptr;
+    const bool local_single_split = !g.global && !use_tc && grp_tc_dec && ((M + eff_grp_r - 1) / eff_grp_r) * g.nh_kv >= 48;
+    const int use_span = g.global ? eff_glob_span : attn_effective_local_span(g.window, local_single_split);
     const int smax = attn_splits(g.global, g.window, max_pos, use_span);
     const size_t per_row = static_cast<size_t>(g.nh_q) * smax * (hd + 2);
     int mb = smax == 1 ? M : static_cast<int>(wk.part_floats / per_row < static_cast<size_t>(M) ? wk.part_floats / per_row : static_cast<size_t>(M));
@@ -1327,7 +1375,22 @@ inline void attn_forward(const AttnGeom& g, const AttnWeights& w, const AttnStat
             k_ink2_attn_qr_prep<<<M * g.nh_q, ACT, 0, st>>>(wk.q_raw, wk.r_raw, w.q_clip, w.rel_clip, rw, g.nh_q, hd, g.rel_dim, g.log_scale_base, g.global ? 1 : 0);
             a.m0 = 0;
             a.rows = M;
-            if (pf_fast_attn_enabled() && M >= 32 && g.gqa <= 3 && (!g.global || s.kv_fmt == KV_BF16))
+            if (pf_attn_v2_enabled() && M >= 32 && g.gqa <= 3)
+            {
+                if (pf_attn_fp8_enabled() && g.global && s.kv_fmt == KV_FP8)
+                {
+                    static const cudaError_t fp8attr = cudaFuncSetAttribute(k_ink2_attn_prefill_tc_fp8, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(attn_tc_fp8_smem(3)));
+                    if (fp8attr != cudaSuccess) throw std::runtime_error("ink2::attn_forward: shared memory of fp8 tensor-core kernel");
+                    k_ink2_attn_prefill_tc_fp8<<<dim3((M + 16 * FATC_NQB - 1) / (16 * FATC_NQB), g.nh_kv), FATC_NQB * g.gqa * 32, attn_tc_fp8_smem(g.gqa), st>>>(a, g.gqa, rpt);
+                }
+                else
+                {
+                    static const cudaError_t v2attr = cudaFuncSetAttribute(k_ink2_attn_prefill_tc_fast_v2, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(attn_tc_fast_v2_smem(3)));
+                    if (v2attr != cudaSuccess) throw std::runtime_error("ink2::attn_forward: shared memory of v2 fast tensor-core kernel");
+                    k_ink2_attn_prefill_tc_fast_v2<<<dim3((M + 16 * FATC_NQB - 1) / (16 * FATC_NQB), g.nh_kv), FATC_NQB * g.gqa * 32, attn_tc_fast_v2_smem(g.gqa), st>>>(a, g.gqa, rpt);
+                }
+            }
+            else if (pf_fast_attn_enabled() && M >= 32 && g.gqa <= 3 && (!g.global || s.kv_fmt == KV_BF16))
             {
                 static const cudaError_t fattr = cudaFuncSetAttribute(k_ink2_attn_prefill_tc_fast, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(attn_tc_fast_smem(3)));
                 if (fattr != cudaSuccess) throw std::runtime_error("ink2::attn_forward: shared memory of fast tensor-core kernel");
@@ -1345,7 +1408,14 @@ inline void attn_forward(const AttnGeom& g, const AttnWeights& w, const AttnStat
             const int rows = M - m0 < mb ? M - m0 : mb;
             a.m0 = m0;
             a.rows = rows;
-            if (fast_dec_attn && hd == ATTN_MAX_HD)
+            if (grp_tc_dec)
+            {
+                static const cudaError_t dattr = cudaFuncSetAttribute(k_ink2_attn_dec_grp_tc, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(DEC_GRP_TC_SMEM));
+                if (dattr != cudaSuccess) throw std::runtime_error("ink2::attn_forward: shared memory of dec_grp_tc kernel");
+                const int n_rgrp = (rows + eff_grp_r - 1) / eff_grp_r;
+                k_ink2_attn_dec_grp_tc<<<dim3(n_rgrp, smax, g.nh_kv), ACT, DEC_GRP_TC_SMEM, st>>>(a, rpt, eff_grp_r);
+            }
+            else if (fast_dec_attn && hd == ATTN_MAX_HD)
             {
                 k_ink2_attn_core_fast<<<dim3(rows * g.nh_q, smax), ACT, 0, st>>>(a, rpt);
             }
@@ -1367,7 +1437,8 @@ inline void attn_forward(const AttnGeom& g, const AttnWeights& w, const AttnStat
         ProfScope _ps(prof, PS_ATTN_WO, st);
         if (use_mx8 && out != nullptr)
         {
-            if (M >= mx8::mx8_tc_min_m()) mx8::bf16_to_mx8_a(wk.og, mx8_w->x8_buf, M, nq, st);
+            if (M > 64) mx8::bf16_to_mx8_flat(wk.og, mx8_w->x8_buf, M, nq, st);
+            else if (M >= mx8::mx8_tc_min_m()) mx8::bf16_to_mx8_a(wk.og, mx8_w->x8_buf, M, nq, st);
             mx8::gemm_mx8<false>(wk.og, mx8_w->x8_buf, mx8_w->wo, out, M, st);
         }
         else if (out != nullptr) gemm_bf16(wk.og, w.wo, M, nq, H, out, st);
