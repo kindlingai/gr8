@@ -6,6 +6,20 @@ for versioning, release gates, and optional machine-readable specs in [`releases
 
 ---
 
+## [1.7.0](https://github.com/kindlingai/gr8/compare/v1.6.1...v1.7.0) (2026-11-29)
+
+
+### Features
+
+* **ink2:** add bounded LRU CUDA graph cache with OOM eviction ([#680](https://github.com/kindlingai/gr8/issues/680)) ([070aab3](https://github.com/kindlingai/gr8/commit/070aab38cd3a3ba70cabc508c8d87d4bddb056d9))
+* **ink2:** add dynamic KV pool sizing, 32 direct-binary sessions, and prefix reuse guards ([#684](https://github.com/kindlingai/gr8/issues/684)) ([2df7419](https://github.com/kindlingai/gr8/commit/2df7419076f99336447b8e56f2d332842f7b0809))
+* **ink2:** add quantized global KV cache (FP8/INT4/INT4A) and split-K span ([#682](https://github.com/kindlingai/gr8/issues/682)) ([166e29a](https://github.com/kindlingai/gr8/commit/166e29a88e1906de6e27325bb72b83b282b5968e))
+
+
+### Performance
+
+* **prefill:** add opt-in FP8 tensor-core prefill attention (GR8_PF_ATTN_FP8=1) ([#683](https://github.com/kindlingai/gr8/issues/683)) ([f90f1a7](https://github.com/kindlingai/gr8/commit/f90f1a7d1cf8e158bdcffca570dd38edb5122a9f))
+
 ## [1.6.1](https://github.com/kindlingai/gr8/compare/v1.6.0...v1.6.1) (2026-11-28)
 
 
