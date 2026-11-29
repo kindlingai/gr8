@@ -2,6 +2,8 @@
 """Draw a recording of streamed replies as an animated GIF, for a README.
 
   gif.py REC.json [--out OUT.gif] [--title CAPTION] [--speed X] [--fps N] [--grid CxR] [--cols C --rows R | --size WxH]
+  gif.py DIR --concurrency 1,2,4,8 [...]    the concurrency files of one --record DIR, one count after another
+  gif.py ... [--engine gr8|tessera] [--intro [kindling|tessera|both]]
   gif.py card kindling.json [--config ID | --all] [--out card.png | card.gif] [--width 800] [--light]
 
 REC.json is one of:
@@ -16,6 +18,17 @@ tok/s so far: every stream's tokens over the time since the first token of any s
 bench's number for the batch. Token counts come from each stream's usage; between deltas a stream's count is
 its share of characters so far times its final count. A recording without usage counts deltas, shown with "~".
 
+--concurrency plays DIR/concurrency-cN.json for each count in turn (powers of two, rising). The image is laid out
+for the last count; the first fills it, and at each step the panes shrink into their share while the new ones slide
+in beside them (to the right when the columns double, below when the rows do). A second header row compares each
+count's total tok/s as bars on one scale.
+
+--engine names the engine in the header (Tessera with its mark). --intro opens with the brand: the Kindling mark's
+brackets close in, its flame lights from the bottom and KINDLING AI wipes in; Tessera's tiles fly in to build the
+tesseract (out of the Kindling lockup's own pixels when both play), its letters close to their tracking and its
+tagline types out. The logos are kindling-brand's terminal headers (brand/*-header.ans, copied from its
+logo/terminal/).
+
 gif.py card draws one config of a kindling.json (bench.py kindling writes one) as a model card in the same look: a
 header, a bar for each decode workload, prefill size and stream count, and a footer with the limits and quality
 lines. Each section scales its own bars, and a section the config lacks is left out.
@@ -24,6 +37,7 @@ Needs Pillow (pip install pillow). The bench itself does not."""
 import argparse
 import json
 import math
+import random
 import sys
 import unicodedata
 from pathlib import Path
@@ -223,9 +237,9 @@ class Painter:
         self.line(draw, x, y, [('c', ch) for ch in s], {'c': color})
 
 
-def palette(Image, theme):
-    """A fixed palette: each fill in GROUNDS, then RAMP steps from it to every other color of the theme. Every frame
-    maps onto it."""
+def palette(Image, theme, extra=()):
+    """A fixed palette: each fill in GROUNDS, then RAMP steps from it to every other color of the theme, then the extra
+    colors (the logos' pixels), merged to fit 256 if need be. Every frame maps onto it."""
     cols = []
     for g in GROUNDS:
         ground = theme[g]
@@ -234,6 +248,13 @@ def palette(Image, theme):
             if c != ground:
                 cols += [tuple(round(b + (v - b) * k / RAMP) for b, v in zip(ground, c)) for k in range(1, RAMP + 1)]
     cols = list(dict.fromkeys(cols))
+    extra = [c for c in dict.fromkeys(extra) if c not in cols]
+    if len(cols) + len(extra) > 256:
+        strip = Image.new('RGB', (len(extra), 1))
+        strip.putdata(extra)
+        merged = strip.quantize(colors=256 - len(cols), dither=Image.Dither.NONE).convert('RGB')
+        extra = list(dict.fromkeys(merged.getdata()))
+    cols += extra
     pal = Image.new('P', (1, 1))
     flat = [v for c in cols for v in c]
     pal.putpalette(flat + flat[:3] * (256 - len(cols)))
@@ -302,14 +323,296 @@ def save(Image, out, frames, durations, **kw):
         return im.n_frames, Path(out).stat().st_size
 
 
+# ---------------------------------------------------------------- brand
+
+
+BRAND = Path(__file__).resolve().parent / 'brand'   # kindling-brand's logo/terminal/*-header.ans
+ENGINES = ('gr8', 'tessera')
+TAGLINE = {'tessera': 'INFERENCE ENGINE · KINDLING AI'}   # under the logo in the intro, as on Tessera's social card
+HALF = {'█': (True, True), '▀': (True, False), '▄': (False, True)}
+INTRO_FPS = 25      # the intro and the slides between stream counts, whatever --fps the recording plays at
+FLY = 0.7           # seconds a Tessera tile takes to land
+SLIDE = 0.8         # seconds the panes take to slide into the next stream count's layout
+STAGE_HOLD = 1.2    # seconds on a stream count's last frame before the slide
+
+
+def clamp(p):
+    return min(1.0, max(0.0, p))
+
+
+def ease_out(p):
+    return 1 - (1 - clamp(p)) ** 3
+
+
+def ease_in_out(p):
+    p = clamp(p)
+    return 4 * p ** 3 if p < 0.5 else 1 - (2 - 2 * p) ** 3 / 2
+
+
+class Logo:
+    """A kindling-brand terminal header (brand/NAME-header.ans) as square pixels: px maps (x, y) to an RGB color, or
+    to None for the terminal's foreground (drawn in the theme's text color). The mark is left of column split, the
+    wordmark right of it."""
+
+    def __init__(self, name):
+        self.name, self.px = name, {}
+        fg = bg = None
+        for row, line in enumerate((BRAND / f'{name}-header.ans').read_text(encoding='utf-8').splitlines()):
+            x = i = 0
+            while i < len(line):
+                if line[i] == '\x1b':
+                    j = line.index('m', i)
+                    codes, k = line[i + 2:j].split(';'), 0
+                    while k < len(codes):
+                        if codes[k] in ('', '0'):
+                            fg = bg = None
+                        elif codes[k] == '39':
+                            fg = None
+                        elif codes[k] == '49':
+                            bg = None
+                        elif codes[k] in ('38', '48') and codes[k + 1:k + 2] == ['2']:
+                            c = tuple(int(v) for v in codes[k + 2:k + 5])
+                            fg, bg = (c, bg) if codes[k] == '38' else (fg, c)
+                            k += 4
+                        k += 1
+                    i = j + 1
+                    continue
+                for y, on in zip((2 * row, 2 * row + 1), HALF.get(line[i], (False, False))):
+                    if on:
+                        self.px[(x, y)] = fg
+                    elif bg is not None:
+                        self.px[(x, y)] = bg
+                x += 1
+                i += 1
+        self.w = max(x for x, _ in self.px) + 1
+        self.h = max(y for _, y in self.px) + 1
+        cols = sorted({x for x, _ in self.px})
+        self.split = next((x + 1 for x, nxt in zip(cols, cols[1:]) if nxt - x > 2), self.w)
+
+    def colors(self):
+        return {c for c in self.px.values() if c}
+
+    def letters(self):
+        """The wordmark's letters, left to right: runs of filled columns, each a list of (x, y, color)."""
+        cols = sorted({x for x, _ in self.px if x >= self.split})
+        runs = []
+        for x in cols:
+            if runs and x == runs[-1][-1] + 1:
+                runs[-1].append(x)
+            else:
+                runs.append([x])
+        return [[(x, y, c) for (x, y), c in sorted(self.px.items()) if x in run] for run in map(set, runs)]
+
+
+class Intro:
+    """The brand intro, drawn on its own canvas the size of the recording's: each logo centered at one pixel scale,
+    then a wipe into the recording's first frame behind an ember line."""
+
+    def __init__(self, Image, ImageDraw, logos, W, H, theme, font, font_size, lh):
+        self.logos, self.theme, self.W, self.H, self.font, self.lh = logos, theme, W, H, font, lh
+        self.gap = round(0.2 * font_size)
+        self.s = s = max(1, int(min(0.84 * W / max(l.w for l in logos), 0.5 * H / max(l.h for l in logos))))
+        self.img = Image.new('RGB', (W, H), theme['bg'])
+        self.d = ImageDraw.Draw(self.img)
+        self.at = {l.name: ((W - l.w * s) // 2, (H - l.h * s - (2 * lh if l.name in TAGLINE else 0)) // 2)
+                   for l in logos}
+
+    def color(self, c):
+        return self.theme['text'] if c is None else c
+
+    def tile(self, x, y, c, size):
+        self.d.rectangle([x, y, x + size - 1, y + size - 1], fill=self.color(c))
+
+    def logo(self, name):
+        return next(l for l in self.logos if l.name == name)
+
+    def kindling(self, t):
+        """The brackets close in from the corners, the flame lights from the bottom with a hot flickering edge, and
+        the wordmark wipes in behind an ember edge."""
+        l, s, th = self.logo('kindling'), self.s, self.theme
+        ox, oy = self.at['kindling']
+        mw = l.split
+        flame = [y for (x, y), c in l.px.items() if x < mw and c]
+        fy0, fy1 = min(flame), max(flame)
+        bracket = ease_out(t / 0.5)
+        lit = clamp((t - 0.3) / 0.7)
+        wipe = clamp((t - 0.8) / 0.6)
+        rng = random.Random(int(t * INTRO_FPS))
+        flicker = [rng.random() * 2 for _ in range(mw)]
+        level = lit * (fy1 - fy0 + 4)
+        edge = mw + wipe * (l.w - mw + 2)
+        for (x, y), c in l.px.items():
+            X, Y = x, y
+            if x < mw and c is None:
+                off = (1 - bracket) * mw * 0.45
+                X += off * (-1 if x < mw / 2 else 1)
+                Y += off * (-1 if y < l.h / 2 else 1)
+            elif x < mw:
+                depth = fy1 - y + flicker[x]
+                if depth > level:
+                    continue
+                if lit < 1 and level - depth < 1.5:
+                    c = th['accent2']
+            else:
+                if x >= edge:
+                    continue
+                if wipe < 1 and edge - x < 2:
+                    c = th['accent']
+            self.tile(ox + round(X * s), oy + round(Y * s), c, s)
+
+    def tessera_tiles(self, src):
+        """The tesseract's tiles: (from, to, color in flight, color landed, delay). Without src they fly in from
+        outside, the center first; with src (the Kindling lockup's pixels) each starts on one of them, and those left
+        over fly out."""
+        l, s, W, H = self.logo('tessera'), self.s, self.W, self.H
+        ox, oy = self.at['tessera']
+        mark = sorted((x, y, c) for (x, y), c in l.px.items() if x < l.split)
+        cx, cy = l.split / 2, l.h / 2
+        far = max(math.hypot(x - cx, y - cy) for x, y, _ in mark)
+        rng = random.Random(7)
+        tiles = []
+        if src is None:
+            for x, y, c in mark:
+                ang = math.atan2(y - cy, x - cx) + rng.uniform(-0.5, 0.5)
+                r = max(W, H) * rng.uniform(0.55, 0.9)
+                tiles.append(((W / 2 + math.cos(ang) * r, H / 2 + math.sin(ang) * r), (ox + x * s, oy + y * s), c, c,
+                              0.4 * math.hypot(x - cx, y - cy) / far))
+            return tiles
+        used = set()
+        for i, (x, y, c) in enumerate(mark):
+            j = i * len(src) // len(mark)
+            used.add(j)
+            X, Y, c0 = src[j]
+            tiles.append(((X, Y), (ox + x * s, oy + y * s), c0, c, rng.uniform(0, 0.25)))
+        for j, (X, Y, c0) in enumerate(src):
+            if j not in used:
+                ang = math.atan2(Y - H / 2, X - W / 2)
+                tiles.append(((X, Y), (X + math.cos(ang) * max(W, H), Y + math.sin(ang) * max(W, H)), c0, c0,
+                              rng.uniform(0, 0.25)))
+        return tiles
+
+    def tessera(self, t, tiles):
+        """The tiles fly in (with grout between them until they land), the letters arrive one after another at a
+        wider tracking and close to the wordmark's, and the tagline types out."""
+        l, s = self.logo('tessera'), self.s
+        ox, oy = self.at['tessera']
+        for (x0, y0), (x1, y1), c0, c1, delay in tiles:
+            raw = clamp((t - delay) / FLY)
+            p = ease_out(raw)
+            self.tile(round(x0 + (x1 - x0) * p), round(y0 + (y1 - y0) * p), c0 if p < 0.5 else c1,
+                      s if raw >= 1 or s < 3 else s - 1)
+        letters = l.letters()
+        for i, px in enumerate(letters):
+            lt = t - 0.55 - 0.05 * i
+            if lt < 0:
+                continue
+            dx = i * 4 * (1 - ease_out(lt / 0.6))
+            for x, y, c in px:
+                self.tile(ox + round((x + dx) * s), oy + y * s, c, s)
+        tag = TAGLINE.get(l.name)
+        shown = int(len(tag) * clamp((t - 1.1) / 0.5)) if tag else 0
+        if shown:
+            full = sum(self.font.getlength(ch) + self.gap for ch in tag) - self.gap
+            spaced(self.d, (self.W - full) // 2, oy + l.h * s + self.lh, tag[:shown], self.font, self.theme['muted'],
+                   self.gap)
+
+    def plan(self, content, snap):
+        """-> [(draw, ms)]: the intro's frames, then the wipe into content() (an RGB image of the first frame)."""
+        ms, out = round(1000 / INTRO_FPS), []
+        names = [l.name for l in self.logos]
+
+        def scene(fn, secs, hold):
+            n = round(secs * INTRO_FPS)
+            out.extend((lambda t=k / INTRO_FPS: self.frame(fn, t, snap), ms) for k in range(n + 1))
+            out[-1] = (out[-1][0], round(hold * 1000))
+
+        if 'kindling' in names:
+            scene(self.kindling, 1.4, 0.3 if 'tessera' in names else 0.6)
+        if 'tessera' in names:
+            src = None
+            if 'kindling' in names:
+                (kx, ky), l = self.at['kindling'], self.logo('kindling')
+                src = sorted((kx + x * self.s, ky + y * self.s, c) for (x, y), c in l.px.items())
+            tiles = self.tessera_tiles(src)
+            scene(lambda t: self.tessera(t, tiles), 1.7, 0.6)
+        n = round(0.4 * INTRO_FPS)
+        out.extend((lambda e=ease_in_out(k / n): self.wipe(content(), e, snap), ms) for k in range(1, n + 1))
+        return out
+
+    def frame(self, fn, t, snap):
+        self.d.rectangle([0, 0, self.W - 1, self.H - 1], fill=self.theme['bg'])
+        fn(t)
+        return snap(self.img)
+
+    def wipe(self, content, e, snap):
+        x = round(e * self.W)
+        if x:
+            self.img.paste(content.crop((0, 0, x, self.H)), (0, 0))
+        if x < self.W:
+            self.d.rectangle([x, 0, min(self.W - 1, x + max(2, self.s // 3)), self.H - 1], fill=self.theme['accent'])
+        return snap(self.img)
+
+
+# ---------------------------------------------------------------- layout
+
+
+def pow2_grid(n):
+    """Panes across x down for a power-of-two stream count: 1x1, 2x1, 2x2, 4x2, 4x4, 8x4, ..."""
+    k = n.bit_length() - 1
+    return 2 ** ((k + 1) // 2), 2 ** (k // 2)
+
+
+def ramp_slots(counts):
+    """For each stream count (rising powers of two), each pane's (column, row, columns spanned, rows spanned) on the
+    last count's grid. Doubling keeps the old panes in order in the half they shrink into and puts the new ones in
+    the other half: to the right when the columns double, below when the rows do."""
+    fc, fr = pow2_grid(counts[-1])
+    pos, c, r, out = [(0, 0)], 1, 1, []
+    for n in counts:
+        while len(pos) < n:
+            c2, r2 = pow2_grid(2 * len(pos))
+            pos += [(x + c, y) if c2 > c else (x, y + r) for x, y in pos]
+            c, r = c2, r2
+        out.append([(x * (fc // c), y * (fr // r), fc // c, fr // r) for x, y in pos])
+    return out
+
+
+def tail(st, t, cols, n):
+    """The last n rows of a stream's text at time t wrapped to cols, wrapping only as much of its end as fills them."""
+    pieces = [p for p in st.pieces if p[0] <= t]
+    k, rows = len(pieces), 0.0
+    while k and rows < n + 2:
+        k -= 1
+        text = pieces[k][2]
+        rows += (len(text) + cols * text.count('\n')) / max(1, cols)
+        if k + 1 < len(pieces) and pieces[k + 1][1] != pieces[k][1]:
+            rows += 1
+    w = Wrap(cols)
+    for p in pieces[k:]:
+        w.add(p[1], p[2])
+    return w.tail(n)
+
+
 def render(a):
     Image, ImageDraw, ImageFont = pillow()
     theme = THEMES['light' if a.light else 'dark']
     colors, bg = text_styles(theme), theme['bg']
-    streams, meta = load(a.recording, a.batch)
-    gc, gr = grid_for(len(streams), a.grid)
-    if gc * gr < len(streams):
-        sys.exit(f'--grid {a.grid} holds {gc * gr} panes, the recording has {len(streams)} streams')
+    stages = [load(p, a.batch) for p in a.recordings]   # one (streams, meta) per stream count
+    ramp = len(stages) > 1
+    if ramp:
+        for p, n, (streams, _) in zip(a.recordings, a.counts, stages):
+            if len(streams) != n:
+                sys.exit(f'{p}: {len(streams)} streams, not {n}')
+        layouts = ramp_slots(a.counts)
+        gc, gr = pow2_grid(a.counts[-1])
+        frames_of = layouts
+    else:
+        n = len(stages[0][0])
+        gc, gr = grid_for(n, a.grid)
+        if gc * gr < n:
+            sys.exit(f'--grid {a.grid} holds {gc * gr} panes, the recording has {n} streams')
+        layouts = [[(k % gc, k // gc, 1, 1) for k in range(n)]]
+        frames_of = [[(x, y, 1, 1) for y in range(gr) for x in range(gc)]]   # every cell's outline, empty ones too
     font, font_name, cw, lh = cell(ImageFont, a)
     if a.size:
         w, _, h = a.size.partition('x')
@@ -318,68 +621,198 @@ def render(a):
         cols, rows = DEFAULT_PANE.get(gc * gr, (40, 12))
         cols, rows = a.cols or cols, a.rows or rows
     pw, ph = math.ceil(cols * cw) + 2 * PAD, rows * lh + 2 * PAD
-    hh = lh + 2 * PAD
+    hh = (2 if ramp else 1) * lh + 2 * PAD
     W, H = gc * pw + (gc + 1), hh + gr * ph + gr + 1
     paint = Painter(font, cw)
-    pal, ncolors = palette(Image, theme)
-    caption = a.title or ' · '.join(x for x in (meta.get('model'), meta.get('label'),
-                                                 f'{len(streams)} stream' + ('s' if len(streams) > 1 else '')) if x)
+    logos = {name: Logo(name) for name in a.intro + (['tessera'] if a.engine == 'tessera' else [])}
+    pal, ncolors = palette(Image, theme, [c for l in logos.values() for c in l.colors()])
+    meta = stages[0][1]
+    caption = a.title or ' · '.join(x for x in (meta.get('model'), meta.get('label'), None if ramp else
+                                                 f'{n} stream' + ('s' if n > 1 else '')) if x)
 
-    t_end = max(s.end for s in streams)
-    if a.max_seconds:
-        t_end = min(t_end, a.max_seconds)
-    first_any = min((s.first for s in streams if s.first is not None), default=None)
+    badge = None
+    if a.engine == 'tessera':   # the mark, scaled down to the header's line
+        l = logos['tessera']
+        mark = Image.new('RGBA', (l.split, l.h), (0, 0, 0, 0))
+        for (x, y), c in l.px.items():
+            if x < l.split:
+                mark.putpixel((x, y), (*(c or theme['text']), 255))
+        badge = mark.resize((max(1, round(l.split * (lh - 2) / l.h)), lh - 2), Image.BOX)
+
     step = a.speed / a.fps
-    nframes = max(1, math.ceil(t_end / step) + 1)
+    ends, firsts = [], []
+    for streams, _ in stages:
+        t_end = max(s.end for s in streams)
+        ends.append(min(t_end, a.max_seconds) if a.max_seconds else t_end)
+        firsts.append(min((s.first for s in streams if s.first is not None), default=None))
 
+    def total(si, t, toks=None):
+        """The stream count's total tok/s at t, or None before half a second of tokens."""
+        if toks is None:
+            toks = sum(rate_text(st, t)[0] for st in stages[si][0])
+        first = firsts[si]
+        return toks / (t - first) if first is not None and t - first >= 0.5 else None
+
+    finals = [total(si, ends[si]) or 0.0 for si in range(len(stages))]
     canvas = Image.new('RGB', (W, H), bg)
     d = ImageDraw.Draw(canvas)
-    for i in range(gc + 1):
-        d.line([(i * (pw + 1), hh), (i * (pw + 1), H - 1)], fill=theme['line'])
-    for j in range(gr + 1):
-        d.line([(0, hh + j * (ph + 1)), (W - 1, hh + j * (ph + 1))], fill=theme['line'])
-    wraps = [Wrap(cols) for _ in streams]
-    fed = [0] * len(streams)
-    shown_title = [None] * len(streams)
 
-    def frame(t):
-        total = 0.0
-        for k, st in enumerate(streams):
-            x0, y0 = (k % gc) * (pw + 1) + 1 + PAD, hh + (k // gc) * (ph + 1) + 1 + PAD
-            toks, right = rate_text(st, t)
-            total += toks
-            title = (st.name, right)
-            if title != shown_title[k]:
-                shown_title[k] = title
-                d.rectangle([x0 - PAD, y0 - PAD, x0 + pw - PAD - 1, y0 + lh - 1], fill=bg)
-                paint.text(d, x0, y0, st.name, theme['accent'])
-                right = right[:max(0, cols - len(st.name) - 1)]
-                paint.text(d, x0 + (cols - sum(width(c) for c in right)) * cw, y0, right,
-                           theme['value'] if right.startswith('done') else theme['muted'])
-            n = fed[k]
-            while n < len(st.pieces) and st.pieces[n][0] <= t:
-                wraps[k].add(st.pieces[n][1], st.pieces[n][2])
-                n += 1
-            if n != fed[k]:
-                fed[k] = n
-                d.rectangle([x0 - PAD, y0 + lh, x0 + pw - PAD - 1, y0 + ph - PAD - 1], fill=bg)
-                for r, cells in enumerate(wraps[k].tail(rows - 1)):
-                    paint.line(d, x0, y0 + (r + 1) * lh, cells, colors)
-        # the header: the caption on the left, the total rate and the clock on the right
+    def snap(img):
+        return img.quantize(palette=pal, dither=Image.Dither.NONE)
+
+    def box(slot):
+        """A slot's inside in pixels: (x, y, width, height), its outline one pixel around it."""
+        x, y, sx, sy = slot
+        return x * (pw + 1) + 1, hh + y * (ph + 1) + 1, sx * (pw + 1) - 1, sy * (ph + 1) - 1
+
+    def pane_cols(bw):
+        return int((bw - 2 * PAD) // cw)
+
+    def pane_rows(bh):
+        return int((bh - 2 * PAD) // lh)
+
+    def draw_title(b, name, right):
+        x0, y0, c = b[0] + PAD, b[1] + PAD, pane_cols(b[2])
+        d.rectangle([b[0], b[1], b[0] + b[2] - 1, y0 + lh - 1], fill=bg)
+        paint.text(d, x0, y0, name, theme['accent'])
+        right = right[:max(0, c - len(name) - 1)]
+        paint.text(d, x0 + (c - sum(width(ch) for ch in right)) * cw, y0, right,
+                   theme['value'] if right.startswith('done') else theme['muted'])
+
+    def draw_body(b, lines):
+        d.rectangle([b[0], b[1] + PAD + lh, b[0] + b[2] - 1, b[1] + b[3] - PAD - 1], fill=bg)
+        for r, cells in enumerate(lines):
+            paint.line(d, b[0] + PAD, b[1] + PAD + (r + 1) * lh, cells, colors)
+
+    def engine_badge(x):
+        """The engine's name (Tessera's after its mark) and a separator at x on the header line.
+        -> the x the caption starts at"""
+        if badge:
+            canvas.paste(badge, (x, PAD + (lh - badge.height) // 2), badge)
+            x += badge.width + round(cw)
+            x += spaced(d, x, PAD, 'TESSERA', font, theme['text'], round(0.3 * a.font_size))
+        else:
+            paint.text(d, x, PAD, a.engine, theme['accent'])
+            x += len(a.engine) * cw
+        paint.text(d, x, PAD, ' · ', theme['muted'])
+        return x + 3 * cw
+
+    def strip(si, tps):
+        """Each stream count's total tok/s as a bar on one scale: the finished ones at their final number, the
+        playing one as it climbs, the rest to come."""
+        y, x = PAD + lh, PAD
+        labels = [f'c{len(s)}' for s, _ in stages]
+        lw = max(map(len, labels))
+        bar = max(4, min(16, (int((W - 2 * PAD) // cw) - len(stages) * (lw + 15) - 3 * (len(stages) - 1))
+                         // len(stages)))
+        top = max(finals) or 1.0
+        for i, label in enumerate(labels):
+            v = finals[i] if i < si else tps if i == si else None
+            paint.text(d, x, y, label.rjust(lw), theme['accent'] if i == si else theme['text'] if i < si
+                       else theme['muted'])
+            x += (lw + 1) * cw
+            b0, b1 = y + lh // 3, y + lh - lh // 3
+            d.rectangle([x, b0, x + bar * cw, b1], fill=theme['track'])
+            if v:
+                d.rectangle([x, b0, x + bar * cw * min(1.0, v / top), b1], fill=theme['accent'])
+            x += (bar + 1) * cw
+            paint.text(d, x, y, f'{v:6.1f} tok/s' if v is not None else '     - tok/s',
+                       theme['value'] if v is not None else theme['muted'])
+            x += 15 * cw
+
+    def header(si, t, tps):
         d.rectangle([0, 0, W - 1, hh - 1], fill=bg)
-        paint.text(d, PAD, PAD, caption, theme['text'])
-        tps = total / (t - first_any) if first_any is not None and t - first_any >= 0.5 else None
+        x = engine_badge(PAD) if a.engine else PAD
+        paint.text(d, x, PAD, caption, theme['text'])
         clock = f'{t:5.1f} s' + (f' (x{a.speed:g})' if a.speed != 1 else '')
         right = (f'total {tps:6.1f} tok/s   ' if tps else '') + clock
         paint.text(d, W - PAD - sum(width(c) for c in right) * cw, PAD, right, theme['accent'])
-        return canvas.quantize(palette=pal, dither=Image.Dither.NONE)
+        if ramp:
+            strip(si, tps)
 
-    frames = (frame(min(k * step, t_end)) for k in range(nframes))
-    durations = [round(1000 / a.fps)] * (nframes - 1) + [max(round(1000 / a.fps), round(a.hold * 1000))]
-    stored, size = save(Image, a.out, frames, durations, loop=0)
-    secs = (nframes - 1) / a.fps + max(1 / a.fps, a.hold)
-    print(f'{a.out}: {W}x{H}, {len(streams)} pane{"s" if len(streams) > 1 else ""} in {gc}x{gr}, {nframes} frames '
-          f'drawn, {stored} stored (unchanged frames merged), {secs:.1f} s, {size / 1024:.0f} KiB, '
+    live = {'si': None}
+
+    def start(si):
+        """A stream count's layout, empty: outlines, and no title or text drawn yet."""
+        d.rectangle([0, hh, W - 1, H - 1], fill=bg)
+        for slot in frames_of[si]:
+            x, y, w, h = box(slot)
+            d.rectangle([x - 1, y - 1, x + w, y + h], outline=theme['line'])
+        live.update(si=si, wraps=[Wrap(pane_cols(box(s)[2])) for s in layouts[si]], fed=[0] * len(layouts[si]),
+                    shown=[None] * len(layouts[si]))
+
+    def play(si, t):
+        """Draw stream count si at recording time t, redrawing only the titles and texts that changed."""
+        if live['si'] != si:
+            start(si)
+        toks = 0.0
+        for k, (st, slot) in enumerate(zip(stages[si][0], layouts[si])):
+            b = box(slot)
+            n_toks, right = rate_text(st, t)
+            toks += n_toks
+            if (st.name, right) != live['shown'][k]:
+                live['shown'][k] = (st.name, right)
+                draw_title(b, st.name, right)
+            n = live['fed'][k]
+            while n < len(st.pieces) and st.pieces[n][0] <= t:
+                live['wraps'][k].add(st.pieces[n][1], st.pieces[n][2])
+                n += 1
+            if n != live['fed'][k]:
+                live['fed'][k] = n
+                draw_body(b, live['wraps'][k].tail(pane_rows(b[3]) - 1))
+        header(si, t, total(si, t, toks))
+        return canvas
+
+    def slide(si, e):
+        """Stream count si-1's last frame moving into si's layout, e of the way (0 to 1): its panes shrink into
+        their new slots while si's new panes slide in from the right or from below."""
+        live['si'] = None
+        d.rectangle([0, hh, W - 1, H - 1], fill=bg)
+        old, new = [box(s) for s in layouts[si - 1]], [box(s) for s in layouts[si]]
+        prev, t = stages[si - 1][0], ends[si - 1]
+        right_edge = max(b[0] + b[2] for b in new[:len(old)])
+        side = [b for b in new[len(old):] if b[0] >= right_edge]   # the new panes that come in from the right
+        below = [b for b in new[len(old):] if b[0] < right_edge]
+        dx = W - min(b[0] for b in side) if side else 0              # each group moves as one block
+        dy = H - min(b[1] for b in below) if below else 0
+        for k, b1 in enumerate(new):
+            if k < len(old):   # move the edges, so a pane's right edge meets the next one's left edge
+                b0 = old[k]
+                x0, y0 = round(b0[0] + (b1[0] - b0[0]) * e), round(b0[1] + (b1[1] - b0[1]) * e)
+                x1 = round(b0[0] + b0[2] + (b1[0] + b1[2] - b0[0] - b0[2]) * e)
+                y1 = round(b0[1] + b0[3] + (b1[1] + b1[3] - b0[1] - b0[3]) * e)
+                b = (x0, y0, x1 - x0, y1 - y0)
+                name, right = prev[k].name, rate_text(prev[k], t)[1]
+            else:
+                b = ((b1[0] + round(dx * (1 - e)), b1[1], b1[2], b1[3]) if b1 in side else
+                     (b1[0], b1[1] + round(dy * (1 - e)), b1[2], b1[3]))
+                name, right = stages[si][0][k].name, 'waiting'
+            d.rectangle([b[0] - 1, b[1] - 1, b[0] + b[2], b[1] + b[3]], fill=bg, outline=theme['line'])
+            draw_title(b, name, right)
+            if k < len(old):
+                draw_body(b, tail(prev[k], t, pane_cols(b[2]), pane_rows(b[3]) - 1))
+        return snap(canvas)
+
+    plan, ms = [], round(1000 / a.fps)   # (draw a frame, its milliseconds)
+    if a.intro:
+        intro = Intro(Image, ImageDraw, [logos[name] for name in a.intro], W, H, theme, font, a.font_size, lh)
+        plan += intro.plan(lambda: play(0, 0.0), snap)
+    for si in range(len(stages)):
+        if si:
+            m = max(2, round(SLIDE * INTRO_FPS))
+            plan += [(lambda si=si, e=ease_in_out(k / m): slide(si, e), round(1000 / INTRO_FPS))
+                     for k in range(1, m + 1)]
+        nframes = max(1, math.ceil(ends[si] / step) + 1)
+        plan += [(lambda si=si, t=min(k * step, ends[si]): snap(play(si, t)), ms) for k in range(nframes)]
+        last = a.hold if si == len(stages) - 1 else STAGE_HOLD
+        plan[-1] = (plan[-1][0], max(ms, round(last * 1000)))
+
+    durations = [dur for _, dur in plan]
+    stored, size = save(Image, a.out, (draw() for draw, _ in plan), durations, loop=0)
+    n = len(layouts[-1])
+    counts = f' over {len(stages)} stream counts ({", ".join(f"c{len(s)}" for s, _ in stages)})' if ramp else ''
+    print(f'{a.out}: {W}x{H}, {n} pane{"s" if n > 1 else ""} in {gc}x{gr}{counts}, {len(plan)} frames drawn, '
+          f'{stored} stored (unchanged frames merged), {sum(durations) / 1000:.1f} s, {size / 1024:.0f} KiB, '
           f'{ncolors} colors, font {font_name}')
 
 
@@ -593,25 +1026,56 @@ def main():
         return card_main(sys.argv[2:])
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0], epilog='\n'.join(__doc__.split('\n')[2:]),
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('recording')
-    ap.add_argument('--out', help='default: the recording\'s name with .gif')
+    ap.add_argument('recording', help='a recording, or with --concurrency the bench.py --record directory')
+    ap.add_argument('--out', help="default: the recording's name with .gif (with --concurrency, "
+                                  'DIR/concurrency-c1-2-4-8.gif and so on)')
     ap.add_argument('--title', default='', help='the header caption (default: model, label and stream count)')
+    ap.add_argument('--concurrency', metavar='N,N,...',
+                    help="play DIR/concurrency-cN.json for each count in turn (two or more rising powers of two, "
+                         "e.g. 1,2,4,8): each count's new panes slide in beside the last count's")
+    ap.add_argument('--engine', choices=ENGINES, help='name the engine in the header (tessera with its mark)')
+    ap.add_argument('--intro', nargs='?', const='auto', choices=('auto', 'kindling', 'tessera', 'both'),
+                    help='open with an animated brand intro: kindling, tessera or both (the Kindling lockup '
+                         'rebuilding itself as Tessera); bare --intro is kindling, or both with --engine tessera')
     ap.add_argument('--batch', type=int, default=0, help='concurrency files: which batch to draw')
     ap.add_argument('--speed', type=float, default=1.0, help='playback speed-up: 2 plays a 60 s run in 30 s')
-    ap.add_argument('--fps', type=float, default=10.0)
+    ap.add_argument('--fps', type=float, default=10.0, help='frames a second of the recording (the intro and the '
+                                                            f'slides run at {INTRO_FPS})')
     ap.add_argument('--grid', metavar='CxR', help='panes across x down (default from the stream count)')
-    ap.add_argument('--cols', type=int, help='characters across a pane')
+    ap.add_argument('--cols', type=int, help='characters across a pane (with --concurrency, at the largest count)')
     ap.add_argument('--rows', type=int, help='rows in a pane, the title row included')
     ap.add_argument('--size', metavar='WxH', help='pane size in pixels, instead of --cols and --rows')
     ap.add_argument('--font', help='a TrueType font file (default: the first monospace font found, else Pillow\'s)')
     ap.add_argument('--font-size', type=int, default=14)
-    ap.add_argument('--max-seconds', type=float, help='stop after this many seconds of the recording')
+    ap.add_argument('--max-seconds', type=float, help='stop after this many seconds of the recording (with '
+                                                      '--concurrency, of each one)')
     ap.add_argument('--hold', type=float, default=3.0, help='seconds to show the last frame')
     ap.add_argument('--light', action='store_true', help='the light theme (default dark)')
     a = ap.parse_args()
     if a.speed <= 0 or a.fps <= 0:
         ap.error('--speed and --fps must be above 0')
-    a.out = a.out or str(Path(a.recording).with_suffix('.gif'))
+    if a.concurrency:
+        try:
+            a.counts = [int(x) for x in a.concurrency.split(',')]
+        except ValueError:
+            a.counts = []
+        if len(a.counts) < 2 or any(n < 1 or n & (n - 1) for n in a.counts) or a.counts != sorted(set(a.counts)):
+            ap.error(f'--concurrency {a.concurrency}: give two or more rising powers of two, e.g. 1,2,4,8')
+        if a.grid:
+            ap.error('--grid sets one layout; --concurrency lays out each stream count itself')
+        rec = Path(a.recording)
+        a.recordings = [rec / f'concurrency-c{n}.json' for n in a.counts]
+        missing = [str(p) for p in a.recordings if not p.is_file()]
+        if missing:
+            ap.error(f'--concurrency: no {", ".join(missing)}')
+        a.out = a.out or str(rec / f'concurrency-c{"-".join(map(str, a.counts))}.gif')
+    else:
+        a.recordings = [Path(a.recording)]
+        a.out = a.out or str(Path(a.recording).with_suffix('.gif'))
+    a.intro = {None: [], 'both': ['kindling', 'tessera'], 'kindling': ['kindling'], 'tessera': ['tessera'],
+               'auto': ['kindling', 'tessera'] if a.engine == 'tessera' else ['kindling']}[a.intro]
+    if a.intro and not a.out.lower().endswith('.gif'):
+        ap.error('--intro needs a GIF (--out NAME.gif)')
     render(a)
 
 
