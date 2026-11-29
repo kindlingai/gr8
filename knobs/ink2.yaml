@@ -469,3 +469,22 @@ knobs:
     doc: >-
       1 = use the grouped multi-session FlashDecode tensor-core attention kernel for Inkling-2 decode and verify
       attention steps (both global and local). 0 (the default) uses the per-row decode attention kernel.
+  GR8_INK2_DF2_MX8:
+    scope: agree
+    kind: flag
+    default: "1"
+    values: "0|1"
+    legacy: []
+    doc: >-
+      1 (the default on SM120/SM121 Blackwell with 4+ slots) = quantize the Inkling-2 DFlash drafter body projections
+      and batched LM head (S >= 4) to MXFP8 for faster multi-session drafting. 0 keeps the Q4/Q8 drafter body and
+      Head2/BF16 LM head. Every rank must agree.
+  GR8_INK2_DF2_ATTN_TC:
+    scope: agree
+    kind: flag
+    default: "1"
+    values: "0|1"
+    legacy: []
+    doc: >-
+      1 (the default on SM80+) = use the shared-KV FP16 tensor-core attention kernel inside the Inkling-2 DFlash
+      drafter. 0 uses the scalar attention fallback. Every rank must agree.

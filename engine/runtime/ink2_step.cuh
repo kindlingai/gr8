@@ -1129,6 +1129,7 @@ public:
         const bool compact_commit = (M > keep_rows);
         if (compact_commit && !chunk) die("step with M > keep_rows must be a single contiguous run");
         last_compact_commit = compact_commit;
+        last_chunk = chunk;
         const bool graph_ok = use_graph && !prof.enabled && T == 1 && o.nloc == 1 && st != nullptr && h_head_pin != nullptr &&
                               samples != nullptr && !vis_rows && !compact_commit && M <= 256 && !tc && !want_blas && use_ghp;
         const int pf_mx8_min_m = static_cast<int>(knob::ink2_pf_mx8_min_m());
@@ -1717,7 +1718,7 @@ public:
                 if (!skip_df2_mtp)
                 {
                     ink2::ProfScope _ps(pf, ink2::PS_COMMIT_MTP, st);
-                    df2.commit(step_taps, static_cast<size_t>(o.max_rows) * c.H, rw, acc, M, blas, st);
+                    df2.commit(step_taps, static_cast<size_t>(o.max_rows) * c.H, rw, acc, M, blas, st, last_chunk);
                 }
             }
             else
@@ -1746,7 +1747,7 @@ public:
         if (pf) pf->begin_op(4, S);
         if (df2.loaded)
         {
-            df2.draft(slots, q_pos, golden, K, embed, embed_norm, lm[0], blas, out, st);
+            df2.draft(slots, q_pos, golden, K, embed, embed_norm, lm[0], blas, out, st, (o.nr == 1 && lm_mx8.ready()) ? &lm_mx8 : nullptr);
             if (pf) pf->end_op(st);
             return;
         }
@@ -2392,8 +2393,10 @@ private:
         dopts.use_q8 = knob::ink2_df2_q8() ? 1 : 0;
         dopts.use_dp = knob::ink2_df2_dp() ? 1 : 0;
         dopts.use_graph = knob::ink2_df2_graph() ? 1 : 0;
+        dopts.use_mx8_body = knob::ink2_df2_mx8() ? 1 : 0;
+        dopts.use_attn_tc = knob::ink2_df2_attn_tc() ? 1 : 0;
         dopts.sel_alpha = static_cast<float>(knob::ink2_df2_sel_alpha());
-        if (!df2.init(df2_path, o.slots, o.max_rows, c.valid, lm[0], dopts, stream))
+        if (!df2.init(df2_path, o.slots, o.max_rows, c.valid, lm[0], dopts, stream, lm_mx8.ready() ? lm_mx8.N : 0))
             die("failed to load DFlash2 drafter from " + df2_path);
     }
 
@@ -3041,6 +3044,7 @@ private:
     std::vector<int> next_tr3_layer;
     int keep_rows = 0, kv_keep_rows = 0, head_cap_rows = 0;
     bool last_compact_commit = false;
+    bool last_chunk = false;
     std::vector<ink2::AttnWork> shared_aw;
     uint16_t *shared_att = nullptr, *shared_mo = nullptr;
     uint8_t* mx8_x8 = nullptr;
