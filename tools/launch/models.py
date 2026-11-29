@@ -35,7 +35,7 @@ class Model:
     int4_kv: bool               # KV_FORMAT=int4 (bin/<engine>-int4)
     thinking_off: bool          # the chat template can turn thinking off (reasoning_effort none)
     fabric: bool = True         # the ranks talk over RDMA: rails and /dev/infiniband
-    dialect: str = 'glm'        # the front end's --dialect: glm, ds41, or hf (generic chat_template.jinja + JSON tool calls)
+    dialect: str = 'glm'        # the front end's --dialect: glm, ds41, hf, inkling, qwen, or hy4
     served: tuple = ()          # the front end's --served-model-name: /v1/models lists the first first, a request may
                                 # name any (empty: the dialect's own, glm-5.3 and glm53 for GLM)
     defaults: tuple = ()        # (KEY, value) option defaults for this model, over the table's: origin '<name> default'
@@ -155,7 +155,7 @@ HY4 = Model('hy4', 'Hy4-flash', 'https://huggingface.co/tencent/Hy4-flash',
             {'k2': 2.0, 'bit250': 2.5, 'bit275': 2.75, 'k3-sh3': 3.0, 'k3': 3.0, 'bit325': 3.25, 'bit350': 3.5, 'bit375': 3.75, 'k4': 4.0},
             {1: ('k4', 'bit375', 'bit350', 'bit325', 'k3'), 2: ('k4', 'bit375', 'bit350', 'k3')},
             'gr8-hy4', 'HYV4FlashForCausalLM', False, False, True,
-            dialect='hf', served=('hy4-flash', 'hy4'), vocab=120832, eos_ids=(120025,),
+            dialect='hy4', served=('hy4-flash', 'hy4'), vocab=120832, eos_ids=(120025,),
             max_positions=1048576, per_slot_pool=False, stage_relay=True,
             engine_profile='hy4', simulator='m4sim_hy4', smoke_script='smoketest/hy4.sh',
             serve_options=('CHUNK', 'EAGER'), engine_prefixes=('GR8_HY4_',), vision_knob='GR8_HY4_VISION',

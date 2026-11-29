@@ -730,6 +730,7 @@ class RequiredTests(unittest.TestCase):
         qw = models.describe(models.QW38)
         self.assertIn('--tp       2, 1, 4 or 3', qw)
         self.assertIn('qw38 (Qwen3.8-Flash-Next)', models.CHOICES)
+        self.assertEqual(models.HY4.dialect, 'hy4')
 
 
 class PseudoTests(unittest.TestCase):

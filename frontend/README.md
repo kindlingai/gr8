@@ -57,8 +57,8 @@ On a GB10 (Grace) rank-0 node, tokenizer encode takes 12 ms at 8K tokens and 71 
 | `--model-dir` | required | Directory holding `tokenizer.json`, `tokenizer_config.json`, `chat_template.jinja` (or `chat_template` inside `tokenizer_config.json`) and `generation_config.json`. Its `temperature` and `top_p` are the defaults for a request that names none. DeepSeek-V4.1-Flash: with no `top_p` there, a request without one samples at 0.95. DeepSeek's V4.1-Flash README recommends 0.95 or 1.0 and evaluates at 0.95; the 1017 README recommends 1.0 (send `top_p: 1.0` for it). At temperature 1.0 on 4 Sparks, 0.95 decoded 7-13% faster with the same sampled quality. |
 | `--engine-sock` | `/run/g6/engine.sock` | Engine Unix socket. |
 | `--host` / `--port` | `0.0.0.0` / `8100` | Listen address. |
-| `--dialect` | `auto` | `glm`, `ds41`, `hf`, `inkling`, or `auto` (detects `ds41` on `DeepseekV4` / `｜DSML｜`, `inkling` on an `Inkling...` architecture or `"model_type": "inkling2"`, `glm` when `config.json` is absent or names a `Glm` / `ChatGLM` architecture, and `hf` on other HuggingFace `architectures[0]` entries such as Qwen, Llama or Mistral). |
-| `--served-model-name` | `glm-5.3 glm53` (`glm`), `deepseek-v4.1-flash` (`ds41`), `--model-dir` basename (`hf`), `inkling-2-small ink2` plus the `--model-dir` basename (`inkling`) | Accepted `model` values. The first one is reported in responses. |
+| `--dialect` | `auto` | `glm`, `ds41`, `hf`, `inkling`, `qwen`, `hy4`, or `auto` (detects `ds41` on `DeepseekV4` / `｜DSML｜`, `inkling` on an `Inkling...` architecture or `"model_type": "inkling2"`, `qwen` on `Qwen4Exp` / `"model_type": "qwen4_exp..."`, `hy4` on `HYV4...` / `"model_type": "hy_v4..."`, `glm` when `config.json` is absent or names a `Glm` / `ChatGLM` architecture, and `hf` on other HuggingFace `architectures[0]` entries such as Qwen, Llama or Mistral). |
+| `--served-model-name` | `glm-5.3 glm53` (`glm`), `deepseek-v4.1-flash` (`ds41`), `--model-dir` basename (`hf`), `inkling-2-small ink2` plus the `--model-dir` basename (`inkling`), `qwen3.8-flash-next qw38` (`qwen`), `hy4-flash hy4` (`hy4`) | Accepted `model` values. The first one is reported in responses. |
 | `--max-model-len` | 0 (use the engine `hello`) | Overrides the context length. |
 | `--reasoning-fields` | `reasoning` | `reasoning`, `reasoning_content` or both. The default matches vLLM 0.30, which sends only `reasoning`. |
 | `--enable-prompt-tokens-details` | off | Adds `usage.prompt_tokens_details.cached_tokens`. |
@@ -481,3 +481,23 @@ A model directory's `processor_config.json` `image_token` names the image
 placeholder the template writes, and a prompt whose text holds it is refused.
 This dialect does not serve image input yet, and adds no engine kernels or
 weight-loader support.
+
+### Hy4-flash (`--dialect hy4`)
+
+Use `hy4` for Tencent Hy4-flash. The prompt comes from `chat_template.jinja`,
+which expects `reasoning_effort` in `no_think`, `high`, or `max`. OpenAI
+`reasoning_effort` values map to the nearest template level (`high` or `max`),
+while `reasoning_effort: "none"` (or `"no_think"`) and
+`chat_template_kwargs.enable_thinking: false` (or `thinking: false`) pass
+`reasoning_effort: "no_think"` so the template closes `<think:opensource></think:opensource>`
+natively without `--allow-thinking-off`.
+
+Reasoning inside `<think:opensource>...</think:opensource>` is split into the
+reasoning field, and thinking budgets close the block with `</think:opensource>`.
+With tools offered, calls wrapped in `<tool_calls:opensource>...</tool_calls:opensource>`
+using `<tool_call:opensource>NAME<arg_key:opensource>K</arg_key:opensource><arg_value:opensource>V</arg_value:opensource></tool_call:opensource>`
+are parsed into OpenAI `tool_calls` (with schema coercion, live streaming, and
+multiple calls per turn); without tools or with `tool_choice: "none"`, tool
+markup stays literal text. Forced `tool_choice` (`required` or a named function)
+inserts `</think:opensource>` (when thinking is open) followed by
+`<tool_calls:opensource><tool_call:opensource>[NAME]`.

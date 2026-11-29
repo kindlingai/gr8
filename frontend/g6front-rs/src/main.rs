@@ -126,7 +126,7 @@ struct Args {
 }
 
 const USAGE: &str = "usage: g6front-rs --model-dir DIR [--engine-sock PATH] [--host H] [--port N]
-                  [--dialect glm|ds41|hf|inkling|qwen|auto] [--served-model-name NAME ...] [--max-model-len N]
+                  [--dialect glm|ds41|hf|inkling|qwen|hy4|auto] [--served-model-name NAME ...] [--max-model-len N]
                   [--reasoning-fields both|reasoning|reasoning_content]
                   [--enable-prompt-tokens-details] [--log-level LEVEL]
                   [--workers N] [--encode-threads N] [--default-max-tokens N]
@@ -483,6 +483,28 @@ async fn serve(args: Args) -> Result<(), String> {
             let d = thinking::Defaults { effort: None, budget: args.default_budget, allow_off: true };
             (Some(template), d, dialect::DS_DEFAULT_EFFORT)
         }
+        dialect::Dialect::Hy4 => {
+            let template = template::ChatTemplate::load(
+                &PathBuf::from(&args.model_dir),
+                tok.eos_token.clone(),
+                tok.pad_token.clone(),
+            )?
+            .with_literal_content(tok.literal_spellings());
+            tok.use_hy4_thinking();
+            let effort = args.default_effort.as_deref().map(thinking::parse_default_effort).transpose()?;
+            log::info!(
+                "dialect hy4: tokenizer + template loaded in {:.0} ms (vocab {}, eos {:?}); reasoning efforts the \
+                 template names: {:?}; default effort {:?}, default thinking budget {}, thinking off allowed",
+                t0.elapsed().as_secs_f64() * 1e3,
+                tok.vocab_size,
+                tok.eos_ids,
+                template.levels,
+                effort,
+                args.default_budget,
+            );
+            let d = thinking::Defaults { effort, budget: args.default_budget, allow_off: true };
+            (Some(template), d, dialect::DS_DEFAULT_EFFORT)
+        }
     };
     if args.penalties != sampling::Penalties::default() {
         log::info!(
@@ -497,6 +519,7 @@ async fn serve(args: Args) -> Result<(), String> {
         dialect::Dialect::Hf => vec![dialect::hf_served_name(std::path::Path::new(&args.model_dir))],
         dialect::Dialect::Qwen => dialect::qwen_served_names(std::path::Path::new(&args.model_dir)),
         dialect::Dialect::Inkling => dialect::inkling_served_names(std::path::Path::new(&args.model_dir)),
+        dialect::Dialect::Hy4 => dialect::hy4_served_names(std::path::Path::new(&args.model_dir)),
     });
     if !args.emit_undeclared {
         log::info!("calls to tools a request did not declare stay text (--undeclared-tool-calls text)");

@@ -151,6 +151,17 @@ impl ToolChoice {
         self.forced_ids_for(text, tok, think_close)
     }
 
+    /// Hy4-flash forced reply: `<tool_calls:opensource><tool_call:opensource>[NAME]` (`dialect::hy4_forced_text`),
+    /// behind `think_close`.
+    pub fn forced_ids_hy4(&self, tok: &Tok, think_close: &[u32]) -> Result<Vec<u32>, ApiError> {
+        let text = match self {
+            ToolChoice::Required => Some(crate::dialect::hy4_forced_text(None)),
+            ToolChoice::Named(name) => Some(crate::dialect::hy4_forced_text(Some(name))),
+            ToolChoice::None | ToolChoice::Auto => None,
+        };
+        self.forced_ids_for(text, tok, think_close)
+    }
+
     /// Inkling's forced reply: the start of a JSON tool-call block (`dialect::ink_forced_text`), behind `think_close`.
     /// `tools` is the request's normalized list: `required` with one declared tool names it.
     pub fn forced_ids_ink(&self, tools: Option<&Value>, tok: &Tok, think_close: &[u32]) -> Result<Vec<u32>, ApiError> {
@@ -352,6 +363,55 @@ mod tests {
         assert_eq!(tok.decode(&ids, false), "<|message_model|><|content_invoke_tool_json|>{\"name\":\"");
         assert!(ToolChoice::Auto.forced_ids_ink(Some(&tools()), &tok, &[]).unwrap().is_empty());
         assert!(ToolChoice::None.forced_ids_ink(None, &tok, &[]).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hy4_forced_ids_encode_opensource_wrapper_and_think_close() {
+        let dir = std::env::temp_dir().join(format!("g6front-tc-hy4-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let added = |id: u32, c: &str, special: bool| {
+            json!({"id": id, "content": c, "single_word": false, "lstrip": false, "rstrip": false,
+                   "normalized": false, "special": special})
+        };
+        let tk = json!({
+            "version": "1.0", "truncation": null, "padding": null,
+            "added_tokens": [
+                added(8, "<｜hy_end:opensource｜>", true),
+                added(9, "<think:opensource>", false),
+                added(10, "</think:opensource>", false),
+                added(11, "<tool_call:opensource>", false),
+                added(12, "</tool_call:opensource>", false),
+                added(13, "<tool_calls:opensource>", false),
+                added(14, "</tool_calls:opensource>", false),
+            ],
+            "normalizer": null,
+            "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true},
+            "post_processor": null,
+            "decoder": {"type": "ByteLevel", "add_prefix_space": true, "trim_offsets": true, "use_regex": true},
+            "model": {"type": "BPE", "dropout": null, "unk_token": null, "continuing_subword_prefix": null,
+                      "end_of_word_suffix": null, "fuse_unk": false, "byte_fallback": false, "ignore_merges": false,
+                      "vocab": {"g": 0, "e": 1, "t": 2, "_": 3, "w": 4, "a": 5, "h": 6, "r": 7},
+                      "merges": []}
+        });
+        std::fs::write(dir.join("tokenizer.json"), tk.to_string()).unwrap();
+        std::fs::write(dir.join("tokenizer_config.json"), r#"{"eos_token": "<｜hy_end:opensource｜>"}"#).unwrap();
+        let mut tok = Tok::load(&dir).unwrap();
+        tok.use_hy4_thinking();
+        assert_eq!((tok.think_start, tok.think_end), (Some(9), Some(10)));
+        assert_eq!(tok.think_close, vec![10]);
+
+        let req = ToolChoice::Required.forced_ids_hy4(&tok, &tok.think_close).unwrap();
+        assert_eq!(req, vec![10, 13, 11]);
+        assert_eq!(tok.decode(&req, false), "</think:opensource><tool_calls:opensource><tool_call:opensource>");
+
+        let named = ToolChoice::Named("get_weather".into()).forced_ids_hy4(&tok, &tok.think_close).unwrap();
+        assert_eq!(&named[..3], &[10, 13, 11]);
+        assert_eq!(tok.decode(&named, false), "</think:opensource><tool_calls:opensource><tool_call:opensource>get_weather");
+
+        let no_close = ToolChoice::Required.forced_ids_hy4(&tok, &[]).unwrap();
+        assert_eq!(no_close, vec![13, 11]);
+        assert!(ToolChoice::Auto.forced_ids_hy4(&tok, &tok.think_close).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

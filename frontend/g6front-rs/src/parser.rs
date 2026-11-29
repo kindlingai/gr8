@@ -22,13 +22,45 @@ use serde_json::{Map, Value};
 
 use crate::pyjson::{self, is_py_space, py_rstrip, py_strip};
 
-const THINK_START: &str = "<think>";
-const THINK_END: &str = "</think>";
-const TOOL_START: &str = "<tool_call>";
-const TOOL_END: &str = "</tool_call>";
-const ARG_KEY: &str = "<arg_key>";
-const ARG_VALUE: &str = "<arg_value>";
-const ARG_VALUE_END: &str = "</arg_value>";
+#[derive(Clone, Copy)]
+struct Tags {
+    think_start: &'static str,
+    think_end: &'static str,
+    calls_start: Option<&'static str>,
+    calls_end: Option<&'static str>,
+    tool_start: &'static str,
+    tool_end: &'static str,
+    arg_key: &'static str,
+    arg_key_end: &'static str,
+    arg_value: &'static str,
+    arg_value_end: &'static str,
+}
+
+const GLM_TAGS: Tags = Tags {
+    think_start: "<think>",
+    think_end: "</think>",
+    calls_start: None,
+    calls_end: None,
+    tool_start: "<tool_call>",
+    tool_end: "</tool_call>",
+    arg_key: "<arg_key>",
+    arg_key_end: "</arg_key>",
+    arg_value: "<arg_value>",
+    arg_value_end: "</arg_value>",
+};
+
+const HY4_TAGS: Tags = Tags {
+    think_start: "<think:opensource>",
+    think_end: "</think:opensource>",
+    calls_start: Some("<tool_calls:opensource>"),
+    calls_end: Some("</tool_calls:opensource>"),
+    tool_start: "<tool_call:opensource>",
+    tool_end: "</tool_call:opensource>",
+    arg_key: "<arg_key:opensource>",
+    arg_key_end: "</arg_key:opensource>",
+    arg_value: "<arg_value:opensource>",
+    arg_value_end: "</arg_value:opensource>",
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
@@ -64,6 +96,8 @@ struct Region {
     at: usize,               // how much of `text` the scan has consumed
     slot0: usize,            // the first slot this run pushed
     open: bool,              // an opener whose closer has not been seen
+    wrapped: bool,           // inside a `<tool_calls:...>` wrapper (Hy4)
+    wrapper_closed: bool,    // `</tool_calls:...>` closed the wrapper inside this held run
     live: bool,              // the opener may start a live call
     prev_last: Option<char>, // `last` before the opener, for `drop_pending`
 }
@@ -124,6 +158,7 @@ pub struct GlmParser {
     tools: Map<String, Value>, // name -> function object
     parse_tools: bool,
     pub include_reasoning: bool,
+    tags: Tags,
     state: State,
     buf: String,
     slots: Vec<Slot>,
@@ -133,12 +168,13 @@ pub struct GlmParser {
     deferred_reasoning: String,
     deferred_content: String,
     content_has_nonws: bool,
-    fresh: bool,        // only whitespace since the reply start, a think tag or a live call
-    fence: bool,        // the answer is inside a ``` fence
-    ticks: usize,       // backticks in a row
-    undeclared: bool,   // a call may name a tool the request did not declare (`emit_undeclared`)
-    guard: Vec<String>, // names whose calls are held until the reply ends (the repeated-tool-call guard)
-    fed: usize,         // bytes fed so far, a position in the reply's text
+    fresh: bool,            // only whitespace since the reply start, a think tag or a live call
+    in_calls_wrapper: bool, // inside `<tool_calls:...>` after a live call closed, awaiting next call or closer
+    fence: bool,            // the answer is inside a ``` fence
+    ticks: usize,           // backticks in a row
+    undeclared: bool,       // a call may name a tool the request did not declare (`emit_undeclared`)
+    guard: Vec<String>,     // names whose calls are held until the reply ends (the repeated-tool-call guard)
+    fed: usize,             // bytes fed so far, a position in the reply's text
 }
 
 impl GlmParser {
@@ -159,6 +195,7 @@ impl GlmParser {
             tools: map,
             parse_tools: any && tool_choice.as_str() != Some("none"),
             include_reasoning,
+            tags: GLM_TAGS,
             state: State::Reasoning,
             buf: String::new(),
             slots: Vec::new(),
@@ -169,12 +206,20 @@ impl GlmParser {
             deferred_content: String::new(),
             content_has_nonws: false,
             fresh: true,
+            in_calls_wrapper: false,
             fence: false,
             ticks: 0,
             undeclared: false,
             guard: Vec::new(),
             fed: 0,
         }
+    }
+
+    /// Hy4-flash uses the same `<arg_key>`/`<arg_value>` call format as GLM with `:opensource` suffixes on its tags
+    /// and a `<tool_calls:opensource>...</tool_calls:opensource>` wrapper around call runs.
+    pub fn with_hy4_tags(mut self) -> GlmParser {
+        self.tags = HY4_TAGS;
+        self
     }
 
     /// The repeated-tool-call guard (guard.rs): a call to one of `names` is never live, so the reply ends before the
@@ -227,6 +272,7 @@ impl GlmParser {
         self.state = reg.state;
         self.buf.clear();
         self.last = reg.prev_last;
+        self.in_calls_wrapper = false;
         self.fed -= reg.text.len();
     }
 
@@ -246,11 +292,28 @@ impl GlmParser {
         self
     }
 
-    fn terms(&self) -> &'static [&'static str] {
-        match self.parse_tools {
-            true => &[THINK_START, THINK_END, TOOL_START],
-            false => &[THINK_START, THINK_END],
+    fn terms(&self) -> ([&'static str; 5], usize) {
+        let mut out = [""; 5];
+        let mut n = 0;
+        out[n] = self.tags.think_start;
+        n += 1;
+        out[n] = self.tags.think_end;
+        n += 1;
+        if self.parse_tools {
+            if let Some(cs) = self.tags.calls_start {
+                out[n] = cs;
+                n += 1;
+            }
+            out[n] = self.tags.tool_start;
+            n += 1;
+            if self.in_calls_wrapper {
+                if let Some(ce) = self.tags.calls_end {
+                    out[n] = ce;
+                    n += 1;
+                }
+            }
         }
+        (out, n)
     }
 
     // ---- core ---------------------------------------------------------------------------------------------------
@@ -272,6 +335,7 @@ impl GlmParser {
             }
             if !is_py_space(c) {
                 self.fresh = false;
+                self.in_calls_wrapper = false;
             }
         }
         self.last = t.chars().next_back();
@@ -311,12 +375,14 @@ impl GlmParser {
                             self.reasoning_ended = true;
                         }
                         self.state = State::Content;
+                        self.in_calls_wrapper = false;
                         break;
                     }
                     Step::Done => {
-                        // a live call ended: what follows it is ordinary text
+                        // a live call ended: what follows it is ordinary text (or, in Hy4, another call / `</tool_calls:opensource>`)
                         let rest = reg.text.split_off(reg.at);
                         self.fresh = true;
+                        self.in_calls_wrapper = reg.wrapped;
                         self.buf.push_str(&rest);
                         pos = 0;
                         continue;
@@ -326,7 +392,8 @@ impl GlmParser {
             if pos >= self.buf.len() {
                 break;
             }
-            let terms = self.terms();
+            let (terms_arr, terms_len) = self.terms();
+            let terms = &terms_arr[..terms_len];
             let rest = &self.buf[pos..];
             let mut best: Option<(usize, &'static str)> = None;
             for &tag in terms {
@@ -343,21 +410,52 @@ impl GlmParser {
                     self.emit_text(&t, st, &mut reasoning, &mut content);
                 }
                 pos += i + tag.len();
-                if tag == TOOL_START {
-                    // an opener right after a backtick is code the model is writing about, not a call it makes
+                if Some(tag) == self.tags.calls_start {
                     if self.last == Some('`') {
                         let st = self.state;
-                        self.emit_text(TOOL_START, st, &mut reasoning, &mut content);
+                        self.emit_text(tag, st, &mut reasoning, &mut content);
                     } else {
                         self.buf.drain(..pos);
                         pos = 0;
+                        self.in_calls_wrapper = false;
+                        self.region = Some(Region {
+                            state: self.state,
+                            text: tag.to_string(),
+                            at: tag.len(),
+                            slot0: self.slots.len(),
+                            open: false,
+                            wrapped: true,
+                            wrapper_closed: false,
+                            live: self.state == State::Content
+                                && !self.fence
+                                && (self.fresh || !self.last.is_some_and(is_py_space)),
+                            prev_last: self.last,
+                        });
+                        self.last = Some('>');
+                    }
+                } else if Some(tag) == self.tags.calls_end {
+                    self.in_calls_wrapper = false;
+                    self.last = Some('>');
+                    self.fresh = true;
+                } else if tag == self.tags.tool_start {
+                    // an opener right after a backtick is code the model is writing about, not a call it makes
+                    if self.last == Some('`') {
+                        let st = self.state;
+                        self.emit_text(tag, st, &mut reasoning, &mut content);
+                    } else {
+                        self.buf.drain(..pos);
+                        pos = 0;
+                        let wrapped = self.in_calls_wrapper;
+                        self.in_calls_wrapper = false;
                         self.slots.push(Slot::default());
                         self.region = Some(Region {
                             state: self.state,
-                            text: TOOL_START.to_string(),
-                            at: TOOL_START.len(),
+                            text: tag.to_string(),
+                            at: tag.len(),
                             slot0: self.slots.len() - 1,
                             open: true,
+                            wrapped,
+                            wrapper_closed: false,
                             live: self.state == State::Content
                                 && !self.fence
                                 && (self.fresh || !self.last.is_some_and(is_py_space)),
@@ -391,9 +489,10 @@ impl GlmParser {
     /// call: prose the model wrote about one, or a call it left unfinished or named a non-tool in), or `Calls` (it was,
     /// decided only when the reply ends with it). A live call streams instead and gives `Done` at its closer.
     fn region_step(&mut self, reg: &mut Region, final_: bool, deltas: &mut Vec<ToolDelta>) -> Step {
+        let tags = self.tags;
         loop {
             if reg.open {
-                let closer = find_tag(&reg.text, reg.at, TOOL_END);
+                let closer = find_tag(&reg.text, reg.at, tags.tool_end, &tags);
                 let idx = self.slots.len() - 1;
                 if reg.live && self.slots[idx].args.is_none() {
                     self.go_live(idx, &reg.text[reg.at..closer.unwrap_or(reg.text.len())], closer.is_some(), deltas);
@@ -406,14 +505,14 @@ impl GlmParser {
                         return Step::Hold;
                     }
                     self.slots[idx].body = reg.text[reg.at..end].to_string();
-                    reg.at = closer.map_or(end, |c| c + TOOL_END.len());
+                    reg.at = closer.map_or(end, |c| c + tags.tool_end.len());
                     reg.open = false;
                     self.last = Some('>');
                     return Step::Done;
                 }
                 let think = {
-                    let a = find_tag(&reg.text, reg.at, THINK_START);
-                    let b = find_tag(&reg.text, reg.at, THINK_END);
+                    let a = find_tag(&reg.text, reg.at, tags.think_start, &tags);
+                    let b = find_tag(&reg.text, reg.at, tags.think_end, &tags);
                     match (a, b) {
                         (Some(a), Some(b)) => Some(a.min(b)),
                         (a, b) => a.or(b),
@@ -423,8 +522,9 @@ impl GlmParser {
                     (Some(c), Some(t)) if t < c => return Step::Text, // the reply moved on: never a call
                     (Some(c), _) => {
                         let body = reg.text[reg.at..c].to_string();
-                        reg.at = c + TOOL_END.len();
+                        reg.at = c + tags.tool_end.len();
                         reg.open = false;
+                        reg.live = false;
                         self.last = Some('>');
                         if !self.close_call(body) {
                             return Step::Text; // a name no tool of this request has: the text stays prose
@@ -436,23 +536,62 @@ impl GlmParser {
                 }
                 continue;
             }
-            // between calls only another call, or whitespace, may follow: anything else proves the run was prose
+            // between calls only another call, a wrapper closer/opener, or whitespace may follow: anything else proves the run was prose
             let scan = &reg.text[reg.at..];
             match earliest_nonspace(scan) {
-                None => return if final_ { Step::Calls } else { Step::Hold },
+                None => {
+                    return if final_ {
+                        if self.slots.len() > reg.slot0 { Step::Calls } else { Step::Text }
+                    } else {
+                        Step::Hold
+                    };
+                }
                 Some(n) => {
                     let rest = &scan[n..];
-                    if rest.starts_with(TOOL_START) {
+                    if reg.wrapped && !reg.wrapper_closed {
+                        if let Some(ce) = tags.calls_end {
+                            if rest.starts_with(ce) {
+                                if self.slots.len() > reg.slot0 {
+                                    reg.at += n + ce.len();
+                                    reg.wrapper_closed = true;
+                                    self.last = Some('>');
+                                    continue;
+                                }
+                                return Step::Text;
+                            }
+                            if !final_ && ce.starts_with(rest) {
+                                return Step::Hold;
+                            }
+                        }
+                    }
+                    if reg.wrapper_closed {
+                        if let Some(cs) = tags.calls_start {
+                            if rest.starts_with(cs) {
+                                if reg.text[..reg.at + n].ends_with('`') {
+                                    return Step::Text;
+                                }
+                                reg.at += n + cs.len();
+                                reg.wrapper_closed = false;
+                                self.last = Some('>');
+                                continue;
+                            }
+                            if !final_ && cs.starts_with(rest) {
+                                return Step::Hold;
+                            }
+                        }
+                        return Step::Text;
+                    }
+                    if rest.starts_with(tags.tool_start) {
                         if reg.text[..reg.at + n].ends_with('`') {
                             return Step::Text; // inline code again
                         }
                         self.slots.push(Slot::default());
-                        reg.at += n + TOOL_START.len();
+                        reg.at += n + tags.tool_start.len();
                         reg.open = true;
                         self.last = Some('>');
                         continue;
                     }
-                    if !final_ && TOOL_START.starts_with(rest) {
+                    if !final_ && tags.tool_start.starts_with(rest) {
                         return Step::Hold; // a partial opener: wait for the rest of it
                     }
                     return Step::Text;
@@ -465,7 +604,7 @@ impl GlmParser {
     /// call with no arguments), and whether that name is a tool this request offered.
     fn close_call(&mut self, body: String) -> bool {
         let idx = self.slots.len() - 1;
-        let name = match body.find(ARG_KEY) {
+        let name = match body.find(self.tags.arg_key) {
             Some(at) => py_strip(&body[..at]).to_string(),
             None => py_strip(&body).to_string(),
         };
@@ -480,12 +619,12 @@ impl GlmParser {
     /// Make a live run's open call live once its name is complete and names a tool: send the name and the arguments'
     /// opening brace. `body` is the call's text so far, `closed` whether it ends at the closer.
     fn go_live(&mut self, idx: usize, body: &str, closed: bool, deltas: &mut Vec<ToolDelta>) {
-        let Some(end) = body.find(ARG_KEY).or(closed.then_some(body.len())) else { return };
+        let Some(end) = body.find(self.tags.arg_key).or(closed.then_some(body.len())) else { return };
         let name = py_strip(&body[..end]);
         // only a declared name goes live: an undeclared one (`emit_undeclared`) is held, so prose after it still proves
         // the run was prose -- a client answering it with an unknown-tool error gains nothing from streaming it
-        if name.contains(THINK_START)
-            || name.contains(THINK_END)
+        if name.contains(self.tags.think_start)
+            || name.contains(self.tags.think_end)
             || !self.declared(name)
             || self.guard.iter().any(|g| g == name)
         {
@@ -506,15 +645,16 @@ impl GlmParser {
     /// `args_json` of the whole body, except that a repeated key is sent twice (JSON readers keep the last, as
     /// `args_json` does) and a value cut off by the end of the reply is closed rather than dropped.
     fn stream_args(&mut self, idx: usize, body: &str, done: bool, deltas: &mut Vec<ToolDelta>) {
+        let tags = self.tags;
         let mut st = self.slots[idx].args.take().unwrap_or_default();
         let mut out = Vec::new();
         loop {
             if let Some(v) = st.value.as_mut() {
                 let text = &body[v.start..];
-                let (end, closed) = match text.find(ARG_VALUE_END) {
+                let (end, closed) = match text.find(tags.arg_value_end) {
                     Some(e) => (e, true),
                     None if done => (text.len(), true),
-                    None => (text.len() - partial_tag(text, ARG_VALUE_END), false),
+                    None => (text.len() - partial_tag(text, tags.arg_value_end), false),
                 };
                 match &v.types {
                     None => {
@@ -530,14 +670,14 @@ impl GlmParser {
                 if !closed {
                     break;
                 }
-                st.at = (v.start + end + ARG_VALUE_END.len()).min(body.len());
+                st.at = (v.start + end + tags.arg_value_end.len()).min(body.len());
                 st.value = None;
             }
-            let Some(i) = body[st.at..].find(ARG_KEY) else { break };
-            let kstart = st.at + i + ARG_KEY.len();
-            match value_start(body, kstart, done) {
+            let Some(i) = body[st.at..].find(tags.arg_key) else { break };
+            let kstart = st.at + i + tags.arg_key.len();
+            match value_start(body, kstart, done, &tags) {
                 Err(()) => break,
-                Ok(None) => st.at = kstart - ARG_KEY.len() + 1,
+                Ok(None) => st.at = kstart - tags.arg_key.len() + 1,
                 Ok(Some((kend, vstart))) => {
                     if st.keys > 0 {
                         out.extend_from_slice(b", ");
@@ -588,12 +728,13 @@ impl GlmParser {
 
     /// The deltas for a run's calls, one each: nothing about them was streamed while the run was pending.
     fn emit_calls(&mut self, slot0: usize, deltas: &mut Vec<ToolDelta>) {
+        let tags = self.tags;
         for i in slot0..self.slots.len() {
             if !self.slots[i].valid {
                 continue;
             }
             let name = self.slots[i].name.clone().unwrap_or_default();
-            let args = self.args_json(&name, &pairs(&self.slots[i].body));
+            let args = self.args_json(&name, &pairs(&self.slots[i].body, &tags));
             let id = self.slots[i].id.clone().unwrap_or_else(tool_call_id);
             self.slots[i].id = Some(id.clone());
             self.slots[i].streamed = args.clone();
@@ -606,15 +747,16 @@ impl GlmParser {
         // A think tag separates the next opener from any preceding backtick in the raw reply.
         self.last = Some('>');
         self.fresh = true;
+        self.in_calls_wrapper = false;
         match self.state {
             State::Reasoning => {
-                if tag == THINK_END {
+                if tag == self.tags.think_end {
                     self.state = State::Content;
                     self.reasoning_ended = true;
                 }
             }
             State::Content => {
-                if tag == THINK_START {
+                if tag == self.tags.think_start {
                     self.state = State::Reasoning;
                 }
             }
@@ -695,13 +837,14 @@ impl GlmParser {
     /// On a fresh parser: the whole output at once.
     pub fn parse_full(&mut self, text: &str) -> FullParse {
         let (r, c, _) = self.feed(text, true);
+        let tags = self.tags;
         let mut calls = Vec::new();
         for s in &self.slots {
             if let (true, Some(name)) = (s.valid, s.name.as_deref().filter(|n| !n.is_empty())) {
                 let id = s.id.clone().unwrap_or_else(tool_call_id);
                 let args = match s.args {
                     Some(_) => s.streamed.clone(),
-                    None => self.args_json(name, &pairs(&s.body)),
+                    None => self.args_json(name, &pairs(&s.body, &tags)),
                 };
                 calls.push((id, name.to_string(), args));
             }
@@ -720,11 +863,11 @@ impl GlmParser {
 ///
 /// The format has no escape, so an argument value may hold the tag as text; that text is part of the value and does not
 /// end the call (or the reply's reasoning). `from` and the result are byte indices into `text`.
-fn find_tag(text: &str, from: usize, tag: &str) -> Option<usize> {
+fn find_tag(text: &str, from: usize, tag: &str, tags: &Tags) -> Option<usize> {
     let mut at = from;
     while let Some(i) = text[at..].find(tag) {
         let abs = at + i;
-        if !inside_value(&text[..abs]) {
+        if !inside_value(&text[..abs], tags) {
             return Some(abs);
         }
         at = abs + tag.len();
@@ -741,16 +884,17 @@ fn partial_tag(text: &str, tag: &str) -> usize {
 /// For a key whose text starts at `kstart`: where the key ends and its value starts, by `pairs`' rule (the first
 /// `</arg_key>` followed by whitespace and `<arg_value>`). `Ok(None)` if no value follows the key, `Err` while more
 /// text could still decide it.
-fn value_start(body: &str, kstart: usize, done: bool) -> Result<Option<(usize, usize)>, ()> {
-    const K1: &str = "</arg_key>";
+fn value_start(body: &str, kstart: usize, done: bool, tags: &Tags) -> Result<Option<(usize, usize)>, ()> {
+    let k1 = tags.arg_key_end;
+    let v0 = tags.arg_value;
     let mut search = kstart;
-    while let Some(j) = body[search..].find(K1) {
+    while let Some(j) = body[search..].find(k1) {
         let kend = search + j;
-        let rest = body[kend + K1.len()..].trim_start_matches(is_py_space);
-        if rest.starts_with(ARG_VALUE) {
-            return Ok(Some((kend, body.len() - rest.len() + ARG_VALUE.len())));
+        let rest = body[kend + k1.len()..].trim_start_matches(is_py_space);
+        if rest.starts_with(v0) {
+            return Ok(Some((kend, body.len() - rest.len() + v0.len())));
         }
-        if !done && ARG_VALUE.starts_with(rest) {
+        if !done && v0.starts_with(rest) {
             return Err(());
         }
         search = kend + 1;
@@ -763,8 +907,8 @@ fn value_start(body: &str, kstart: usize, done: bool) -> Result<Option<(usize, u
 }
 
 /// Whether `before` ends inside an `<arg_value>` that no `</arg_value>` has closed yet.
-fn inside_value(before: &str) -> bool {
-    match (before.rfind(ARG_VALUE), before.rfind(ARG_VALUE_END)) {
+fn inside_value(before: &str, tags: &Tags) -> bool {
+    match (before.rfind(tags.arg_value), before.rfind(tags.arg_value_end)) {
         (Some(v), Some(e)) => v > e,
         (Some(_), None) => true,
         (None, _) => false,
@@ -811,28 +955,25 @@ fn coalesce(deltas: Vec<ToolDelta>) -> Vec<ToolDelta> {
 }
 
 /// `re.finditer(r'<arg_key>(.*?)</arg_key>\s*<arg_value>(.*?)</arg_value>', body, re.DOTALL)` -> (key.strip(), value)
-fn pairs(body: &str) -> Vec<(String, String)> {
-    const K0: &str = "<arg_key>";
-    const K1: &str = "</arg_key>";
-    const V0: &str = "<arg_value>";
-    const V1: &str = "</arg_value>";
+fn pairs(body: &str, tags: &Tags) -> Vec<(String, String)> {
+    let (k0, k1, v0, v1) = (tags.arg_key, tags.arg_key_end, tags.arg_value, tags.arg_value_end);
     let mut out = Vec::new();
     let mut at = 0;
-    while let Some(i) = body[at..].find(K0) {
+    while let Some(i) = body[at..].find(k0) {
         let start = at + i;
-        let kstart = start + K0.len();
+        let kstart = start + k0.len();
         let mut found = None;
         // the lazy key group backtracks over every later </arg_key> until \s*<arg_value>...</arg_value> follows
         let mut search = kstart;
-        while let Some(j) = body[search..].find(K1) {
+        while let Some(j) = body[search..].find(k1) {
             let kend = search + j;
-            let after = &body[kend + K1.len()..];
+            let after = &body[kend + k1.len()..];
             let ws = after.len() - after.trim_start_matches(is_py_space).len();
-            let vstart = kend + K1.len() + ws;
-            if body[vstart..].starts_with(V0) {
-                if let Some(e) = body[vstart + V0.len()..].find(V1) {
-                    let vend = vstart + V0.len() + e;
-                    found = Some((kend, vstart + V0.len(), vend));
+            let vstart = kend + k1.len() + ws;
+            if body[vstart..].starts_with(v0) {
+                if let Some(e) = body[vstart + v0.len()..].find(v1) {
+                    let vend = vstart + v0.len() + e;
+                    found = Some((kend, vstart + v0.len(), vend));
                     break;
                 }
             }
@@ -841,7 +982,7 @@ fn pairs(body: &str) -> Vec<(String, String)> {
         match found {
             Some((kend, vs, ve)) => {
                 out.push((py_strip(&body[kstart..kend]).to_string(), body[vs..ve].to_string()));
-                at = ve + V1.len();
+                at = ve + v1.len();
             }
             None => at = start + 1,
         }
@@ -1185,9 +1326,9 @@ mod tests {
 
     #[test]
     fn arg_regex_backtracks_like_python() {
-        let p = pairs("<arg_key>a</arg_key>x</arg_key> <arg_value>1</arg_value>");
+        let p = pairs("<arg_key>a</arg_key>x</arg_key> <arg_value>1</arg_value>", &GLM_TAGS);
         assert_eq!(p, vec![("a</arg_key>x".to_string(), "1".to_string())]);
-        assert!(pairs("<arg_key>a</arg_key><arg_value>1").is_empty());
+        assert!(pairs("<arg_key>a</arg_key><arg_value>1", &GLM_TAGS).is_empty());
     }
     /// Feed `text` in `chunk`-sized pieces and accumulate what a client would (ids differ per run, so compare names and
     /// arguments, as `stream_equals_full` does).
@@ -1618,5 +1759,196 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn hy4_full(text: &str) -> FullParse {
+        GlmParser::new(Some(&tools()), &json!("auto"), true).with_hy4_tags().parse_full(text)
+    }
+
+    fn hy4_streamed(text: &str, chunk: usize) -> FullParse {
+        let mut p = GlmParser::new(Some(&tools()), &json!("auto"), true).with_hy4_tags();
+        let (mut reasoning, mut content) = (String::new(), String::new());
+        let mut calls: Vec<(String, String, String)> = Vec::new();
+        let chars: Vec<char> = text.chars().collect();
+        for (i, ch) in chars.chunks(chunk).enumerate() {
+            let s: String = ch.iter().collect();
+            if let Some(d) = p.delta(&s, (i + 1) * chunk >= chars.len()) {
+                if let Some(r) = d.reasoning {
+                    reasoning.push_str(&r);
+                }
+                if let Some(c) = d.content {
+                    content.push_str(&c);
+                }
+                for td in d.tool_calls {
+                    while calls.len() <= td.index {
+                        calls.push((String::new(), String::new(), String::new()));
+                    }
+                    if let Some(id) = td.id {
+                        calls[td.index].0 = id;
+                    }
+                    if let Some(name) = td.name {
+                        calls[td.index].1 = name;
+                    }
+                    if let Some(args) = td.arguments {
+                        calls[td.index].2.push_str(&args);
+                    }
+                }
+            }
+        }
+        FullParse {
+            reasoning: (!reasoning.is_empty()).then_some(reasoning),
+            content: (!content.is_empty()).then_some(content),
+            calls: calls.into_iter().filter(|c| !c.1.is_empty()).collect(),
+        }
+    }
+
+    #[test]
+    fn hy4_reasoning_and_wrapped_tool_calls_full_and_streamed() {
+        // Exact repro shapes from live Hy4-flash output: single call with coercion, parallel calls after prose,
+        // zero-arg call, whitespace around wrapper, and bare unwrapped call.
+        let single = "We need to call get_weather.</think:opensource>\
+            <tool_calls:opensource><tool_call:opensource>get_weather\
+            <arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Paris</arg_value:opensource>\
+            <arg_key:opensource>days</arg_key:opensource><arg_value:opensource>3</arg_value:opensource>\
+            <arg_key:opensource>metric</arg_key:opensource><arg_value:opensource>true</arg_value:opensource>\
+            </tool_call:opensource></tool_calls:opensource>";
+        let r = hy4_full(single);
+        assert_eq!(r.reasoning.as_deref(), Some("We need to call get_weather."));
+        assert_eq!(r.content, None);
+        assert_eq!(r.calls.len(), 1);
+        assert_eq!(r.calls[0].1, "get_weather");
+        assert_eq!(r.calls[0].2, r#"{"city": "Paris", "days": 3, "metric": true}"#);
+
+        let multi = "</think:opensource>I'll check both.<tool_calls:opensource>\
+            <tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Paris</arg_value:opensource></tool_call:opensource>\
+            <tool_call:opensource>get_current_date</tool_call:opensource></tool_calls:opensource>";
+        let rm = hy4_full(multi);
+        assert_eq!(rm.reasoning, None);
+        assert_eq!(rm.content.as_deref(), Some("I'll check both."));
+        assert_eq!(rm.calls.len(), 2);
+        assert_eq!((rm.calls[0].1.as_str(), rm.calls[0].2.as_str()), ("get_weather", r#"{"city": "Paris"}"#));
+        assert_eq!((rm.calls[1].1.as_str(), rm.calls[1].2.as_str()), ("get_current_date", "{}"));
+
+        // Closer inside an argument value must stay part of the argument value.
+        let nested = "</think:opensource><tool_calls:opensource><tool_call:opensource>get_weather\
+            <arg_key:opensource>city</arg_key:opensource>\
+            <arg_value:opensource>a </tool_call:opensource></tool_calls:opensource> b</arg_value:opensource>\
+            </tool_call:opensource></tool_calls:opensource>";
+        let rn = hy4_full(nested);
+        assert_eq!(rn.content, None);
+        assert_eq!(rn.calls.len(), 1);
+        assert_eq!(rn.calls[0].2, r#"{"city": "a </tool_call:opensource></tool_calls:opensource> b"}"#);
+
+        // Prose, reasoning, code fence, inline code, and empty wrapper stay verbatim text.
+        let fenced = "</think:opensource>Example:\n```\n<tool_calls:opensource><tool_call:opensource>get_current_date</tool_call:opensource></tool_calls:opensource>\n```\n";
+        let rf = hy4_full(fenced);
+        assert!(rf.calls.is_empty());
+        assert!(rf.content.as_deref().unwrap().contains("<tool_calls:opensource>"));
+        assert!(rf.content.as_deref().unwrap().contains("</tool_calls:opensource>"));
+
+        let in_reasoning = "Consider <tool_calls:opensource><tool_call:opensource>get_current_date</tool_call:opensource></tool_calls:opensource> first.</think:opensource>No call needed.";
+        let rr = hy4_full(in_reasoning);
+        assert!(rr.calls.is_empty());
+        assert_eq!(rr.reasoning.as_deref(), Some("Consider <tool_calls:opensource><tool_call:opensource>get_current_date</tool_call:opensource></tool_calls:opensource> first."));
+        assert_eq!(rr.content.as_deref(), Some("No call needed."));
+
+        let empty_wrap = "</think:opensource><tool_calls:opensource></tool_calls:opensource>";
+        let re = hy4_full(empty_wrap);
+        assert!(re.calls.is_empty());
+        assert_eq!(re.content.as_deref(), Some("<tool_calls:opensource></tool_calls:opensource>"));
+
+        // Truncated live call is closed cleanly without leaking tags.
+        let cut = "</think:opensource><tool_calls:opensource><tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Par";
+        let rc = hy4_full(cut);
+        assert_eq!(rc.content, None);
+        assert_eq!(rc.calls.len(), 1);
+        assert_eq!(rc.calls[0].2, r#"{"city": "Par"}"#);
+
+        // Held call after newline (whitespace before `<tool_calls:opensource>`): decided at EOF.
+        let after_nl = "plan</think:opensource>Here:\n<tool_calls:opensource>\n<tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Lyon</arg_value:opensource></tool_call:opensource>\n</tool_calls:opensource>";
+        let rnl = hy4_full(after_nl);
+        assert_eq!(rnl.reasoning.as_deref(), Some("plan"));
+        assert_eq!(rnl.content.as_deref(), Some("Here:"));
+        assert_eq!(rnl.calls.len(), 1);
+        assert_eq!(rnl.calls[0].2, r#"{"city": "Lyon"}"#);
+
+        // Bare call without `<tool_calls:opensource>` wrapper also works.
+        let bare = "</think:opensource><tool_call:opensource>get_current_date</tool_call:opensource>";
+        let rb = hy4_full(bare);
+        assert_eq!(rb.content, None);
+        assert_eq!(rb.calls.len(), 1);
+        assert_eq!((rb.calls[0].1.as_str(), rb.calls[0].2.as_str()), ("get_current_date", "{}"));
+
+        // Every case streams identically to full parse at every chunk size.
+        let cases = [
+            single,
+            multi,
+            nested,
+            fenced,
+            in_reasoning,
+            empty_wrap,
+            cut,
+            after_nl,
+            bare,
+            "</think:opensource>Use `<tool_calls:opensource><tool_call:opensource>get_current_date</tool_call:opensource></tool_calls:opensource>` here.",
+            "</think:opensource>Call <tool_calls:opensource><tool_call:opensource>get_current_date</tool_call:opensource></tool_calls:opensource> then continue.",
+            "hmm</think:opensource>\n<tool_calls:opensource><tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Paris</arg_value:opensource></tool_call:opensource><tool_call:opensource>get_current_date</tool_call:opensource></tool_calls:opensource>",
+        ];
+        let strip = |c: Option<String>| c.map(|c| py_strip(&c).to_string()).filter(|c| !c.is_empty());
+        for text in cases {
+            let f = hy4_full(text);
+            for chunk in [1usize, 2, 3, 5, 11, 17] {
+                let s = hy4_streamed(text, chunk);
+                assert_eq!(
+                    (
+                        s.reasoning,
+                        strip(s.content),
+                        s.calls.iter().map(|c| (c.1.clone(), c.2.clone())).collect::<Vec<_>>()
+                    ),
+                    (
+                        f.reasoning.clone(),
+                        strip(f.content.clone()),
+                        f.calls.iter().map(|c| (c.1.clone(), c.2.clone())).collect()
+                    ),
+                    "hy4 chunk {chunk} of {text:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hy4_no_tools_and_undeclared_and_guard_pending() {
+        // Without tools (or tool_choice=none), think tags still split but tool tags stay literal text.
+        let raw = "thought</think:opensource><tool_calls:opensource><tool_call:opensource>get_weather</tool_call:opensource></tool_calls:opensource>";
+        let no_tools = GlmParser::new(None, &json!("auto"), true).with_hy4_tags().parse_full(raw);
+        assert_eq!(no_tools.reasoning.as_deref(), Some("thought"));
+        assert_eq!(no_tools.content.as_deref(), Some("<tool_calls:opensource><tool_call:opensource>get_weather</tool_call:opensource></tool_calls:opensource>"));
+        assert!(no_tools.calls.is_empty());
+
+        let tc_none = GlmParser::new(Some(&tools()), &json!("none"), true).with_hy4_tags().parse_full(raw);
+        assert!(tc_none.calls.is_empty());
+        assert_eq!(tc_none.content.as_deref(), no_tools.content.as_deref());
+
+        // Undeclared tool call: emitted when emit_undeclared(true), kept as prose when false.
+        let unk = "</think:opensource><tool_calls:opensource><tool_call:opensource>custom_fn<arg_key:opensource>k</arg_key:opensource><arg_value:opensource>v</arg_value:opensource></tool_call:opensource></tool_calls:opensource>";
+        let emitted = GlmParser::new(Some(&tools()), &json!("auto"), true).with_hy4_tags().emit_undeclared(true).parse_full(unk);
+        assert_eq!(emitted.content, None);
+        assert_eq!(emitted.calls.len(), 1);
+        assert_eq!((emitted.calls[0].1.as_str(), emitted.calls[0].2.as_str()), ("custom_fn", r#"{"k": "v"}"#));
+        let kept = GlmParser::new(Some(&tools()), &json!("auto"), true).with_hy4_tags().emit_undeclared(false).parse_full(unk);
+        assert!(kept.calls.is_empty());
+        assert_eq!(kept.content.as_deref(), Some("<tool_calls:opensource><tool_call:opensource>custom_fn<arg_key:opensource>k</arg_key:opensource><arg_value:opensource>v</arg_value:opensource></tool_call:opensource></tool_calls:opensource>"));
+
+        // Guard holds a guarded call until EOF so pending_calls sees it and drop_pending reverts cleanly.
+        let guarded_reply = "ok</think:opensource><tool_calls:opensource><tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Paris</arg_value:opensource></tool_call:opensource></tool_calls:opensource>";
+        let mut p = GlmParser::new(Some(&tools()), &json!("auto"), true).with_hy4_tags().guard_names(vec!["get_weather".into()]);
+        let d = p.delta(guarded_reply, false);
+        assert!(d.as_ref().is_none_or(|d| d.tool_calls.is_empty()));
+        assert_eq!(p.pending_calls(), Some(vec![("get_weather".into(), r#"{"city": "Paris"}"#.into())]));
+        p.drop_pending();
+        assert_eq!(p.pending_calls(), None);
+        let after = p.delta("Fallback answer.", true).unwrap();
+        assert_eq!(after.content.as_deref(), Some("Fallback answer."));
+        assert!(after.tool_calls.is_empty());
     }
 }
