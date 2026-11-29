@@ -460,7 +460,13 @@ impl Generation {
             return Ok(());
         }
         self.end_run().await?;
-        self.start_continuation(self.params.gen.clone())?;
+        // The budget close already appended `</think>` to the continuation's prompt, so any grammar waiting on
+        // `after_token` must constrain from token 0 of the continuation rather than waiting for a second `</think>`.
+        let mut p = self.params.gen.clone();
+        if let Some(g) = p.grammar.as_mut() {
+            g.after_token = None;
+        }
+        self.start_continuation(p)?;
         if !self.keep_reply {
             self.reply.clear(); // a budget cuts once, and only `resample` needs the reply again
             self.offsets.clear();
@@ -970,6 +976,25 @@ mod tests {
             assert_eq!(g["steering_profile"], "example");
             assert_eq!((g["steering_scale"].as_f64().unwrap() as f32).to_bits(), 0x3f8ccccd);
         }
+    }
+
+    #[tokio::test]
+    async fn grammar_after_token_clears_on_thinking_budget_continuation() {
+        let fake = fake_engine(endless_thinking).await;
+        let mut p = params(50, 0);
+        p.gen.grammar = Some(wire::GrammarReq {
+            kind: "json_schema",
+            schema: Some(r#"{"type":"object"}"#.into()),
+            strict: true,
+            after_token: Some(END),
+        });
+        run(&fake, p, 5, true).await;
+        let gens = fake.gens.lock().unwrap();
+        assert_eq!(gens.len(), 2);
+        assert_eq!(gens[0]["grammar"]["after_token"], json!(END));
+        // The continuation prompt already carries `</think>`, so the grammar must arm immediately.
+        assert!(gens[1]["grammar"].get("after_token").is_none() || gens[1]["grammar"]["after_token"].is_null());
+        assert_eq!(gens[1]["grammar"]["kind"], json!("json_schema"));
     }
 
     #[tokio::test]
