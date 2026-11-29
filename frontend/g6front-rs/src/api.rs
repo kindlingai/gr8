@@ -2982,7 +2982,7 @@ async fn tokenize(st: &'static State, req: Request<Incoming>) -> Response<HttpBo
                     && st.dialect == Dialect::Glm
                     && !images.is_empty()
                     && image_model(st) == crate::vision::Model::Glm53v
-                    && !truthy(Some(&cfm))
+                    && !cfm_on
                 {
                     text = dialect::glm_thinking_off(text, agp_on);
                 }
