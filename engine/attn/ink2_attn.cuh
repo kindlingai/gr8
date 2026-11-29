@@ -36,10 +36,6 @@
 
 namespace ink2
 {
-// Keys a query at position p reads: lo .. p.
-INK2_HD int attn_lo(bool global, int window, int p) { return global || p < window ? 0 : p - (window - 1); }
-// CTAs (spans of ATTN_SPAN keys) of a query at position p.
-INK2_HD int attn_splits(bool global, int window, int p) { return (p - attn_lo(global, window, p) + ATTN_SPAN) / ATTN_SPAN; }
 INK2_HD float attn_tau(int p, int base)
 {
     return add_rn(1.0f, mul_rn(0.1f, logf(fmaxf(1.0f, div_rn(static_cast<float>(p + 1), static_cast<float>(base))))));
@@ -62,9 +58,45 @@ INK2_HD uint16_t attn_out(float acc, float den, uint16_t gate) { return bf16(mul
 #ifdef __CUDACC__
 constexpr int ACT = 128;   // threads of an attention CTA
 
-// ---------------------------------------------------------------------------------------------- K / V head norms
-// CTA = (row, K / V head). kv_new [M][2][nk]. pages != nullptr: also into the row's page.
-__global__ void __launch_bounds__(ACT) k_ink2_kv_prep(const uint16_t* kc, const uint16_t* vc, uint16_t* kv_new, uint16_t* pages, const int* page_table, int max_pps, Rows rw, int nkv, int hd)
+// ---------------------------------------------------------------------------------------------- K / V head norms + global KV quantization
+__device__ __forceinline__ float2 attn_e4m3x2_to_f2(uint32_t b2)
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    uint32_t h2;
+    const uint16_t u16 = static_cast<uint16_t>(b2 & 0xffffu);
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"(u16));
+    return __half22float2(*reinterpret_cast<const __half2*>(&h2));
+#else
+    const __half_raw h0 = __nv_cvt_fp8_to_halfraw(static_cast<uint8_t>(b2 & 0xffu), __NV_E4M3);
+    const __half_raw h1 = __nv_cvt_fp8_to_halfraw(static_cast<uint8_t>((b2 >> 8) & 0xffu), __NV_E4M3);
+    return make_float2(__half2float(__half(h0)), __half2float(__half(h1)));
+#endif
+}
+
+__device__ __forceinline__ void attn_ldsm_x4(const void* p, uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3)
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint32_t a = static_cast<uint32_t>(__cvta_generic_to_shared(p));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(a));
+#else
+    (void)p; r0 = r1 = r2 = r3 = 0u;
+#endif
+}
+
+__device__ __forceinline__ void attn_ldsm_x4_trans(const void* p, uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3)
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint32_t a = static_cast<uint32_t>(__cvta_generic_to_shared(p));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(a));
+#else
+    (void)p; r0 = r1 = r2 = r3 = 0u;
+#endif
+}
+
+// CTA = (row, K / V head). kv_new [M][2][nk]. pages != nullptr: also into the row's page in format kv_fmt.
+__global__ void __launch_bounds__(ACT) k_ink2_kv_prep(const uint16_t* kc, const uint16_t* vc, uint16_t* kv_new, uint16_t* pages, const int* page_table, int max_pps, Rows rw, int nkv, int hd, int kv_fmt)
 {
     __shared__ float sm[ACT * 2];
     const int t = threadIdx.x, m = blockIdx.x / nkv, h = blockIdx.x % nkv, nk = nkv * hd;
@@ -72,18 +104,140 @@ __global__ void __launch_bounds__(ACT) k_ink2_kv_prep(const uint16_t* kc, const 
     const float k = t < hd ? bf(kc[o]) : 0.0f, v = t < hd ? bf(vc[o]) : 0.0f;
     float ss[2] = {mul_rn(k, k), mul_rn(v, v)};
     blk_sum_v<2>(ss, 2, sm, ACT);
-    if (t >= hd) return;
-    const uint16_t kcell = bf16(mul_rn(k, l2_clip(ss[0], hd)));
-    const uint16_t vcell = bf16(mul_rn(v, rsq(add_rn(div_rn(ss[1], static_cast<float>(hd)), RMS_EPS))));
-    uint16_t* dst = kv_new + static_cast<size_t>(m) * 2 * nk + h * hd + t;
-    dst[0] = kcell;
-    dst[nk] = vcell;
+    const float kn = t < hd ? rbf(mul_rn(k, l2_clip(ss[0], hd))) : 0.0f;
+    const float vn = t < hd ? rbf(mul_rn(v, rsq(add_rn(div_rn(ss[1], static_cast<float>(hd)), RMS_EPS)))) : 0.0f;
+    const uint16_t kcell = bf16(kn);
+    const uint16_t vcell = bf16(vn);
+    if (t < hd)
+    {
+        uint16_t* dst = kv_new + static_cast<size_t>(m) * 2 * nk + h * hd + t;
+        dst[0] = kcell;
+        dst[nk] = vcell;
+    }
     if (pages == nullptr) return;
     const int p = rw.pos[m];
+    const int tok = p % KV_PAGE_TOKENS;
     const size_t pg = static_cast<size_t>(page_table[static_cast<size_t>(rw.slot[m]) * max_pps + p / KV_PAGE_TOKENS]);
-    uint16_t* pd = pages + (pg * 2 * KV_PAGE_TOKENS + p % KV_PAGE_TOKENS) * nk + h * hd + t;
-    pd[0] = kcell;
-    pd[static_cast<size_t>(KV_PAGE_TOKENS) * nk] = vcell;
+
+    if (kv_fmt == KV_BF16)
+    {
+        if (t >= hd) return;
+        uint16_t* pd = pages + (pg * 2 * KV_PAGE_TOKENS + tok) * nk + h * hd + t;
+        pd[0] = kcell;
+        pd[static_cast<size_t>(KV_PAGE_TOKENS) * nk] = vcell;
+        return;
+    }
+
+    uint8_t* pbase = reinterpret_cast<uint8_t*>(pages) + pg * kv_page_bytes(kv_fmt, nk, hd);
+    const int lane = t & 31;
+
+    if (kv_fmt == KV_FP8)
+    {
+        // Per-head FP8 E4M3 + f16 scale across all hd threads
+        float ak = t < hd ? fabsf(kn) : 0.0f;
+        float av = t < hd ? fabsf(vn) : 0.0f;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+        {
+            ak = fmaxf(ak, __shfl_xor_sync(0xffffffffu, ak, off));
+            av = fmaxf(av, __shfl_xor_sync(0xffffffffu, av, off));
+        }
+        const int warp = t >> 5;
+        if (lane == 0) { sm[warp] = ak; sm[4 + warp] = av; }
+        __syncthreads();
+        if (t >= hd) return;
+        ak = fmaxf(fmaxf(sm[0], sm[1]), fmaxf(sm[2], sm[3]));
+        av = fmaxf(fmaxf(sm[4], sm[5]), fmaxf(sm[6], sm[7]));
+        const __half sk_h = __float2half_rn(ak * (1.0f / 448.0f));
+        const __half sv_h = __float2half_rn(av * (1.0f / 448.0f));
+        const float sk = __half2float(sk_h), sv = __half2float(sv_h);
+        const float ik = (sk > 0.0f) ? (1.0f / sk) : 0.0f;
+        const float iv = (sv > 0.0f) ? (1.0f / sv) : 0.0f;
+        const size_t k_off = static_cast<size_t>(tok) * nk + h * hd + t;
+        const size_t v_off = static_cast<size_t>(KV_PAGE_TOKENS + tok) * nk + h * hd + t;
+        pbase[k_off] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(kn * ik, __NV_SATFINITE, __NV_E4M3));
+        pbase[v_off] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(vn * iv, __NV_SATFINITE, __NV_E4M3));
+        if (t == 0)
+        {
+            __half* sc = reinterpret_cast<__half*>(pbase + static_cast<size_t>(2 * KV_PAGE_TOKENS) * nk);
+            sc[static_cast<size_t>(tok) * nkv + h] = sk_h;
+            sc[static_cast<size_t>(KV_PAGE_TOKENS + tok) * nkv + h] = sv_h;
+        }
+        return;
+    }
+
+    if (t >= hd) return;
+    const size_t data_bytes = static_cast<size_t>(2 * KV_PAGE_TOKENS) * (nk >> 1);
+    const size_t k_boff = static_cast<size_t>(tok) * (nk >> 1) + ((h * hd + t) >> 1);
+    const size_t v_boff = static_cast<size_t>(KV_PAGE_TOKENS + tok) * (nk >> 1) + ((h * hd + t) >> 1);
+    const size_t k_soff = static_cast<size_t>(tok) * (nk >> 5) + ((h * hd + t) >> 5);
+    const size_t v_soff = static_cast<size_t>(KV_PAGE_TOKENS + tok) * (nk >> 5) + ((h * hd + t) >> 5);
+
+    if (kv_fmt == KV_INT4)
+    {
+        // Symmetric Group-32 INT4: q in [-7..7] stored as q + 8 in [1..15]
+        float ak = fabsf(kn), av = fabsf(vn);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+        {
+            ak = fmaxf(ak, __shfl_xor_sync(0xffffffffu, ak, off));
+            av = fmaxf(av, __shfl_xor_sync(0xffffffffu, av, off));
+        }
+        const __half sk_h = __float2half_rn(ak * (1.0f / 7.0f));
+        const __half sv_h = __float2half_rn(av * (1.0f / 7.0f));
+        const float sk = __half2float(sk_h), sv = __half2float(sv_h);
+        const float ik = (sk > 0.0f) ? (1.0f / sk) : 0.0f;
+        const float iv = (sv > 0.0f) ? (1.0f / sv) : 0.0f;
+        const int qk = __float2int_rn(fminf(7.0f, fmaxf(-7.0f, kn * ik))) + 8;
+        const int qv = __float2int_rn(fminf(7.0f, fmaxf(-7.0f, vn * iv))) + 8;
+        const int qk_hi = __shfl_down_sync(0xffffffffu, qk, 1);
+        const int qv_hi = __shfl_down_sync(0xffffffffu, qv, 1);
+        if ((lane & 1) == 0)
+        {
+            pbase[k_boff] = static_cast<uint8_t>((qk & 0xf) | ((qk_hi & 0xf) << 4));
+            pbase[v_boff] = static_cast<uint8_t>((qv & 0xf) | ((qv_hi & 0xf) << 4));
+        }
+        if (lane == 0)
+        {
+            __half* sc = reinterpret_cast<__half*>(pbase + data_bytes);
+            sc[k_soff] = sk_h;
+            sc[v_soff] = sv_h;
+        }
+        return;
+    }
+
+    // KV_INT4A: Asymmetric Group-32 INT4: q in [0..15] + f16x2 {sc, min}
+    float mnk = kn, mxk = kn, mnv = vn, mxv = vn;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+    {
+        mnk = fminf(mnk, __shfl_xor_sync(0xffffffffu, mnk, off));
+        mxk = fmaxf(mxk, __shfl_xor_sync(0xffffffffu, mxk, off));
+        mnv = fminf(mnv, __shfl_xor_sync(0xffffffffu, mnv, off));
+        mxv = fmaxf(mxv, __shfl_xor_sync(0xffffffffu, mxv, off));
+    }
+    const __half mnk_h = __float2half_rn(mnk), mnv_h = __float2half_rn(mnv);
+    const float mnk_v = __half2float(mnk_h), mnv_v = __half2float(mnv_h);
+    const __half sck_h = __float2half_rn(fmaxf(0.0f, mxk - mnk_v) * (1.0f / 15.0f));
+    const __half scv_h = __float2half_rn(fmaxf(0.0f, mxv - mnv_v) * (1.0f / 15.0f));
+    const float sck = __half2float(sck_h), scv = __half2float(scv_h);
+    const float ik = (sck > 0.0f) ? (1.0f / sck) : 0.0f;
+    const float iv = (scv > 0.0f) ? (1.0f / scv) : 0.0f;
+    const int qk = __float2int_rn(fminf(15.0f, fmaxf(0.0f, (kn - mnk_v) * ik)));
+    const int qv = __float2int_rn(fminf(15.0f, fmaxf(0.0f, (vn - mnv_v) * iv)));
+    const int qk_hi = __shfl_down_sync(0xffffffffu, qk, 1);
+    const int qv_hi = __shfl_down_sync(0xffffffffu, qv, 1);
+    if ((lane & 1) == 0)
+    {
+        pbase[k_boff] = static_cast<uint8_t>((qk & 0xf) | ((qk_hi & 0xf) << 4));
+        pbase[v_boff] = static_cast<uint8_t>((qv & 0xf) | ((qv_hi & 0xf) << 4));
+    }
+    if (lane == 0)
+    {
+        __half2* sc = reinterpret_cast<__half2*>(pbase + data_bytes);
+        sc[k_soff] = __halves2half2(sck_h, mnk_h);
+        sc[v_soff] = __halves2half2(scv_h, mnv_h);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------- the core
@@ -98,7 +252,141 @@ struct AttnCoreArgs
     float* part;       // [rows of the launch][nh_q][smax][hd + 2] = maximum, sum of exp, sum of exp * V
     int m0, rows;      // first row and row count of the launch
     int nh_q, q0, gqa, kv0, nk, hd, rel_dim, rel_win, window, base, global, max_pps, smax;
+    int kv_fmt = KV_BF16;        // 0=BF16, 1=FP8, 2=INT4, 3=INT4A (global pages only)
+    int span = ATTN_SPAN;        // keys per split (default ATTN_SPAN=256; 2048 at 1M context)
+    size_t page_bytes = 0;       // kv_page_bytes(kv_fmt, nk, hd); 0 computes from (kv_fmt, nk, hd)
 };
+
+__device__ __forceinline__ int attn_eff_span(const AttnCoreArgs& a) { return a.span > 0 ? a.span : ATTN_SPAN; }
+__device__ __forceinline__ size_t attn_eff_page_bytes(const AttnCoreArgs& a)
+{
+    return a.page_bytes ? a.page_bytes : kv_page_bytes(a.kv_fmt, a.nk, a.hd);
+}
+
+// Dequant 8 consecutive elements (c multiple of 8) from a global page `pg` into uint4 of 8 BF16s.
+__device__ __forceinline__ uint4 attn_load_kv8_global(const AttnCoreArgs& a, size_t pg, int tok, int lkv, int is_v, int c)
+{
+    const size_t nk = static_cast<size_t>(a.nk);
+    const uint8_t* pbase = reinterpret_cast<const uint8_t*>(a.pages) + pg * attn_eff_page_bytes(a);
+    const int t_idx = is_v * KV_PAGE_TOKENS + tok;
+    const int col = lkv * a.hd + c;
+    if (a.kv_fmt == KV_BF16)
+    {
+        return __ldg(reinterpret_cast<const uint4*>(pbase + (static_cast<size_t>(t_idx) * nk + col) * 2));
+    }
+    if (a.kv_fmt == KV_FP8)
+    {
+        const uint2 q8 = __ldg(reinterpret_cast<const uint2*>(pbase + static_cast<size_t>(t_idx) * nk + col));
+        const int nkv = a.nk / a.hd;
+        const __half* sc_ptr = reinterpret_cast<const __half*>(pbase + static_cast<size_t>(2 * KV_PAGE_TOKENS) * nk);
+        const float sc = __half2float(__ldg(sc_ptr + static_cast<size_t>(t_idx) * nkv + lkv));
+        const float2 f0 = attn_e4m3x2_to_f2(q8.x);
+        const float2 f1 = attn_e4m3x2_to_f2(q8.x >> 16);
+        const float2 f2 = attn_e4m3x2_to_f2(q8.y);
+        const float2 f3 = attn_e4m3x2_to_f2(q8.y >> 16);
+        const __nv_bfloat162 b0 = __floats2bfloat162_rn(f0.x * sc, f0.y * sc);
+        const __nv_bfloat162 b1 = __floats2bfloat162_rn(f1.x * sc, f1.y * sc);
+        const __nv_bfloat162 b2 = __floats2bfloat162_rn(f2.x * sc, f2.y * sc);
+        const __nv_bfloat162 b3 = __floats2bfloat162_rn(f3.x * sc, f3.y * sc);
+        return make_uint4(*reinterpret_cast<const uint32_t*>(&b0), *reinterpret_cast<const uint32_t*>(&b1),
+                          *reinterpret_cast<const uint32_t*>(&b2), *reinterpret_cast<const uint32_t*>(&b3));
+    }
+    const size_t data_bytes = static_cast<size_t>(2 * KV_PAGE_TOKENS) * (nk >> 1);
+    const uint32_t w = __ldg(reinterpret_cast<const uint32_t*>(pbase + static_cast<size_t>(t_idx) * (nk >> 1) + (col >> 1)));
+    const size_t soff = static_cast<size_t>(t_idx) * (nk >> 5) + (col >> 5);
+    float sc, off;
+    if (a.kv_fmt == KV_INT4)
+    {
+        sc = __half2float(__ldg(reinterpret_cast<const __half*>(pbase + data_bytes) + soff));
+        off = -8.0f * sc;
+    }
+    else
+    {
+        const float2 sm = __half22float2(__ldg(reinterpret_cast<const __half2*>(pbase + data_bytes) + soff));
+        sc = sm.x;
+        off = sm.y;
+    }
+    const __nv_bfloat162 b0 = __floats2bfloat162_rn(fmaf(static_cast<float>(w & 0xfu), sc, off), fmaf(static_cast<float>((w >> 4) & 0xfu), sc, off));
+    const __nv_bfloat162 b1 = __floats2bfloat162_rn(fmaf(static_cast<float>((w >> 8) & 0xfu), sc, off), fmaf(static_cast<float>((w >> 12) & 0xfu), sc, off));
+    const __nv_bfloat162 b2 = __floats2bfloat162_rn(fmaf(static_cast<float>((w >> 16) & 0xfu), sc, off), fmaf(static_cast<float>((w >> 20) & 0xfu), sc, off));
+    const __nv_bfloat162 b3 = __floats2bfloat162_rn(fmaf(static_cast<float>((w >> 24) & 0xfu), sc, off), fmaf(static_cast<float>((w >> 28) & 0xfu), sc, off));
+    return make_uint4(*reinterpret_cast<const uint32_t*>(&b0), *reinterpret_cast<const uint32_t*>(&b1),
+                      *reinterpret_cast<const uint32_t*>(&b2), *reinterpret_cast<const uint32_t*>(&b3));
+}
+
+// Dequant 4 consecutive elements (c multiple of 4) from a global page `pg` into two float2s.
+__device__ __forceinline__ void attn_load_kv4_global_f32(const AttnCoreArgs& a, size_t pg, int tok, int lkv, int is_v, int c, float2& f0, float2& f1)
+{
+    const size_t nk = static_cast<size_t>(a.nk);
+    const uint8_t* pbase = reinterpret_cast<const uint8_t*>(a.pages) + pg * attn_eff_page_bytes(a);
+    const int t_idx = is_v * KV_PAGE_TOKENS + tok;
+    const int col = lkv * a.hd + c;
+    if (a.kv_fmt == KV_BF16)
+    {
+        const uint2 kv = __ldg(reinterpret_cast<const uint2*>(pbase + (static_cast<size_t>(t_idx) * nk + col) * 2));
+        f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&kv.x));
+        f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&kv.y));
+        return;
+    }
+    if (a.kv_fmt == KV_FP8)
+    {
+        const uint32_t q4 = __ldg(reinterpret_cast<const uint32_t*>(pbase + static_cast<size_t>(t_idx) * nk + col));
+        const int nkv = a.nk / a.hd;
+        const __half* sc_ptr = reinterpret_cast<const __half*>(pbase + static_cast<size_t>(2 * KV_PAGE_TOKENS) * nk);
+        const float sc = __half2float(__ldg(sc_ptr + static_cast<size_t>(t_idx) * nkv + lkv));
+        const float2 r0 = attn_e4m3x2_to_f2(q4);
+        const float2 r1 = attn_e4m3x2_to_f2(q4 >> 16);
+        f0 = make_float2(r0.x * sc, r0.y * sc);
+        f1 = make_float2(r1.x * sc, r1.y * sc);
+        return;
+    }
+    const size_t data_bytes = static_cast<size_t>(2 * KV_PAGE_TOKENS) * (nk >> 1);
+    const uint16_t w = __ldg(reinterpret_cast<const uint16_t*>(pbase + static_cast<size_t>(t_idx) * (nk >> 1) + (col >> 1)));
+    const size_t soff = static_cast<size_t>(t_idx) * (nk >> 5) + (col >> 5);
+    float sc, off;
+    if (a.kv_fmt == KV_INT4)
+    {
+        sc = __half2float(__ldg(reinterpret_cast<const __half*>(pbase + data_bytes) + soff));
+        off = -8.0f * sc;
+    }
+    else
+    {
+        const float2 sm = __half22float2(__ldg(reinterpret_cast<const __half2*>(pbase + data_bytes) + soff));
+        sc = sm.x;
+        off = sm.y;
+    }
+    f0 = make_float2(fmaf(static_cast<float>(w & 0xfu), sc, off), fmaf(static_cast<float>((w >> 4) & 0xfu), sc, off));
+    f1 = make_float2(fmaf(static_cast<float>((w >> 8) & 0xfu), sc, off), fmaf(static_cast<float>((w >> 12) & 0xfu), sc, off));
+}
+
+// Scalar element load from a global page `pg` (for fallback kernels).
+__device__ __forceinline__ float attn_load_kv1_global(const AttnCoreArgs& a, size_t pg, int tok, int lkv, int is_v, int d)
+{
+    const size_t nk = static_cast<size_t>(a.nk);
+    const uint8_t* pbase = reinterpret_cast<const uint8_t*>(a.pages) + pg * attn_eff_page_bytes(a);
+    const int t_idx = is_v * KV_PAGE_TOKENS + tok;
+    const int col = lkv * a.hd + d;
+    if (a.kv_fmt == KV_BF16)
+        return bf(__ldg(reinterpret_cast<const uint16_t*>(pbase + (static_cast<size_t>(t_idx) * nk + col) * 2)));
+    if (a.kv_fmt == KV_FP8)
+    {
+        const uint8_t q = __ldg(pbase + static_cast<size_t>(t_idx) * nk + col);
+        const int nkv = a.nk / a.hd;
+        const __half* sc_ptr = reinterpret_cast<const __half*>(pbase + static_cast<size_t>(2 * KV_PAGE_TOKENS) * nk);
+        return attn_e4m3x2_to_f2(q).x * __half2float(__ldg(sc_ptr + static_cast<size_t>(t_idx) * nkv + lkv));
+    }
+    const size_t data_bytes = static_cast<size_t>(2 * KV_PAGE_TOKENS) * (nk >> 1);
+    const uint8_t b = __ldg(pbase + static_cast<size_t>(t_idx) * (nk >> 1) + (col >> 1));
+    const int q = (d & 1) ? ((b >> 4) & 0xf) : (b & 0xf);
+    const size_t soff = static_cast<size_t>(t_idx) * (nk >> 5) + (col >> 5);
+    if (a.kv_fmt == KV_INT4)
+    {
+        const float sc = __half2float(__ldg(reinterpret_cast<const __half*>(pbase + data_bytes) + soff));
+        return static_cast<float>(q - 8) * sc;
+    }
+    const float2 sm = __half22float2(__ldg(reinterpret_cast<const __half2*>(pbase + data_bytes) + soff));
+    return fmaf(static_cast<float>(q), sm.x, sm.y);
+}
 
 // K row of position kpos for the query row `row`, K / V head lkv; voff = cells from it to the V row.
 __device__ __forceinline__ const uint16_t* attn_key(const AttnCoreArgs& a, int row, int kpos, int lkv, size_t& voff)
@@ -128,7 +416,8 @@ __global__ void __launch_bounds__(ACT) k_ink2_attn_core(AttnCoreArgs a)
     const int t = threadIdx.x, hd = a.hd, rd = a.rel_dim;
     const int row = a.m0 + blockIdx.x / a.nh_q, lq = blockIdx.x % a.nh_q, sp = blockIdx.y;
     const int p = a.rw.pos[row];
-    const int lo = attn_lo(a.global != 0, a.window, p), ns = attn_splits(a.global != 0, a.window, p);
+    const int span = attn_eff_span(a);
+    const int lo = attn_lo(a.global != 0, a.window, p), ns = attn_splits(a.global != 0, a.window, p, span);
     if (sp >= ns) return;
     const float tq = a.global ? attn_tau(p, a.base) : 1.0f;
     const size_t qo = (static_cast<size_t>(row) * a.nh_q + lq) * hd;
@@ -162,9 +451,10 @@ __global__ void __launch_bounds__(ACT) k_ink2_attn_core(AttnCoreArgs a)
     __syncthreads();
 
     const int lkv = (a.q0 + lq) / a.gqa - a.kv0;
-    const int k0 = lo + sp * ATTN_SPAN, k1 = min(k0 + ATTN_SPAN, p + 1);
+    const int k0 = lo + sp * span, k1 = min(k0 + span, p + 1);
     const float root_hd = sqrtf(static_cast<float>(hd));
     float mx = -INFINITY, den = 0.0f, acc = 0.0f;
+    const size_t slot = static_cast<size_t>(a.rw.slot[row]);
     for (int kb = k0; kb < k1; kb += ACT)
     {
         const int n = min(ACT, k1 - kb);
@@ -172,10 +462,21 @@ __global__ void __launch_bounds__(ACT) k_ink2_attn_core(AttnCoreArgs a)
         if (t < n)
         {
             const int kpos = kb + t, dist = p - kpos;
-            size_t voff;
-            const uint16_t* kr = attn_key(a, row, kpos, lkv, voff);
             float s = 0.0f;
-            for (int d = 0; d < hd; ++d) s = add_rn(s, mul_rn(qs[d], bf(kr[d])));
+            if (a.global && a.kv_fmt != KV_BF16)
+            {
+                const size_t pg = static_cast<size_t>(a.page_table[slot * a.max_pps + kpos / KV_PAGE_TOKENS]);
+                const int tok = kpos % KV_PAGE_TOKENS;
+                for (int d = 0; d < hd; ++d) s = add_rn(s, mul_rn(qs[d], attn_load_kv1_global(a, pg, tok, lkv, 0, d)));
+                vrow[t] = nullptr;
+            }
+            else
+            {
+                size_t voff;
+                const uint16_t* kr = attn_key(a, row, kpos, lkv, voff);
+                for (int d = 0; d < hd; ++d) s = add_rn(s, mul_rn(qs[d], bf(kr[d])));
+                vrow[t] = kr + voff;
+            }
             z = div_rn(s, root_hd);
             if (dist < a.rel_win)
             {
@@ -183,7 +484,6 @@ __global__ void __launch_bounds__(ACT) k_ink2_attn_core(AttnCoreArgs a)
                 for (int d = 0; d < rd; ++d) b = add_rn(b, mul_rn(rs[d], bf(a.rel_proj[static_cast<size_t>(d) * a.rel_win + dist])));
                 z = add_rn(z, b);
             }
-            vrow[t] = kr + voff;
         }
         const float mn = fmaxf(mx, blk_max(z, red, ACT)), sc = expf(mx - mn);
         es[t] = t < n ? expf(z - mn) : 0.0f;
@@ -193,7 +493,18 @@ __global__ void __launch_bounds__(ACT) k_ink2_attn_core(AttnCoreArgs a)
         for (int j = 0; j < n; ++j)
         {
             den = add_rn(den, es[j]);
-            if (t < hd) acc = add_rn(acc, mul_rn(es[j], bf(vrow[j][t])));
+            if (t < hd)
+            {
+                float vv;
+                if (a.global && a.kv_fmt != KV_BF16)
+                {
+                    const int kpos = kb + j;
+                    const size_t pg = static_cast<size_t>(a.page_table[slot * a.max_pps + kpos / KV_PAGE_TOKENS]);
+                    vv = attn_load_kv1_global(a, pg, kpos % KV_PAGE_TOKENS, lkv, 1, t);
+                }
+                else vv = bf(vrow[j][t]);
+                acc = add_rn(acc, mul_rn(es[j], vv));
+            }
         }
         mx = mn;
         __syncthreads();
@@ -241,7 +552,8 @@ __global__ void __launch_bounds__(ACT) k_ink2_attn_global_grp(AttnCoreArgs a)
     const int total_q = a.rows * gq;
     if (qbase >= total_q) return;
     const int qcnt = min(GRP_Q, total_q - qbase);
-    const int k0 = sp * ATTN_SPAN;
+    const int span = attn_eff_span(a);
+    const int k0 = sp * span;
 
     if (t < GRP_Q)
     {
@@ -254,7 +566,7 @@ __global__ void __launch_bounds__(ACT) k_ink2_attn_global_grp(AttnCoreArgs a)
             q_row[t] = row;
             q_lq[t] = lq;
             q_pos[t] = p;
-            q_ns[t] = attn_splits(true, a.window, p);
+            q_ns[t] = attn_splits(true, a.window, p, span);
             mx_s[t] = -INFINITY;
             den_s[t] = 0.0f;
         }
@@ -339,7 +651,7 @@ __global__ void __launch_bounds__(ACT) k_ink2_attn_global_grp(AttnCoreArgs a)
     for (int si = 0; si < num_slots; ++si)
     {
         const size_t slot = static_cast<size_t>(uniq_slots[si]);
-        const int k1_slot = min(k0 + ATTN_SPAN, uniq_max_p[si] + 1);
+        const int k1_slot = min(k0 + span, uniq_max_p[si] + 1);
         for (int kb = k0; kb < k1_slot; kb += ACT)
         {
             const int n_slot = min(ACT, k1_slot - kb);
@@ -347,20 +659,33 @@ __global__ void __launch_bounds__(ACT) k_ink2_attn_global_grp(AttnCoreArgs a)
             {
                 const int nt = min(GRP_KT, n_slot - kt);
                 const size_t pg = static_cast<size_t>(a.page_table[slot * a.max_pps + (kb + kt) / KV_PAGE_TOKENS]);
-                const uint16_t* kbase = a.pages + (pg * 2 * KV_PAGE_TOKENS + (kb + kt) % KV_PAGE_TOKENS) * nk + lkv * hd;
-                for (int key = grp8; key < nt; key += 16)
+                const int tok0 = (kb + kt) % KV_PAGE_TOKENS;
+                if (a.kv_fmt != KV_BF16 && (hd & 7) == 0)
                 {
-                    if ((hd & 7) == 0 && (reinterpret_cast<uintptr_t>(kbase + static_cast<size_t>(key) * nk) & 15u) == 0)
+                    for (int key = grp8; key < nt; key += 16)
                     {
-                        const uint4* kr128 = reinterpret_cast<const uint4*>(kbase + static_cast<size_t>(key) * nk);
                         uint4* ks128 = reinterpret_cast<uint4*>(&ks[key][0]);
-                        for (int c8 = sub8; c8 < (hd >> 3); c8 += 8) ks128[c8] = __ldg(kr128 + c8);
+                        for (int c8 = sub8; c8 < (hd >> 3); c8 += 8)
+                            ks128[c8] = attn_load_kv8_global(a, pg, tok0 + key, lkv, 0, c8 << 3);
                     }
-                    else
+                }
+                else
+                {
+                    const uint16_t* kbase = a.pages + (pg * 2 * KV_PAGE_TOKENS + tok0) * nk + lkv * hd;
+                    for (int key = grp8; key < nt; key += 16)
                     {
-                        const uint32_t* kr32 = reinterpret_cast<const uint32_t*>(kbase + static_cast<size_t>(key) * nk);
-                        uint32_t* ks32 = reinterpret_cast<uint32_t*>(&ks[key][0]);
-                        for (int c2 = sub8; c2 < (hd >> 1); c2 += 8) ks32[c2] = kr32[c2];
+                        if ((hd & 7) == 0 && (reinterpret_cast<uintptr_t>(kbase + static_cast<size_t>(key) * nk) & 15u) == 0)
+                        {
+                            const uint4* kr128 = reinterpret_cast<const uint4*>(kbase + static_cast<size_t>(key) * nk);
+                            uint4* ks128 = reinterpret_cast<uint4*>(&ks[key][0]);
+                            for (int c8 = sub8; c8 < (hd >> 3); c8 += 8) ks128[c8] = __ldg(kr128 + c8);
+                        }
+                        else
+                        {
+                            const uint32_t* kr32 = reinterpret_cast<const uint32_t*>(kbase + static_cast<size_t>(key) * nk);
+                            uint32_t* ks32 = reinterpret_cast<uint32_t*>(&ks[key][0]);
+                            for (int c2 = sub8; c2 < (hd >> 1); c2 += 8) ks32[c2] = kr32[c2];
+                        }
                     }
                 }
                 __syncthreads();
@@ -446,24 +771,38 @@ __global__ void __launch_bounds__(ACT) k_ink2_attn_global_grp(AttnCoreArgs a)
                 {
                     const int j1 = min(n_slot, j0 + KV_PAGE_TOKENS);
                     const size_t pg = static_cast<size_t>(a.page_table[slot * a.max_pps + (kb + j0) / KV_PAGE_TOKENS]);
-                    const uint16_t* vbase = a.pages + (pg * 2 * KV_PAGE_TOKENS + KV_PAGE_TOKENS + (kb + j0) % KV_PAGE_TOKENS) * nk + lkv * hd;
-                    if (all_full)
+                    const int tok0 = (kb + j0) % KV_PAGE_TOKENS;
+                    if (a.kv_fmt != KV_BF16)
                     {
-                        for (int j = j0; j < j1; ++j, vbase += nk)
+                        for (int j = j0; j < j1; ++j)
                         {
-                            const float vv = bf(vbase[t]);
+                            const float vv = attn_load_kv1_global(a, pg, tok0 + (j - j0), lkv, 1, t);
                             #pragma unroll
-                            for (int q = 0; q < GRP_Q; ++q) acc[q] = add_rn(acc[q], mul_rn(zs[q][j], vv));
+                            for (int q = 0; q < GRP_Q; ++q)
+                                if (all_full || j < nq_s[q]) acc[q] = add_rn(acc[q], mul_rn(zs[q][j], vv));
                         }
                     }
                     else
                     {
-                        for (int j = j0; j < j1; ++j, vbase += nk)
+                        const uint16_t* vbase = a.pages + (pg * 2 * KV_PAGE_TOKENS + KV_PAGE_TOKENS + tok0) * nk + lkv * hd;
+                        if (all_full)
                         {
-                            const float vv = bf(vbase[t]);
-                            #pragma unroll
-                            for (int q = 0; q < GRP_Q; ++q)
-                                if (j < nq_s[q]) acc[q] = add_rn(acc[q], mul_rn(zs[q][j], vv));
+                            for (int j = j0; j < j1; ++j, vbase += nk)
+                            {
+                                const float vv = bf(vbase[t]);
+                                #pragma unroll
+                                for (int q = 0; q < GRP_Q; ++q) acc[q] = add_rn(acc[q], mul_rn(zs[q][j], vv));
+                            }
+                        }
+                        else
+                        {
+                            for (int j = j0; j < j1; ++j, vbase += nk)
+                            {
+                                const float vv = bf(vbase[t]);
+                                #pragma unroll
+                                for (int q = 0; q < GRP_Q; ++q)
+                                    if (j < nq_s[q]) acc[q] = add_rn(acc[q], mul_rn(zs[q][j], vv));
+                            }
                         }
                     }
                 }
@@ -529,9 +868,10 @@ __global__ void __launch_bounds__(ACT) k_ink2_attn_local_grp(AttnCoreArgs a)
             const int r_loc = qi / gq, lq = lq0 + (qi % gq);
             const int row = a.m0 + r_loc, p = a.rw.pos[row];
             const int lo = attn_lo(false, a.window, p);
-            const int ns = attn_splits(false, a.window, p);
-            const int k0 = lo + sp * ATTN_SPAN;
-            const int k1 = min(k0 + ATTN_SPAN, p + 1);
+            const int span = attn_eff_span(a);
+            const int ns = attn_splits(false, a.window, p, span);
+            const int k0 = lo + sp * span;
+            const int k1 = min(k0 + span, p + 1);
             q_row[t] = row;
             q_lq[t] = lq;
             q_pos[t] = p;
@@ -784,7 +1124,7 @@ __global__ void __launch_bounds__(ACT) k_ink2_attn_merge(AttnCoreArgs a)
 {
     const int t = threadIdx.x, hd = a.hd;
     const int row = a.m0 + blockIdx.x / a.nh_q, lq = blockIdx.x % a.nh_q;
-    const int ns = attn_splits(a.global != 0, a.window, a.rw.pos[row]);
+    const int ns = attn_splits(a.global != 0, a.window, a.rw.pos[row], attn_eff_span(a));
     if (ns <= 1 || t >= hd) return;
     const size_t qo = (static_cast<size_t>(row) * a.nh_q + lq) * hd;
     const float* pt = a.part + static_cast<size_t>(blockIdx.x) * a.smax * (hd + 2);
@@ -877,9 +1217,31 @@ inline bool& pf_fast_attn_enabled()
     static bool on = true;
     return on;
 }
+inline bool& pf_attn_v2_enabled()
+{
+    static bool on = false;
+    return on;
+}
+inline bool& pf_attn_fp8_enabled()
+{
+    static bool on = mx8::mx8_supported();
+    return on;
+}
 inline bool& dec_fast_attn_enabled()
 {
     static bool on = true;
+    return on;
+}
+inline bool attn_sm80_supported()
+{
+    int dev = 0, major = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return false;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) return false;
+    return major >= 8;
+}
+inline bool& dec_grp_tc_enabled()
+{
+    static bool on = false;
     return on;
 }
 
@@ -887,7 +1249,7 @@ inline bool& dec_fast_attn_enabled()
 // tensor-core kernel for them (ink2_attn_tc.cuh). Geometries it does not cover take the stock kernels.
 inline void attn_forward(const AttnGeom& g, const AttnWeights& w, const AttnState& s, AttnWork& wk, const Rows& rw, int max_pos, const uint16_t* qi,
                          const uint16_t* ki, const uint16_t* vi, int M, uint16_t* out, float* out_f32, cudaStream_t st, bool tc = false, Prof* prof = nullptr,
-                         const mx8::Mx8AttnMats* mx8_w = nullptr)
+                         const mx8::Mx8AttnMats* mx8_w = nullptr, int span = ATTN_SPAN, int dec_grp_rows = 8)
 {
     attn_check(g);
     if (M < 1 || M > wk.M) throw std::runtime_error("ink2::attn_forward: rows");
@@ -975,14 +1337,9 @@ inline void attn_forward(const AttnGeom& g, const AttnWeights& w, const AttnStat
             sconv_static(wk.kp, s.hist_k, rw, w.k_sconv, M, nk, wk.kc, st);
             sconv_static(wk.vp, s.hist_v, rw, w.v_sconv, M, nk, wk.vc, st);
         }
-        k_ink2_kv_prep<<<M * g.nh_kv, ACT, 0, st>>>(wk.kc, wk.vc, wk.kv_new, g.global ? s.pages : nullptr, s.page_table, s.max_pps, rw, g.nh_kv, hd);
+        k_ink2_kv_prep<<<M * g.nh_kv, ACT, 0, st>>>(wk.kc, wk.vc, wk.kv_new, g.global ? s.pages : nullptr, s.page_table, s.max_pps, rw, g.nh_kv, hd, g.global ? s.kv_fmt : KV_BF16);
     }
 
-    const int smax = attn_splits(g.global, g.window, max_pos);
-    const size_t per_row = static_cast<size_t>(g.nh_q) * smax * (hd + 2);
-    int mb = smax == 1 ? M : static_cast<int>(wk.part_floats / per_row < static_cast<size_t>(M) ? wk.part_floats / per_row : static_cast<size_t>(M));
-    if (mb < 1) throw std::runtime_error("ink2::attn_forward: AttnWork::part_floats is too small for one row at this position");
-    if (g.global && mb > 16 && mb < M) mb = mb / 16 * 16;
     int max_gq = 1;
     for (int lkv = 0; lkv < g.nh_kv; ++lkv)
     {
@@ -990,10 +1347,27 @@ inline void attn_forward(const AttnGeom& g, const AttnWeights& w, const AttnStat
         const int lq1 = std::min(g.nh_q, (g.kv0 + lkv + 1) * g.gqa - g.q0);
         if (lq1 - lq0 > max_gq) max_gq = lq1 - lq0;
     }
-    const bool local_grp_on = local_grp_enabled();
-    AttnCoreArgs a{wk.q_raw, wk.r_raw, wk.gate, wk.sink, w.q_clip, w.rel_clip, w.rel_proj, wk.kv_new, s.ring, s.pages, s.page_table, rw, wk.og, wk.part,
-                   0, 0, g.nh_q, g.q0, g.gqa, g.kv0, nk, hd, g.rel_dim, g.rel_win, g.window, g.log_scale_base, g.global ? 1 : 0, s.max_pps, smax};
     const bool use_tc = tc && hd == TC_HD && g.rel_dim == TC_RD && g.gqa <= TC_MAX_GQ;
+    const bool fast_dec_attn = dec_fast_attn_enabled();
+    const int eff_glob_span = attn_effective_glob_span(span, max_pos);
+    const bool grp_tc_dec = dec_grp_tc_enabled() && attn_sm80_supported() && hd == ATTN_MAX_HD && g.rel_dim == TC_RD && max_gq <= 3 &&
+                            (!g.global || (eff_glob_span % KV_PAGE_TOKENS) == 0);
+    const int eff_grp_r = std::max(1, std::min(8, dec_grp_rows));
+    const uint16_t* rpt = mx8_w ? mx8_w->rel_proj_t : nullptr;
+    const bool local_single_split = !g.global && !use_tc && grp_tc_dec && ((M + eff_grp_r - 1) / eff_grp_r) * g.nh_kv >= 48;
+    const int use_span = g.global ? eff_glob_span : attn_effective_local_span(g.window, local_single_split);
+    const int smax = attn_splits(g.global, g.window, max_pos, use_span);
+    const size_t per_row = static_cast<size_t>(g.nh_q) * smax * (hd + 2);
+    int mb = smax == 1 ? M : static_cast<int>(wk.part_floats / per_row < static_cast<size_t>(M) ? wk.part_floats / per_row : static_cast<size_t>(M));
+    if (mb < 1) throw std::runtime_error("ink2::attn_forward: AttnWork::part_floats is too small for one row at this position");
+    if (g.global && mb > 16 && mb < M) mb = mb / 16 * 16;
+    const bool local_grp_on = local_grp_enabled();
+    const int kv_fmt_eff = g.global ? s.kv_fmt : KV_BF16;
+    if (g.global && !kv_fmt_hd_ok(kv_fmt_eff, hd))
+        throw std::invalid_argument("ink2::attn_forward: int4/int4a global KV requires head_dim % 32 == 0");
+    AttnCoreArgs a{wk.q_raw, wk.r_raw, wk.gate, wk.sink, w.q_clip, w.rel_clip, w.rel_proj, wk.kv_new, s.ring, s.pages, s.page_table, rw, wk.og, wk.part,
+                   0, 0, g.nh_q, g.q0, g.gqa, g.kv0, nk, hd, g.rel_dim, g.rel_win, g.window, g.log_scale_base, g.global ? 1 : 0, s.max_pps, smax,
+                   kv_fmt_eff, use_span, kv_page_bytes(kv_fmt_eff, nk, hd)};
     {
         ProfScope _ps(prof, g.global ? PS_ATTN_CORE_GLOBAL : PS_ATTN_CORE_LOCAL, st);
         if (use_tc)
@@ -1001,7 +1375,22 @@ inline void attn_forward(const AttnGeom& g, const AttnWeights& w, const AttnStat
             k_ink2_attn_qr_prep<<<M * g.nh_q, ACT, 0, st>>>(wk.q_raw, wk.r_raw, w.q_clip, w.rel_clip, rw, g.nh_q, hd, g.rel_dim, g.log_scale_base, g.global ? 1 : 0);
             a.m0 = 0;
             a.rows = M;
-            if (pf_fast_attn_enabled() && M >= 32 && g.gqa <= 3)
+            if (pf_attn_v2_enabled() && M >= 32 && g.gqa <= 3)
+            {
+                if (pf_attn_fp8_enabled() && g.global && s.kv_fmt == KV_FP8)
+                {
+                    static const cudaError_t fp8attr = cudaFuncSetAttribute(k_ink2_attn_prefill_tc_fp8, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(attn_tc_fp8_smem(3)));
+                    if (fp8attr != cudaSuccess) throw std::runtime_error("ink2::attn_forward: shared memory of fp8 tensor-core kernel");
+                    k_ink2_attn_prefill_tc_fp8<<<dim3((M + 16 * FATC_NQB - 1) / (16 * FATC_NQB), g.nh_kv), FATC_NQB * g.gqa * 32, attn_tc_fp8_smem(g.gqa), st>>>(a, g.gqa, rpt);
+                }
+                else
+                {
+                    static const cudaError_t v2attr = cudaFuncSetAttribute(k_ink2_attn_prefill_tc_fast_v2, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(attn_tc_fast_v2_smem(3)));
+                    if (v2attr != cudaSuccess) throw std::runtime_error("ink2::attn_forward: shared memory of v2 fast tensor-core kernel");
+                    k_ink2_attn_prefill_tc_fast_v2<<<dim3((M + 16 * FATC_NQB - 1) / (16 * FATC_NQB), g.nh_kv), FATC_NQB * g.gqa * 32, attn_tc_fast_v2_smem(g.gqa), st>>>(a, g.gqa, rpt);
+                }
+            }
+            else if (pf_fast_attn_enabled() && M >= 32 && g.gqa <= 3 && (!g.global || s.kv_fmt == KV_BF16))
             {
                 static const cudaError_t fattr = cudaFuncSetAttribute(k_ink2_attn_prefill_tc_fast, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(attn_tc_fast_smem(3)));
                 if (fattr != cudaSuccess) throw std::runtime_error("ink2::attn_forward: shared memory of fast tensor-core kernel");
@@ -1014,14 +1403,19 @@ inline void attn_forward(const AttnGeom& g, const AttnWeights& w, const AttnStat
                 k_ink2_attn_prefill_tc<<<dim3((M + 15) / 16, g.nh_kv), g.gqa * 32, attn_tc_smem(g.gqa), st>>>(a, g.gqa);
             }
         }
-        const bool fast_dec_attn = dec_fast_attn_enabled();
-        const uint16_t* rpt = mx8_w ? mx8_w->rel_proj_t : nullptr;
         for (int m0 = 0; m0 < M && !use_tc; m0 += mb)
         {
             const int rows = M - m0 < mb ? M - m0 : mb;
             a.m0 = m0;
             a.rows = rows;
-            if (fast_dec_attn && hd == ATTN_MAX_HD)
+            if (grp_tc_dec)
+            {
+                static const cudaError_t dattr = cudaFuncSetAttribute(k_ink2_attn_dec_grp_tc, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(DEC_GRP_TC_SMEM));
+                if (dattr != cudaSuccess) throw std::runtime_error("ink2::attn_forward: shared memory of dec_grp_tc kernel");
+                const int n_rgrp = (rows + eff_grp_r - 1) / eff_grp_r;
+                k_ink2_attn_dec_grp_tc<<<dim3(n_rgrp, smax, g.nh_kv), ACT, DEC_GRP_TC_SMEM, st>>>(a, rpt, eff_grp_r);
+            }
+            else if (fast_dec_attn && hd == ATTN_MAX_HD)
             {
                 k_ink2_attn_core_fast<<<dim3(rows * g.nh_q, smax), ACT, 0, st>>>(a, rpt);
             }
@@ -1043,7 +1437,8 @@ inline void attn_forward(const AttnGeom& g, const AttnWeights& w, const AttnStat
         ProfScope _ps(prof, PS_ATTN_WO, st);
         if (use_mx8 && out != nullptr)
         {
-            if (M >= mx8::mx8_tc_min_m()) mx8::bf16_to_mx8_a(wk.og, mx8_w->x8_buf, M, nq, st);
+            if (M > 64) mx8::bf16_to_mx8_flat(wk.og, mx8_w->x8_buf, M, nq, st);
+            else if (M >= mx8::mx8_tc_min_m()) mx8::bf16_to_mx8_a(wk.og, mx8_w->x8_buf, M, nq, st);
             mx8::gemm_mx8<false>(wk.og, mx8_w->x8_buf, mx8_w->wo, out, M, st);
         }
         else if (out != nullptr) gemm_bf16(wk.og, w.wo, M, nq, H, out, st);

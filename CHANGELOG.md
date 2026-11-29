@@ -6,6 +6,86 @@ for versioning, release gates, and optional machine-readable specs in [`releases
 
 ---
 
+## [1.7.1](https://github.com/kindlingai/gr8/compare/v1.7.0...v1.7.1) (2026-11-29)
+
+
+### Performance
+
+* **ink2:** Blackwell MXFP8 body and tensor-core attention for DFlash2 drafter ([#695](https://github.com/kindlingai/gr8/issues/695)) ([865817e](https://github.com/kindlingai/gr8/commit/865817ee2e0d7246a6e7a4f3bf1b4088bf3c05e8))
+* **ink2:** Blackwell MXFP8 flat prefill, TC message-gate, head pack, and norm_res kernels ([#686](https://github.com/kindlingai/gr8/issues/686)) ([d4af4c6](https://github.com/kindlingai/gr8/commit/d4af4c696e4978e259fe10cd389486d324e4d69e))
+* **ink2:** grouped multi-session FlashDecode tensor-core attention ([#693](https://github.com/kindlingai/gr8/issues/693)) ([38d9c89](https://github.com/kindlingai/gr8/commit/38d9c8909bf8032ee6f0c4784458744cd9a3e707))
+* **ink2:** zero-spill v2 and double-buffered FP8 tensor-core prefill attention ([#692](https://github.com/kindlingai/gr8/issues/692)) ([87cb77b](https://github.com/kindlingai/gr8/commit/87cb77b42a3bbfee2d510300187aba2a990f70b7))
+* **prefill:** add opt-in FP8 cross-rank prefill AG compression (GR8_COMM_FP8=1) ([#688](https://github.com/kindlingai/gr8/issues/688)) ([2dff3c2](https://github.com/kindlingai/gr8/commit/2dff3c2c9b61872df2be0d4e9e01bcceb65ad0a5))
+
+## [1.7.0](https://github.com/kindlingai/gr8/compare/v1.6.1...v1.7.0) (2026-11-29)
+
+
+### Features
+
+* **ink2:** add bounded LRU CUDA graph cache with OOM eviction ([#680](https://github.com/kindlingai/gr8/issues/680)) ([070aab3](https://github.com/kindlingai/gr8/commit/070aab38cd3a3ba70cabc508c8d87d4bddb056d9))
+* **ink2:** add dynamic KV pool sizing, 32 direct-binary sessions, and prefix reuse guards ([#684](https://github.com/kindlingai/gr8/issues/684)) ([2df7419](https://github.com/kindlingai/gr8/commit/2df7419076f99336447b8e56f2d332842f7b0809))
+* **ink2:** add quantized global KV cache (FP8/INT4/INT4A) and split-K span ([#682](https://github.com/kindlingai/gr8/issues/682)) ([166e29a](https://github.com/kindlingai/gr8/commit/166e29a88e1906de6e27325bb72b83b282b5968e))
+
+
+### Performance
+
+* **prefill:** add opt-in FP8 tensor-core prefill attention (GR8_PF_ATTN_FP8=1) ([#683](https://github.com/kindlingai/gr8/issues/683)) ([f90f1a7](https://github.com/kindlingai/gr8/commit/f90f1a7d1cf8e158bdcffca570dd38edb5122a9f))
+
+## [1.6.1](https://github.com/kindlingai/gr8/compare/v1.6.0...v1.6.1) (2026-11-28)
+
+
+### Bug Fixes
+
+* **frontend:** prefill Inkling effort=none prompt and match /tokenize opener ([#679](https://github.com/kindlingai/gr8/issues/679)) ([94a7cbc](https://github.com/kindlingai/gr8/commit/94a7cbc3db62a077fde632223f99e23398c847ec))
+
+
+### Performance
+
+* **kvman:** parallel Blocks::Mem batch copy with checked bounds ([#678](https://github.com/kindlingai/gr8/issues/678)) ([9cc1db7](https://github.com/kindlingai/gr8/commit/9cc1db7112294cd60498fff9a0915066c60ee24f))
+* **tts:** add direct zero-SMEM register-decode EXLR8 trellis MoE kernels ([#675](https://github.com/kindlingai/gr8/issues/675)) ([3e47bee](https://github.com/kindlingai/gr8/commit/3e47bee85254c62d13a6736f9654c6fd9d588ee3))
+* **tts:** add warp-tiled Flash FP8 E4M3 KV GQA attention and M={3,6} graph buckets ([#668](https://github.com/kindlingai/gr8/issues/668)) ([8c448cb](https://github.com/kindlingai/gr8/commit/8c448cb77730042094c8a5fb381a7737f291e754))
+* **tts:** add zero-SMEM register-decode Split-K Trellis K4 kernel for M &lt;= 8 ([#673](https://github.com/kindlingai/gr8/issues/673)) ([8eb7d76](https://github.com/kindlingai/gr8/commit/8eb7d76ad3496faa14443457cd1741daf52aaca9))
+* **tts:** cap Split-K Trellis K4 at M &lt;= 4 and parallelize top-K sampling across warp ([#674](https://github.com/kindlingai/gr8/issues/674)) ([54b1f79](https://github.com/kindlingai/gr8/commit/54b1f79c6c3523cfa3e796f9b7b958fe89ff98cf))
+* **tts:** coalesce K2/K3 EXLR8 trellis MoE loads and fuse FC1 and post-attn norm ([#676](https://github.com/kindlingai/gr8/issues/676)) ([1e68a77](https://github.com/kindlingai/gr8/commit/1e68a77257a14f67a79aebc0562fbe32c6467495))
+* **tts:** emit frame-0 immediately on admission with deferred batched backbone ([#672](https://github.com/kindlingai/gr8/issues/672)) ([88e67d5](https://github.com/kindlingai/gr8/commit/88e67d5f24e90f06ad633d95eabcdf6b0acc92d8))
+* **tts:** full-decoder fixed-K TensorCore GEMMs, BN=64/96 conv7, and fused LayerScale/ConvNeXt ([#670](https://github.com/kindlingai/gr8/issues/670)) ([d977413](https://github.com/kindlingai/gr8/commit/d9774134b4e646e724e78e846e00252fcec99939))
+* **tts:** fuse FP8 MoE FC2+combine+finalize and shared/GDN projections ([#661](https://github.com/kindlingai/gr8/issues/661)) ([cbff7a1](https://github.com/kindlingai/gr8/commit/cbff7a15419cd7fc30851b6f02a508e3effb28d9))
+* **tts:** fuse GDN conv1d+float4 S_head+GatedRMSNorm+H128 and Trellis scale+rot ([#664](https://github.com/kindlingai/gr8/issues/664)) ([6e216dd](https://github.com/kindlingai/gr8/commit/6e216dda11818664dbd56d7a2c8bf9362878cfbc))
+* **tts:** overlap codec decode on dedicated CUDA stream with next frame ([#663](https://github.com/kindlingai/gr8/issues/663)) ([f0c7767](https://github.com/kindlingai/gr8/commit/f0c7767c54c45a99d6bb570721694958d2e3334d))
+* **tts:** single-pass register warp top-K sampling and SMEM L1::no_allocate FP8 head GEMV ([#666](https://github.com/kindlingai/gr8/issues/666)) ([ea7ea61](https://github.com/kindlingai/gr8/commit/ea7ea6111fdccaf79efcd555277852470de248e5))
+* **tts:** store GDN recurrent state S in BF16 with 128-bit uint4 decode loads ([#671](https://github.com/kindlingai/gr8/issues/671)) ([1d75dec](https://github.com/kindlingai/gr8/commit/1d75dec4a84de43db36827db9f7ecefab35e6d42))
+* **tts:** zero-im2col deterministic TensorCore codec decoder and coalesced final conv ([#669](https://github.com/kindlingai/gr8/issues/669)) ([c8755bd](https://github.com/kindlingai/gr8/commit/c8755bdf4333212c1593c6c011da12127abeba62))
+
+## [1.6.0](https://github.com/kindlingai/gr8/compare/v1.5.0...v1.6.0) (2026-11-28)
+
+
+### Features
+
+* **bench:** add tts_bench streaming speech benchmark ([#642](https://github.com/kindlingai/gr8/issues/642)) ([4fd8dd9](https://github.com/kindlingai/gr8/commit/4fd8dd97080e5343a2d8a81c5b9007e63dbd7a27))
+* **engine:** add GR8_SPIN_TIMEOUT_S runtime knob for GPU peer-wait spin cap ([#647](https://github.com/kindlingai/gr8/issues/647)) ([08b63ea](https://github.com/kindlingai/gr8/commit/08b63ea151de57fe55ea4fa7201fa49f3d46b512))
+* **ernie55:** add ERNIE-5.5-Flash engine for 1x Spark TP=1 and 1x RTX 5090 hybrid offload ([#648](https://github.com/kindlingai/gr8/issues/648)) ([8126f56](https://github.com/kindlingai/gr8/commit/8126f56d8f603647701a4ccc6c963c9b4f5c562a))
+* **frontend,protocol:** add /v1/audio/speech and voices ([#643](https://github.com/kindlingai/gr8/issues/643)) ([ef8d574](https://github.com/kindlingai/gr8/commit/ef8d5741b2b58ac65f376e0611ef642fdf5a73ab))
+* **ink2:** layer-wise streaming MXFP8 MoE prefill and shared prefill buffers ([#640](https://github.com/kindlingai/gr8/issues/640)) ([2c221e9](https://github.com/kindlingai/gr8/commit/2c221e984112e9f1081b4f5a9555600239072f19))
+* **launch,docker:** ship g6tts and the tts profile ([#658](https://github.com/kindlingai/gr8/issues/658)) ([5eee401](https://github.com/kindlingai/gr8/commit/5eee40109799755d48e673ece7e2f2223fa61c1c))
+* **loader:** add Drama 3 geometry whitelist and g6l_dr3_plan ([#654](https://github.com/kindlingai/gr8/issues/654)) ([7d71ece](https://github.com/kindlingai/gr8/commit/7d71ecec6afbe6f0c9a32029217a5253a9386952))
+* native exlr8 v4 matrices metadata and int8 gG dense kernels ([#646](https://github.com/kindlingai/gr8/issues/646)) ([187bac8](https://github.com/kindlingai/gr8/commit/187bac81c4ff7fe7a14e2a2089f9e57ec2a19e80))
+* **tts:** add fused per-frame and codec stride CUDA graphs ([#656](https://github.com/kindlingai/gr8/issues/656)) ([26c25c3](https://github.com/kindlingai/gr8/commit/26c25c3522eef3ed588e61c695e99b74dfb5a969))
+* **tts:** add g6tts reference-path engine for Drama 3 ([#651](https://github.com/kindlingai/gr8/issues/651)) ([b02761c](https://github.com/kindlingai/gr8/commit/b02761cdfa083288fe1b8435686e8289a18ab735))
+* **tts:** add native CUDA Drama 3 codec (decode and encode) ([#653](https://github.com/kindlingai/gr8/issues/653)) ([73d46a8](https://github.com/kindlingai/gr8/commit/73d46a85b0f8b74a819a8a176728615e4f23ebad))
+* **tts:** add native Trellis K4/INT4/FP8_ROW dense and grouped MoE kernels ([#655](https://github.com/kindlingai/gr8/issues/655)) ([6650d6c](https://github.com/kindlingai/gr8/commit/6650d6cc94edc041dad0c964530dd5d7753df194))
+
+
+### Bug Fixes
+
+* **launch:** refuse bare GR8_* engine knobs in environment and config files ([#645](https://github.com/kindlingai/gr8/issues/645)) ([74cfca4](https://github.com/kindlingai/gr8/commit/74cfca467e39a3728dd6a870843bb853b6a61769))
+
+
+### Performance
+
+* **glm53:** TP=2 memory reclaim, decode/prefill/RDMA speedups, and 128K defaults ([#652](https://github.com/kindlingai/gr8/issues/652)) ([530312e](https://github.com/kindlingai/gr8/commit/530312e6945ff2e427864b4a31a67cf2ca12e187))
+* **tts:** add GPU grouped prefill MoE, early frame-0 emit, and prefix cache ([#660](https://github.com/kindlingai/gr8/issues/660)) ([ae84c9f](https://github.com/kindlingai/gr8/commit/ae84c9fd0be6542d8c5f643eb7b0a352127f23b7))
+* **tts:** fuse codec channels-last conv/residual and add W16A32 decoder GEMMs ([#659](https://github.com/kindlingai/gr8/issues/659)) ([6fc5c61](https://github.com/kindlingai/gr8/commit/6fc5c6128ffa4ef1859b2edf2dcbed502735c17f))
+
 ## [1.5.0](https://github.com/kindlingai/gr8/compare/v1.4.0...v1.5.0) (2026-11-27)
 
 

@@ -622,6 +622,29 @@ pub fn resolve_inkling(
     Ok((Thinking { effort: None, budget, budget_explicit, off: false }, effort))
 }
 
+/// Prefill the non-thinking turn opener on `--dialect inkling` when thinking is turned off (`reasoning_effort: "none"`
+/// / `0` / `enable_thinking: false`). Inkling's template ends at `<|end_message|>`, so the model often opens a
+/// `<|content_thinking|>` block anyway even at effort 0; with `include_reasoning = false`, those hidden tokens inflate
+/// TTFT or exhaust `max_tokens` before any content is emitted.
+/// - Without tools (or `tool_choice: "none"`): append `<|message_model|><|content_text|>` directly so generation begins
+///   immediately inside the answer channel (caller sets `InkParser::content_first()`).
+/// - With tools offered (`tool_choice: "auto"`): append an empty thinking block
+///   `<|message_model|><|content_thinking|><|end_message|>` so the model can open either `<|content_text|>` or
+///   `<|content_invoke_tool_json|>` immediately without spending tokens thinking.
+/// Returns `(text, content_first)`.
+pub fn ink_thinking_off(mut text: String, add_generation_prompt: bool, allow_tools: bool) -> (String, bool) {
+    if !add_generation_prompt {
+        return (text, false);
+    }
+    if allow_tools {
+        text.push_str("<|message_model|><|content_thinking|><|end_message|>");
+        (text, false)
+    } else {
+        text.push_str("<|message_model|><|content_text|>");
+        (text, true)
+    }
+}
+
 /// What a forced `tool_choice` puts at the start of the reply on `--dialect inkling`: the start of a JSON tool-call
 /// block. A named choice, or `required` with one declared tool, carries the name in the header and in the JSON;
 /// `required` with several tools stops inside the name string so the model picks one.
@@ -1163,5 +1186,20 @@ mod tests {
             ink_forced_text(None, &ToolChoice::Named("a\"b".into())).as_deref(),
             Some("<|message_model|>a\"b<|content_invoke_tool_json|>{\"name\":\"a\\\"b\",\"args\":")
         );
+    }
+
+    #[test]
+    fn ink_thinking_off_prefills_content_or_empty_thinking_for_tools() {
+        let base = "<|message_user|><|content_text|>hi<|end_message|>";
+        assert_eq!(
+            ink_thinking_off(base.into(), true, false),
+            (format!("{base}<|message_model|><|content_text|>"), true)
+        );
+        assert_eq!(
+            ink_thinking_off(base.into(), true, true),
+            (format!("{base}<|message_model|><|content_thinking|><|end_message|>"), false)
+        );
+        assert_eq!(ink_thinking_off(base.into(), false, false), (base.to_string(), false));
+        assert_eq!(ink_thinking_off(base.into(), false, true), (base.to_string(), false));
     }
 }

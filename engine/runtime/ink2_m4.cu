@@ -141,10 +141,10 @@ std::vector<std::string> split(const std::string& s)
 int main(int argc, char** argv)
 {
     using namespace ink2rt;
-    std::string dir, layers = "all", variant, tokens, s2dir, set_id, ips, ips2, kv_keep = "all", eval_inkl;
+    std::string dir, layers = "all", variant, kv_fmt, tokens, s2dir, set_id, ips, ips2, kv_keep = "all", eval_inkl;
     int eval_rows = 40;
     std::vector<std::string> kv_tiers;
-    int rank = -1, proxy_cpu = -1, gen = 16, chunk = 8, prefill = 512, nc = 256, cap = 262144, mtp = 0, s2port = 7341, s2sess = 1, s2epoch = 0, kv_sys_after = 2, graph_opt = -1;
+    int rank = -1, proxy_cpu = -1, gen = 16, chunk = 8, prefill = 512, nc = 256, cap = 262144, pool_rows = 0, mtp = 0, s2port = 7341, s2sess = 1, s2epoch = 0, kv_sys_after = 2, graph_opt = -1;
     double kv_wlim = 0.0;
     bool reuse = false;
     float temp = 0.f, top_p = 1.f;
@@ -164,12 +164,14 @@ int main(int argc, char** argv)
         else if (a == "--manifest" || a == "--pack") val();   // a pack build's flags: the checkpoint is the model here
         else if (a == "--layers") layers = val();
         else if (a == "--variant") variant = val();
+        else if (a == "--kv-fmt") kv_fmt = val();
         else if (a == "--tokens") tokens = val();
         else if (a == "--gen") gen = atoi(val().c_str());
         else if (a == "--chunk") chunk = atoi(val().c_str());
         else if (a == "--prefill") prefill = atoi(val().c_str());
         else if (a == "--top-p-cands") nc = atoi(val().c_str());
         else if (a == "--cap") cap = atoi(val().c_str());
+        else if (a == "--pool-rows") pool_rows = atoi(val().c_str());
         else if (a == "--temp") temp = static_cast<float>(atof(val().c_str()));   // the run without --serve; a served request carries its own
         else if (a == "--top-p") top_p = static_cast<float>(atof(val().c_str()));
         else if (a == "--seed") seed = static_cast<uint32_t>(strtoul(val().c_str(), nullptr, 10));
@@ -199,8 +201,11 @@ int main(int argc, char** argv)
     if (dir.empty()) die("name the checkpoint: --v2-dense DIR");
     if (mtp < 0 || mtp > 7) die("--mtp " + std::to_string(mtp) + ": Inkling-2-Small drafts 0 to 7 tokens a round");
     const int max_chunk = !eval_inkl.empty() ? 2048 : (s2dir.empty() ? 256 : 8);
-    if (s2sess < 1 || s2sess > 8 || chunk < 1 || chunk > max_chunk || prefill < 1 || prefill > 8192 || cap < 64)
-        die("--s2-sessions 1..8, --chunk 1.." + std::to_string(max_chunk) + ", --prefill 1..8192, --cap >= 64");
+    const int max_s2sess = static_cast<int>(g6s2::MAX_SESSIONS);
+    if (s2sess < 1 || s2sess > max_s2sess || chunk < 1 || chunk > max_chunk || prefill < 1 || prefill > 8192 || cap < 64)
+        die("--s2-sessions 1.." + std::to_string(max_s2sess) + ", --chunk 1.." + std::to_string(max_chunk) + ", --prefill 1..8192, --cap >= 64");
+    if (pool_rows < 0 || (pool_rows > 0 && (pool_rows % 64 != 0 || pool_rows < (cap / 64 * 64))))
+        die("--pool-rows must be 0 or a multiple of 64 >= --cap");
     if (kv_keep != "system" && kv_keep != "sessions" && kv_keep != "all") die("--kv-keep must be system, sessions or all");
     if (kv_sys_after < 1 || kv_wlim < 0.0) die("--kv-system-after >= 1, --kv-write-limit >= 0");
     if (!ip2.empty() && ip2.size() != ip.size()) die("--ips2 must name as many addresses as --ips");
@@ -216,9 +221,13 @@ int main(int argc, char** argv)
     o.mtp = mtp;
     o.max_rows = std::max(s2dir.empty() ? std::max(chunk, mtp + 1) : std::max(prefill, chunk), o.slots * (mtp + 1));
     o.cap = cap / 64 * 64;
+    o.pool_rows = (pool_rows > 0 && !s2dir.empty())
+                      ? static_cast<int>(std::min<int64_t>(static_cast<int64_t>(pool_rows / 64) * 64, static_cast<int64_t>(o.slots) * o.cap))
+                      : 0;
     o.nc = std::max(nc, 1);
     o.layers = layers;
     o.variant = variant;
+    o.kv_fmt = kv_fmt;
     o.whole_image = true;
     o.use_graph = graph_opt;
     o.need_full_logits = !eval_inkl.empty();
@@ -296,18 +305,22 @@ int main(int argc, char** argv)
         g6s2::BootstrapConfig bc;
         auto& sc = bc.scheduler;
         sc.epoch = static_cast<uint64_t>(s2epoch);
-        sc.pool_rows = static_cast<uint32_t>(s2sess) * static_cast<uint32_t>(o.cap);
+        sc.pool_rows = static_cast<uint32_t>(e.total_pool_pages()) * 64u;
+        if (sc.pool_rows > static_cast<uint32_t>(o.cap)) sc.cap_rows = static_cast<uint32_t>(o.cap);
         sc.max_rows = static_cast<uint32_t>(std::max(chunk, s2sess * (mtp + 1)));
+        sc.prefill_rows = static_cast<uint32_t>(prefill);
         sc.max_sessions = static_cast<uint32_t>(s2sess);
         sc.mtp = static_cast<uint32_t>(mtp);
         sc.two_lanes = false;
+        sc.tail_first = knob::s2_tail_first();
+        sc.notice_max = static_cast<uint32_t>(knob::s2_notice_max());
         bc.rank = static_cast<unsigned>(rank);
         bc.ranks = static_cast<unsigned>(nr);
         bc.head_ip = ip[0];
         bc.directory = s2dir;
         bc.port = static_cast<uint16_t>(s2port);
         bc.timeout = static_cast<unsigned>(knob::s2_timeout());
-        bc.runtime_signature = "ink2|tp" + std::to_string(nr) + "|cap" + std::to_string(o.cap) + "|sess" + std::to_string(s2sess) + "|layers " + layers + "|chunk" + std::to_string(chunk) +
+        bc.runtime_signature = "ink2|tp" + std::to_string(nr) + "|cap" + std::to_string(o.cap) + "|pool" + std::to_string(sc.pool_rows) + "|kvfmt" + std::to_string(e.global_kv_fmt()) + "|sess" + std::to_string(s2sess) + "|layers " + layers + "|chunk" + std::to_string(chunk) +
                                "|pf" + std::to_string(prefill) + "|reuse" + std::to_string(reuse ? 1 : 0) + "|nc" + std::to_string(o.nc) + "|mtp" + std::to_string(mtp) + "|set " + set_id + "|" + knob::signature() +
                                g6vis::signature(e.vision_ready(), e.vision_id());
         fprintf(stderr, "# rank %d: s2 pool %u logical pages of %d rows, %d sessions, cap %d, max_rows %u, prefill %d\n",

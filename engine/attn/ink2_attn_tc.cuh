@@ -115,10 +115,20 @@ __global__ void k_ink2_attn_prefill_tc(AttnCoreArgs a, int gq)
             uint4 kx = make_uint4(0, 0, 0, 0), vx = make_uint4(0, 0, 0, 0);
             if (kpos <= plast)
             {
-                size_t voff;
-                const uint16_t* kr = attn_key(a, r0, kpos, lkv, voff);
-                kx = *reinterpret_cast<const uint4*>(kr + c);
-                vx = *reinterpret_cast<const uint4*>(kr + voff + c);
+                if (a.global && a.kv_fmt != KV_BF16)
+                {
+                    const size_t pg = static_cast<size_t>(a.page_table[static_cast<size_t>(a.rw.slot[r0]) * a.max_pps + kpos / KV_PAGE_TOKENS]);
+                    const int tok = kpos % KV_PAGE_TOKENS;
+                    kx = attn_load_kv8_global(a, pg, tok, lkv, 0, c);
+                    vx = attn_load_kv8_global(a, pg, tok, lkv, 1, c);
+                }
+                else
+                {
+                    size_t voff;
+                    const uint16_t* kr = attn_key(a, r0, kpos, lkv, voff);
+                    kx = *reinterpret_cast<const uint4*>(kr + c);
+                    vx = *reinterpret_cast<const uint4*>(kr + voff + c);
+                }
             }
             *reinterpret_cast<uint4*>(sK + r * TC_KLD + c) = kx;
             const uint16_t* ve = reinterpret_cast<const uint16_t*>(&vx);

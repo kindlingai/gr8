@@ -12,12 +12,12 @@ use crate::tier::{par_for, BlockStore, SlotFile, ALIGN};
 use std::cell::RefCell;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::io;
-use std::sync::Mutex;
+use std::sync::RwLock;
 
 pub enum Blocks {
     Ssd(SlotFile),
     Remote(Box<RemoteStore>),
-    Mem(Mutex<Vec<u8>>, usize, u64),
+    Mem(RwLock<Vec<u8>>, usize, u64),
     Ram(Box<RamCache>),
 }
 
@@ -25,6 +25,13 @@ pub enum Blocks {
 // write, and auto does not fall back after setup
 fn transport() -> io::Result<crate::remote::Want> {
     gr8knobs::KVMAN_TRANSPORT.get().parse().map_err(|e: String| io::Error::new(io::ErrorKind::InvalidInput, e))
+}
+
+fn align_slot(block_bytes: usize) -> io::Result<usize> {
+    block_bytes
+        .checked_add(ALIGN - 1)
+        .map(|v| (v / ALIGN) * ALIGN)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "block_bytes overflow"))
 }
 
 impl Blocks {
@@ -37,7 +44,7 @@ impl Blocks {
             })?;
             return Ok(Blocks::Ram(Box::new(RamCache::new(Blocks::open(inner, name, block_bytes, blocks)?, floor)?)));
         }
-        let slot = block_bytes.div_ceil(ALIGN) * ALIGN;
+        let slot = align_slot(block_bytes)?;
         let bad =
             || io::Error::new(io::ErrorKind::InvalidInput, format!("store {spec}: ssd:PATH, remote:HOST:PORT or mem:"));
         let (kind, rest) = spec.split_once(':').ok_or_else(bad)?;
@@ -57,7 +64,28 @@ impl Blocks {
                 let o = Opts { lanes: THREADS, qp_timeout: 17, want: transport()?, ..Opts::new(name, slot, blocks) };
                 Ok(Blocks::Remote(Box::new(RemoteStore::open(&node_addr(rest), &o)?)))
             }
-            "mem" => Ok(Blocks::Mem(Mutex::new(vec![0u8; slot * blocks as usize]), slot, blocks)),
+            "mem" => {
+                let nblocks = usize::try_from(blocks)
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "mem store block count overflow"))?;
+                let total = slot
+                    .checked_mul(nblocks)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "mem store size overflow"))?;
+                let mem = if total == 0 {
+                    Vec::new()
+                } else {
+                    let layout = std::alloc::Layout::array::<u8>(total).map_err(|_| {
+                        io::Error::new(io::ErrorKind::InvalidInput, "mem store size exceeds max allocation")
+                    })?;
+                    // SAFETY: total > 0, layout matches Vec<u8>'s global-allocator layout, and alloc_zeroed preserves
+                    // demand-zero allocation (calloc) without faulting untouched pages at open.
+                    let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+                    if ptr.is_null() {
+                        return Err(io::Error::new(io::ErrorKind::OutOfMemory, "mem store allocation failed"));
+                    }
+                    unsafe { Vec::from_raw_parts(ptr, total, total) }
+                };
+                Ok(Blocks::Mem(RwLock::new(mem), slot, blocks))
+            }
             _ => Err(bad()),
         }
     }
@@ -65,7 +93,7 @@ impl Blocks {
     /// This rank's lease in a group on a KV node (`spec` remote:HOST:PORT only): it starts at the group's floor and
     /// grows and shrinks by whole segments (g6kv_store_*).
     pub fn open_group(spec: &str, name: &str, block_bytes: usize, g: GroupOpts) -> io::Result<Blocks> {
-        let slot = block_bytes.div_ceil(ALIGN) * ALIGN;
+        let slot = align_slot(block_bytes)?;
         let rest = spec.strip_prefix("remote:").filter(|r| !r.is_empty()).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, format!("store {spec}: a group lease is remote:HOST:PORT"))
         })?;
@@ -129,7 +157,7 @@ impl BlockStore for Blocks {
                     return Err(io::Error::new(io::ErrorKind::InvalidInput, "block out of range"));
                 }
                 let at = block as usize * s;
-                m.lock().unwrap()[at..at + buf.len()].copy_from_slice(buf);
+                m.write().unwrap()[at..at + buf.len()].copy_from_slice(buf);
                 Ok(())
             }
         }
@@ -144,7 +172,7 @@ impl BlockStore for Blocks {
                     return Err(io::Error::new(io::ErrorKind::InvalidInput, "block out of range"));
                 }
                 let at = block as usize * s;
-                buf.copy_from_slice(&m.lock().unwrap()[at..at + buf.len()]);
+                buf.copy_from_slice(&m.read().unwrap()[at..at + buf.len()]);
                 Ok(())
             }
         }
@@ -282,6 +310,18 @@ pub unsafe extern "C" fn g6kv_tier_register(t: *const Blocks, buf: *mut c_void, 
     }
 }
 
+fn ranges_disjoint(addrs: &[usize], len: usize) -> bool {
+    if addrs.len() <= 1 || len == 0 {
+        return true;
+    }
+    let mut sorted = addrs.to_vec();
+    sorted.sort_unstable();
+    if sorted.last().unwrap().checked_add(len).is_none() {
+        return false;
+    }
+    sorted.windows(2).all(|w| w[1] - w[0] >= len)
+}
+
 // a batch call: block blocks[i] from or into bufs[i], for i < n
 unsafe fn batch(
     t: *const Blocks,
@@ -300,6 +340,58 @@ unsafe fn batch(
     let blocks = std::slice::from_raw_parts(blocks, n);
     // the workers share the buffers as plain addresses
     let bufs: Vec<usize> = std::slice::from_raw_parts(bufs, n).iter().map(|&p| p as usize).collect();
+    if let Blocks::Mem(m, s, cap) = t {
+        if blocks.iter().any(|&b| b >= *cap) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "block out of range"));
+        }
+        let check_offsets = |mem_len: usize| -> io::Result<Vec<usize>> {
+            let mut offs = Vec::with_capacity(n);
+            for &b in blocks {
+                let off = usize::try_from(b)
+                    .ok()
+                    .and_then(|idx| idx.checked_mul(*s))
+                    .and_then(|o| o.checked_add(len).map(|end| (o, end)));
+                match off {
+                    Some((o, end)) if end <= mem_len => offs.push(o),
+                    _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, "block offset out of bounds")),
+                }
+            }
+            Ok(offs)
+        };
+        if !write {
+            let mem = m.read().unwrap();
+            let offs = check_offsets(mem.len())?;
+            if ranges_disjoint(&bufs, len) {
+                let base = mem.as_ptr() as usize;
+                return par_for(THREADS.min(n), n, |_, i| {
+                    let src = (base + offs[i]) as *const u8;
+                    std::ptr::copy_nonoverlapping(src, bufs[i] as *mut u8, len);
+                    Ok(())
+                });
+            }
+            for i in 0..n {
+                let at = offs[i];
+                std::slice::from_raw_parts_mut(bufs[i] as *mut u8, len).copy_from_slice(&mem[at..at + len]);
+            }
+            return Ok(());
+        }
+        let mut mem = m.write().unwrap();
+        let offs = check_offsets(mem.len())?;
+        let distinct = (0..n).all(|i| !blocks[i + 1..].contains(&blocks[i]));
+        if distinct {
+            let base = mem.as_mut_ptr() as usize;
+            return par_for(THREADS.min(n), n, |_, i| {
+                let dst = (base + offs[i]) as *mut u8;
+                std::ptr::copy_nonoverlapping(bufs[i] as *const u8, dst, len);
+                Ok(())
+            });
+        }
+        for i in 0..n {
+            let at = offs[i];
+            mem[at..at + len].copy_from_slice(std::slice::from_raw_parts(bufs[i] as *const u8, len));
+        }
+        return Ok(());
+    }
     par_for(THREADS.min(n), n, |_, i| {
         if write {
             t.write_block(blocks[i], std::slice::from_raw_parts(bufs[i] as *const u8, len))
@@ -310,6 +402,7 @@ unsafe fn batch(
 }
 
 /// Writes `n` blocks at once, block `blocks[i]` from `bufs[i]`, on up to 8 threads.
+/// On `mem:` stores, duplicate destination block IDs fall back to sequential order (last entry wins).
 ///
 /// # Safety
 /// `t` must be a live store; `blocks` and `bufs` hold `n` entries, each buffer valid for g6kv_tier_block_bytes reads.
@@ -327,6 +420,8 @@ pub unsafe extern "C" fn g6kv_tier_write_many(
 }
 
 /// Reads `n` blocks at once, block `blocks[i]` into `bufs[i]`, on up to 8 threads.
+/// On `mem:` stores, mutually disjoint destination ranges copy in parallel (even for repeated source block IDs);
+/// overlapping destination byte ranges fall back to sequential order (last entry wins).
 ///
 /// # Safety
 /// As g6kv_tier_write_many, each buffer valid for g6kv_tier_block_bytes writes.
@@ -515,5 +610,117 @@ pub unsafe extern "C" fn g6kv_tier_ram_stats(t: *const Blocks, out: *mut u64) ->
             0
         }
         _ => -1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mem_open_rejects_size_overflow() {
+        assert_eq!(
+            Blocks::open("mem:", "t", usize::MAX, 1).err().map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidInput)
+        );
+        assert_eq!(
+            Blocks::open("mem:", "t", ALIGN, u64::MAX).err().map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidInput)
+        );
+        let over_blocks = (usize::MAX / ALIGN) as u64 + 1;
+        assert_eq!(
+            Blocks::open("mem:", "t", ALIGN, over_blocks).err().map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidInput)
+        );
+        // Product fits usize but exceeds Vec<u8>'s max legal allocation (isize::MAX): must fail without allocating/panicking.
+        let over_isize_blocks = ((isize::MAX as usize) / ALIGN + 1) as u64;
+        let total = ALIGN.checked_mul(over_isize_blocks as usize).unwrap();
+        assert!(total > isize::MAX as usize);
+        assert_eq!(
+            Blocks::open("mem:", "t", ALIGN, over_isize_blocks).err().map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidInput)
+        );
+        let spec = CString::new("mem:").unwrap();
+        let name = CString::new("t").unwrap();
+        let mut out: *mut Blocks = std::ptr::null_mut();
+        unsafe {
+            assert_eq!(g6kv_tier_open(spec.as_ptr(), name.as_ptr(), ALIGN as u64, over_isize_blocks, &mut out), -1);
+            assert!(out.is_null());
+        }
+        // Zero-block mem store succeeds cleanly without calling alloc_zeroed(0)
+        let empty = Blocks::open("mem:", "t", ALIGN, 0).unwrap();
+        assert_eq!(empty.blocks(), 0);
+        assert_eq!(empty.block_bytes(), ALIGN);
+    }
+
+    #[test]
+    fn mem_batch_read_ranges_disjoint_check() {
+        assert!(ranges_disjoint(&[], 4096));
+        assert!(ranges_disjoint(&[100], 4096));
+        assert!(ranges_disjoint(&[100, 100], 0));
+        // Adjacent non-overlapping ranges in either order
+        assert!(ranges_disjoint(&[0, 4096, 8192], 4096));
+        assert!(ranges_disjoint(&[8192, 0, 4096], 4096));
+        // Identical or partially overlapping destinations
+        assert!(!ranges_disjoint(&[4096, 4096], 4096));
+        assert!(!ranges_disjoint(&[4096, 4096 + 64], 4096));
+        assert!(!ranges_disjoint(&[8192, 4096 + 4095, 0], 4096));
+        // Address arithmetic overflow must fall back to serial
+        assert!(!ranges_disjoint(&[0, usize::MAX - 16], 4096));
+    }
+
+    #[test]
+    fn mem_batch_parallel_and_duplicate_roundtrip() {
+        let store = Blocks::open("mem:", "t", 5000, 8).unwrap();
+        let slot = store.block_bytes();
+        assert_eq!(slot, 8192);
+        let mut w0 = vec![0x11u8; slot];
+        let mut w1 = vec![0x22u8; slot];
+        let mut w2 = vec![0x33u8; slot];
+        let ids = [5u64, 1u64, 7u64];
+        let mut wptrs = [w0.as_mut_ptr() as *mut c_void, w1.as_mut_ptr() as *mut c_void, w2.as_mut_ptr() as *mut c_void];
+        unsafe {
+            assert_eq!(g6kv_tier_write_many(&store, ids.len(), ids.as_ptr(), wptrs.as_mut_ptr()), 0);
+            let mut r0 = vec![0u8; slot];
+            let mut r1 = vec![0u8; slot];
+            let mut r2 = vec![0u8; slot];
+            let mut rptrs = [r0.as_mut_ptr() as *mut c_void, r1.as_mut_ptr() as *mut c_void, r2.as_mut_ptr() as *mut c_void];
+            assert_eq!(g6kv_tier_read_many(&store, ids.len(), ids.as_ptr(), rptrs.as_mut_ptr()), 0);
+            assert_eq!(r0, w0);
+            assert_eq!(r1, w1);
+            assert_eq!(r2, w2);
+            // Repeated source block IDs into separate disjoint output buffers stay on the parallel path
+            let rep_ids = [5u64, 5u64, 5u64];
+            let mut rr0 = vec![0u8; slot];
+            let mut rr1 = vec![0u8; slot];
+            let mut rr2 = vec![0u8; slot];
+            let mut rrptrs =
+                [rr0.as_mut_ptr() as *mut c_void, rr1.as_mut_ptr() as *mut c_void, rr2.as_mut_ptr() as *mut c_void];
+            assert_eq!(g6kv_tier_read_many(&store, rep_ids.len(), rep_ids.as_ptr(), rrptrs.as_mut_ptr()), 0);
+            assert_eq!(rr0, w0);
+            assert_eq!(rr1, w0);
+            assert_eq!(rr2, w0);
+            // Identical read destinations fall back to sequential order (last entry wins)
+            let mut r_same = vec![0u8; slot];
+            let same_ids = [5u64, 7u64];
+            let mut same_ptrs = [r_same.as_mut_ptr() as *mut c_void, r_same.as_mut_ptr() as *mut c_void];
+            assert_eq!(g6kv_tier_read_many(&store, same_ids.len(), same_ids.as_ptr(), same_ptrs.as_mut_ptr()), 0);
+            assert_eq!(r_same, w2);
+            // Partially overlapping read destinations fall back to sequential order without racing
+            let mut r_ov = vec![0u8; slot + 64];
+            let ov_ids = [5u64, 7u64];
+            let mut ov_ptrs = [r_ov.as_mut_ptr() as *mut c_void, r_ov.as_mut_ptr().add(64) as *mut c_void];
+            assert_eq!(g6kv_tier_read_many(&store, ov_ids.len(), ov_ids.as_ptr(), ov_ptrs.as_mut_ptr()), 0);
+            assert!(r_ov[..64].iter().all(|&b| b == 0x11));
+            assert!(r_ov[64..].iter().all(|&b| b == 0x33));
+            // Duplicate target block writes sequentially (last writer wins)
+            let dup_ids = [1u64, 1u64];
+            let mut dup_ptrs = [w0.as_mut_ptr() as *mut c_void, w2.as_mut_ptr() as *mut c_void];
+            assert_eq!(g6kv_tier_write_many(&store, dup_ids.len(), dup_ids.as_ptr(), dup_ptrs.as_mut_ptr()), 0);
+            let mut rdup = vec![0u8; slot];
+            let mut rdup_ptr = [rdup.as_mut_ptr() as *mut c_void];
+            assert_eq!(g6kv_tier_read_many(&store, 1, &1u64, rdup_ptr.as_mut_ptr()), 0);
+            assert_eq!(rdup, w2);
+        }
     }
 }

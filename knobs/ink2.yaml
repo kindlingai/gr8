@@ -81,6 +81,17 @@ knobs:
     doc: >-
       1 (the default) = on TP=1, capture and replay CUDA graphs for decode, verify, and MTP draft steps.
       0 = launch kernels directly on the stream without CUDA graph capture.
+  GR8_INK2_MAX_GRAPHS:
+    scope: local
+    kind: int
+    default: "64"
+    values: "0.."
+    legacy: []
+    doc: >-
+      Maximum number of instantiated CUDA graph executables kept in each Inkling-2 LRU graph cache
+      (forward and MTP draft) when GR8_INK2_GRAPH=1. Older executables are destroyed via cudaGraphExecDestroy
+      before capturing new shapes so VRAM stays bounded across long multi-concurrency runs. 0 disables the
+      proactive LRU cap (OOM eviction and eager fallback still apply).
   GR8_INK2_PROFILE:
     scope: local
     kind: flag
@@ -380,3 +391,100 @@ knobs:
     doc: >-
       Optional 6-float override (main0,main_row,draft0,draft_sess,chain0,chain_sess) for the GR8_S2_ADAPT=1
       speculative cost model in Inkling-2 builds. Every rank must agree.
+  GR8_INK2_KV_FMT:
+    scope: agree
+    kind: text
+    default: "bf16"
+    values: "bf16|0|fp8|1|int4|2|int4a|3"
+    legacy: []
+    doc: >-
+      Global-attention KV cache storage format for Inkling-2: bf16 (or 0, the default), fp8 (or 1),
+      int4 (or 2), or int4a (or 3, asymmetric per-head-group INT4 with 10 KiB/tok; int4/int4a require
+      head_dim % 32 == 0). Every rank must agree.
+  GR8_INK2_GLOB_SPAN:
+    scope: local
+    kind: int
+    unset: "2048 when --cap >= 524288, 1024 when --cap >= 262144, else 256"
+    values: "64.."
+    legacy: []
+    doc: >-
+      Split-K key-value span in tokens (must be a positive multiple of 64) used by Inkling-2 global-attention
+      decode and verify kernels.
+  GR8_INK2_REUSE_MIN_TOK:
+    scope: agree
+    kind: int
+    default: "512"
+    values: "0.."
+    legacy: []
+    doc: >-
+      Minimum token length (and new-token delta for prompt-end and request-end snapshots) required before
+      capturing Inkling-2 prefix-reuse snapshots into the block store. Skips synchronous capture overhead on
+      short requests while caching long prompts and multi-turn conversations. 0 captures every non-empty request.
+      Every rank must agree.
+  GR8_INK2_REUSE_TAIL_GUARD:
+    scope: agree
+    kind: int
+    default: "256"
+    values: "0.."
+    legacy: []
+    doc: >-
+      Pre-tail prefix checkpoint guard in tokens (floored to a 64-token page boundary) captured once during long
+      cold Inkling-2 prefills when --reuse-prefix is active, so follow-up requests sharing the document prefix
+      with a different trailing question hit the prefix cache. 0 disables pre-tail checkpoints. Every rank must agree.
+  GR8_INK2_MSG_TC:
+    scope: agree
+    kind: flag
+    default: "0"
+    values: "0|1"
+    legacy: []
+    doc: >-
+      1 = use the fused Blackwell Tensor Core message-gate kernel for looped Inkling-2 layers when M > 64.
+      0 (the default) uses the standard BF16/FP32 message-gate path. Every rank must agree.
+  GR8_INK2_PF_ATTN_V2:
+    scope: agree
+    kind: flag
+    default: "0"
+    values: "0|1"
+    legacy: []
+    doc: >-
+      1 = use the zero-spill v2 tensor-core prefill attention kernel on Inkling-2 when GR8_INK2_TC_PREFILL_ATTN=1.
+      0 (the default) preserves existing prefill attention dispatch (v1 fast kernel for local and BF16 global KV,
+      stock TC kernel for quantized global KV). Every rank must agree.
+  GR8_INK2_PF_ATTN_FP8:
+    scope: agree
+    kind: flag
+    default: "1"
+    values: "0|1"
+    legacy: []
+    doc: >-
+      1 (the default on SM120/SM121 Blackwell) = use the double-buffered FP8 tensor-core prefill attention kernel
+      for Inkling-2 global attention when GR8_INK2_TC_PREFILL_ATTN=1, GR8_INK2_PF_ATTN_V2=1, and global KV format is
+      fp8. 0 forces the BF16 v2 tensor-core prefill attention kernel. Every rank must agree.
+  GR8_INK2_DEC_GRP_TC:
+    scope: local
+    kind: flag
+    default: "0"
+    values: "0|1"
+    legacy: []
+    doc: >-
+      1 = use the grouped multi-session FlashDecode tensor-core attention kernel for Inkling-2 decode and verify
+      attention steps (both global and local). 0 (the default) uses the per-row decode attention kernel.
+  GR8_INK2_DF2_MX8:
+    scope: agree
+    kind: flag
+    default: "1"
+    values: "0|1"
+    legacy: []
+    doc: >-
+      1 (the default on SM120/SM121 Blackwell with 4+ slots) = quantize the Inkling-2 DFlash drafter body projections
+      and batched LM head (S >= 4) to MXFP8 for faster multi-session drafting. 0 keeps the Q4/Q8 drafter body and
+      Head2/BF16 LM head. Every rank must agree.
+  GR8_INK2_DF2_ATTN_TC:
+    scope: agree
+    kind: flag
+    default: "1"
+    values: "0|1"
+    legacy: []
+    doc: >-
+      1 (the default on SM80+) = use the shared-KV FP16 tensor-core attention kernel inside the Inkling-2 DFlash
+      drafter. 0 uses the scalar attention fallback. Every rank must agree.

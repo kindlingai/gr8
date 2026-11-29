@@ -768,7 +768,7 @@ int main(int argc, char** argv)
             else if (s2mode) DR[r].d.s2_pool_slots = (int)prompts.size();
             if (s2mode && !s2_below && knob::test_s2_pool()) DR[r].d.s2_pool_pages = (int)*knob::test_s2_pool();
 #endif
-            if (mtp_split) { DR[r].d.qs.mode = 1; DR[r].d.qs.iq = true; DR[r].d.qs.eh = true; }   // as g6m4
+            if (mtp_split) { DR[r].d.qs.mode = mtp_last ? 2 : 1; DR[r].d.qs.iq = true; DR[r].d.qs.eh = true; }   // as g6m4
             build_draft(DR[r], R[r], rfind(r), cap, fd, stepp_d, st, MP ? pf_attn_rows(MP) : MX);
             qs_loop_attach(DR[r].d, qsl_d, stepp_d);
             build_draft_head_i4(DR[r], dhead, st);
@@ -1262,12 +1262,12 @@ int main(int argc, char** argv)
         }
         if (pf_qo && c == 0)            // the owners normed and published c1 in their attention block
         {
-            deliver_l(l, 1, M, 2, HID * 2);
+            deliver_l(l, 1, M, 2, pf_comm_ag_row_bytes());
             for (Model& m : R) pf_consume_ag(L[m.rank], 0, M, L[m.rank].*out, st);
             return;
         }
         for (Model& m : R) pf_consume_rs(L[m.rank], c, M, w(m), L[m.rank].*out, st);
-        deliver_l(l, 2 * c + 1, M, 2, HID * 2);
+        deliver_l(l, 2 * c + 1, M, 2, pf_comm_ag_row_bytes());
         for (Model& m : R) pf_consume_ag(L[m.rank], c, M, L[m.rank].*out, st);
     };
     // the consume of layer i's MLP partial (c2 / c3 in the RS form; GR8_PF_OWN: c3 carries the owner records)
