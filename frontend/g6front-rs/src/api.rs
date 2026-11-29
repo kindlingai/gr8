@@ -645,6 +645,13 @@ async fn chat_prepare(st: &'static State, body: &Map<String, Value>, raw: &[u8])
             let (t, cf) = dialect::ink_thinking_off(text, agp_on, allow_tools);
             text = t;
             ink_content_first = cf;
+        } else if th.off
+            && st.dialect == Dialect::Glm
+            && !images.is_empty()
+            && image_model(st) == crate::vision::Model::Glm53v
+            && !cfm_on
+        {
+            text = dialect::glm_thinking_off(text, agp_on);
         }
         text
     };
@@ -1054,6 +1061,19 @@ async fn chat(st: &'static State, req: Request<Incoming>) -> Response<HttpBody> 
                 gen.thinking(end, None);
             } else {
                 gen.thinking(end, (limit > 0).then_some(Budget { limit, close: &st.tok.think_close }));
+            }
+            // GLM-5.3 vision beta checkpoints may hit EOS inside `<think>` without emitting `</think>`. If that
+            // happens on a multimodal request, inject `think_close` and run one continuation so clients receive a
+            // populated `content` reply; replies that close `</think>` naturally incur zero overhead.
+            if !thinking_off
+                && !cr.cfm_on
+                && cr.force.is_empty()
+                && st.dialect == Dialect::Glm
+                && !gen.params.gen.images.is_empty()
+                && image_model(st) == crate::vision::Model::Glm53v
+                && gen.params.gen.logprobs.is_none()
+            {
+                gen.close_think_on_eos(&st.tok.think_close);
             }
         }
     }
@@ -2958,6 +2978,13 @@ async fn tokenize(st: &'static State, req: Request<Incoming>) -> Response<HttpBo
                             && !matches!(choice, ToolChoice::None);
                         text = dialect::ink_thinking_off(text, agp_on, allow_tools).0;
                     }
+                } else if th.off
+                    && st.dialect == Dialect::Glm
+                    && !images.is_empty()
+                    && image_model(st) == crate::vision::Model::Glm53v
+                    && !truthy(Some(&cfm))
+                {
+                    text = dialect::glm_thinking_off(text, agp_on);
                 }
                 let ids = st
                     .tok
