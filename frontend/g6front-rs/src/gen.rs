@@ -110,7 +110,10 @@ pub struct Generation {
     /// `</think>` while the reply is inside the think block its prompt opened
     think_end: Option<u32>,
     budget: Option<Budget>,
-    /// the reply's ids while a budget may still cut it, or always with `keep_reply`: a continuation's prompt needs them
+    /// optional close sequence injected once if the engine hits EOS (`reason == "stop"`) while still inside an
+    /// unclosed `<think>` block (GLM-5.3 vision beta), followed by one continuation to emit `content`
+    close_think_on_eos: Option<&'static [u32]>,
+    /// the reply's ids while a budget/EOS-close may still cut it, or always with `keep_reply`
     reply: Vec<u32>,
     /// `res.text`'s length before each token of `reply` (the repeated-tool-call guard cuts the reply at a text position)
     offsets: Vec<usize>,
@@ -185,6 +188,7 @@ impl Generation {
             done: false,
             think_end: None,
             budget: None,
+            close_think_on_eos: None,
             reply: Vec::new(),
             offsets: Vec::new(),
             keep_reply: false,
@@ -273,6 +277,14 @@ impl Generation {
         self.budget = budget.filter(|b| b.limit > 0 && !b.close.is_empty());
     }
 
+    /// If the engine stops (`finish_reason == "stop"`) while still inside an unclosed `<think>` block, inject `close`
+    /// once and run one continuation from `prompt + reply + close` so clients receive a populated `content` reply.
+    pub fn close_think_on_eos(&mut self, close: &'static [u32]) {
+        if !close.is_empty() {
+            self.close_think_on_eos = Some(close);
+        }
+    }
+
     pub fn start(&mut self, engine: &Arc<Engine>) -> Result<(), ApiError> {
         if !engine.ready() {
             return Err(ApiError::new(503, "engine not connected", None));
@@ -359,6 +371,30 @@ impl Generation {
                         "length" => "length",
                         other => intern(other),
                     };
+                    if reason == "stop" && self.think_end.is_some() && self.res.completion_tokens > 0 {
+                        if let Some(close) = self.close_think_on_eos.take() {
+                            // Strip any trailing stop token (e.g. EOS) that triggered `Finish` before injecting `close`.
+                            while self.reply.last().is_some_and(|&t| self.params.gen.stop_ids.contains(&i64::from(t))) {
+                                self.reply.pop();
+                                self.offsets.pop();
+                                self.res.completion_tokens = self.res.completion_tokens.saturating_sub(1);
+                                self.res.reasoning_tokens = self.res.reasoning_tokens.saturating_sub(1);
+                                if self.keep {
+                                    self.res.ids.pop();
+                                    self.res.logprobs.pop();
+                                }
+                            }
+                            if (self.res.completion_tokens as u64) < self.params.gen.max_tokens {
+                                self.stream = None;
+                                self.done = false;
+                                let step = self.inject_think_close(close, Step::default());
+                                if step.finish_reason.is_some() {
+                                    self.done = true;
+                                }
+                                return Ok(Some(step));
+                            }
+                        }
+                    }
                     self.res.finish_reason = Some(reason);
                     if reason == "stop" {
                         if let Some(sid) = fin.stop_id {
@@ -441,8 +477,8 @@ impl Generation {
         let mut prompt = Vec::with_capacity(self.prompt.len() + self.reply.len());
         prompt.extend_from_slice(&self.prompt);
         prompt.extend_from_slice(&self.reply);
-        let n = self.reply.len() as u64;
-        p.max_tokens -= n; // close_think() ends the reply when the close reaches max_tokens
+        let n = self.res.completion_tokens as u64;
+        p.max_tokens = p.max_tokens.saturating_sub(n); // close_think() ends the reply when the close reaches max_tokens
         p.min_tokens = p.min_tokens.saturating_sub(n);
         p.prompt_logprobs = None;
         self.runs += 1;
@@ -454,15 +490,22 @@ impl Generation {
         Ok(())
     }
 
-    /// After a budget cut: end the cut run, then go on from the prompt, the reply and the close.
+    /// After a budget or EOS-unclosed-think cut: end any active run, then go on from the prompt, the reply and the close.
     async fn continue_after_close(&mut self) -> Result<(), ApiError> {
-        if self.stream.is_none() {
+        if self.engine.is_none() {
             return Ok(());
         }
-        self.end_run().await?;
-        self.start_continuation(self.params.gen.clone())?;
+        if self.stream.is_some() {
+            self.end_run().await?;
+        }
+        let mut p = self.params.gen.clone();
+        p.insert = None;
+        if self.think_end.is_none() {
+            p.think_end = None;
+        }
+        self.start_continuation(p)?;
         if !self.keep_reply {
-            self.reply.clear(); // a budget cuts once, and only `resample` needs the reply again
+            self.reply.clear(); // a close cuts once, and only `resample` needs the reply again
             self.offsets.clear();
         }
         Ok(())
@@ -544,15 +587,32 @@ impl Generation {
     }
 
     /// Put the budget's close in place of the next token. `max_tokens` may cut the close short.
-    fn close_think(&mut self, mut step: Step) -> Step {
+    fn close_think(&mut self, step: Step) -> Step {
         // the close goes into `reply` (the continuation's prompt) while the budget is still set
         let close = self.budget.as_ref().map_or(&[][..], |b| b.close);
+        self.inject_think_close(close, step)
+    }
+
+    fn inject_think_close(&mut self, close: &'static [u32], mut step: Step) -> Step {
         let room = (self.params.gen.max_tokens as usize).saturating_sub(self.res.completion_tokens);
+        // keep pushing into `reply` during `close` even when `budget` is None (EOS unclosed-think cut)
+        let keep_for_close = self.close_think_on_eos.is_none() && self.budget.is_none() && !self.keep_reply;
+        if keep_for_close {
+            self.keep_reply = true;
+        }
         for &tid in close.iter().take(room) {
             match self.push(tid, None, &mut step) {
                 Push::Text => {}
-                Push::StopStr => return step,
+                Push::StopStr => {
+                    if keep_for_close {
+                        self.keep_reply = false;
+                    }
+                    return step;
+                }
                 Push::StopId => {
+                    if keep_for_close {
+                        self.keep_reply = false;
+                    }
                     // the request named a token of the close as a stop id: the reply ends on it
                     let reason = self.stop_id_reason(tid as i64);
                     self.res.finish_reason = Some("stop");
@@ -564,7 +624,11 @@ impl Generation {
                 }
             }
         }
+        if keep_for_close {
+            self.keep_reply = false;
+        }
         self.budget = None;
+        self.close_think_on_eos = None;
         if self.res.completion_tokens as u64 >= self.params.gen.max_tokens {
             self.res.finish_reason = Some("length");
             step.text = self.release(true);
@@ -583,7 +647,7 @@ impl Generation {
         if self.keep {
             self.res.ids.push(tid);
         }
-        if self.budget.is_some() || self.keep_reply {
+        if self.budget.is_some() || (self.close_think_on_eos.is_some() && self.think_end.is_some()) || self.keep_reply {
             self.reply.push(tid);
             self.offsets.push(self.res.text.len());
         }
@@ -1266,5 +1330,60 @@ mod tests {
         let (_, g) = run_with(&fake, &[Z, THINK], params(20, 0), 0, true, true).await;
         assert_eq!(g.res.completion_tokens, 20);
         assert_eq!(g.res.step_stats, None);
+    }
+
+    #[tokio::test]
+    async fn close_think_on_eos_continues_unclosed_think_and_skips_naturally_closed() {
+        // Run 0 ends at EOS inside `<think>` (no `</think>`); Run 1 (prompt contains `</think>`) emits answer `y y`.
+        let fake = fake_engine(|g| {
+            let p = g["prompt"].as_array().unwrap();
+            if p.contains(&json!(END)) {
+                vec![Y, Y, EOS]
+            } else {
+                vec![A, A, EOS]
+            }
+        })
+        .await;
+        let t = tok();
+        let mut g = Generation::new(t, format!("chatcmpl-{}", crate::util::hex_id()), PROMPT.to_vec(), params(50, 0), false, true);
+        g.thinking(END, None);
+        g.close_think_on_eos(&t.think_close);
+        g.start(&fake.engine).unwrap();
+        let mut parser = crate::parser::GlmParser::new(None, &json!("auto"), true);
+        let mut streamed_reasoning = String::new();
+        let mut streamed_content = String::new();
+        while let Some(s) = g.next().await.unwrap() {
+            if let Some(d) = parser.delta(&s.text, s.finish_reason.is_some()) {
+                if let Some(r) = d.reasoning {
+                    streamed_reasoning.push_str(&r);
+                }
+                if let Some(c) = d.content {
+                    streamed_content.push_str(&c);
+                }
+            }
+        }
+        let gens = fake.gens.lock().unwrap().clone();
+        assert_eq!(gens.len(), 2, "expected 1 continuation after unclosed <think> EOS");
+        // Stripped EOS before injecting think_close into the continuation prompt.
+        let cont_prompt: Vec<u64> = gens[1]["prompt"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect();
+        assert!(!cont_prompt.contains(&(EOS as u64)), "EOS leaked into continuation prompt: {cont_prompt:?}");
+        assert!(cont_prompt.contains(&(END as u64)), "think_close missing from continuation prompt: {cont_prompt:?}");
+        assert_eq!(g.res.finish_reason, Some("stop"));
+        assert_eq!(g.res.text, "aa\n</think>\n\nyy");
+        assert_eq!(streamed_reasoning, "aa");
+        assert_eq!(streamed_content, "\n\nyy");
+        let parsed = crate::parser::GlmParser::new(None, &json!("auto"), true).parse_full(&g.res.text);
+        assert_eq!(parsed.reasoning.as_deref(), Some("aa"));
+        assert_eq!(parsed.content.as_deref(), Some("\n\nyy"));
+
+        // Naturally closed `</think>` incurs zero extra runs.
+        let fake2 = fake_engine(closes_early).await;
+        let mut g2 = Generation::new(t, format!("chatcmpl-{}", crate::util::hex_id()), PROMPT.to_vec(), params(50, 0), false, true);
+        g2.thinking(END, None);
+        g2.close_think_on_eos(&t.think_close);
+        g2.start(&fake2.engine).unwrap();
+        while g2.next().await.unwrap().is_some() {}
+        assert_eq!(fake2.gens.lock().unwrap().len(), 1, "naturally closed </think> must not continue");
+        assert_eq!(g2.res.text, "aa</think>yy");
     }
 }

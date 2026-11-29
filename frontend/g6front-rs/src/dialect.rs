@@ -506,6 +506,15 @@ pub fn hf_thinking_off(mut text: String, add_generation_prompt: bool) -> String 
     text
 }
 
+/// Close an unclosed generation-prompt `<think>` block when thinking is off on GLM-5.3 vision (`glm53v`),
+/// matching `...<|assistant|><think></think>` so both streaming and non-streaming replies emit `content` directly.
+pub fn glm_thinking_off(mut text: String, add_generation_prompt: bool) -> String {
+    if add_generation_prompt && pyjson::py_rstrip(&text).ends_with("<think>") {
+        text.push_str("</think>");
+    }
+    text
+}
+
 /// What a forced `tool_choice` puts at the start of the reply on `--dialect hf`: a standard JSON `<tool_call>` block.
 pub fn hf_forced_text(name: Option<&str>) -> String {
     match name {
@@ -1050,6 +1059,15 @@ mod tests {
             "<|im_start|>assistant\n<think>\n\n</think>\n\n"
         );
         assert_eq!(hf_thinking_off("<|im_start|>assistant\n<think>".into(), false), "<|im_start|>assistant\n<think>");
+        assert_eq!(
+            glm_thinking_off("[gMASK]<sop><|user|><|begin_of_image|><|image|><|end_of_image|>hi<|assistant|><think>".into(), true),
+            "[gMASK]<sop><|user|><|begin_of_image|><|image|><|end_of_image|>hi<|assistant|><think></think>"
+        );
+        assert_eq!(
+            glm_thinking_off("<|assistant|><think></think>".into(), true),
+            "<|assistant|><think></think>"
+        );
+        assert_eq!(glm_thinking_off("<|assistant|><think>".into(), false), "<|assistant|><think>");
         assert_eq!(hf_forced_text(Some("foo")), "<tool_call>\n{\"name\": \"foo\", \"arguments\": ");
         assert_eq!(hf_forced_text(None), "<tool_call>\n{\"name\": \"");
     }
