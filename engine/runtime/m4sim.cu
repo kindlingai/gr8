@@ -1262,12 +1262,12 @@ int main(int argc, char** argv)
         }
         if (pf_qo && c == 0)            // the owners normed and published c1 in their attention block
         {
-            deliver_l(l, 1, M, 2, HID * 2);
+            deliver_l(l, 1, M, 2, pf_comm_ag_row_bytes());
             for (Model& m : R) pf_consume_ag(L[m.rank], 0, M, L[m.rank].*out, st);
             return;
         }
         for (Model& m : R) pf_consume_rs(L[m.rank], c, M, w(m), L[m.rank].*out, st);
-        deliver_l(l, 2 * c + 1, M, 2, HID * 2);
+        deliver_l(l, 2 * c + 1, M, 2, pf_comm_ag_row_bytes());
         for (Model& m : R) pf_consume_ag(L[m.rank], c, M, L[m.rank].*out, st);
     };
     // the consume of layer i's MLP partial (c2 / c3 in the RS form; GR8_PF_OWN: c3 carries the owner records)
