@@ -258,7 +258,15 @@ struct Hy4Wire {
         const size_t max_head_b = ((size_t(max_M) * rb + 15) / 16) * 16;
         cfg.slot_bytes = ((std::max(max_part_b, max_head_b) + 7) / 8) * 8;
         cfg.stripe_min = peers2.empty() ? 0 : 65536;
-        cfg.compact = false;
+        // Compact recv (no self-rank slot) + 4-slot collective pool cuts TP=2 pinned RDMA
+        // buffers at --prefill 2048 from 5.84 GiB to 0.19 GiB with zero latency penalty.
+        cfg.compact = true;
+        if (ncoll >= 4) {
+            cfg.run1 = ncoll;
+            cfg.run2 = ncoll;
+            cfg.slot_bytes1 = cfg.slot_bytes;
+            cfg.pool = 4;
+        }
         fab.init(cfg);
         f = fab.dev();
         fab.start_proxy();

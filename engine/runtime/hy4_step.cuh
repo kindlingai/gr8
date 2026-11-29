@@ -561,6 +561,7 @@ struct Engine {
     hy4::DenseMlpScratch dense_sc{};
     hy4::MoeScratch moe_sc{};
 
+    int head_cap = 0;
     float* head_logits = nullptr;
     uint8_t* head_dev_pkt = nullptr;
     uint8_t* head_host_parts = nullptr;
@@ -1335,7 +1336,10 @@ struct Engine {
             }
         }
 
-        head_logits  = dalloc<float>(size_t(Mmax) * max_vr);
+        // Stream [M, vr] FP32 lm_head logits in strips of head_cap rows so large --prefill
+        // chunks (2048/4096) do not burn 1-2 GiB of idle FP32 vocab scratch.
+        head_cap     = std::min(Mmax, std::max(64, dfly_w_max));
+        head_logits  = dalloc<float>(size_t(head_cap) * max_vr);
         head_dev_pkt = dalloc<uint8_t>(size_t(Mmax) * head_row_bytes(o.nc));
         HY4_CK(cudaHostAlloc(&head_host_parts, size_t(o.nr) * Mmax * head_row_bytes(o.nc), cudaHostAllocDefault));
         HY4_CK(cudaHostAlloc(&h_meta_pinned, size_t(5) * Mmax * sizeof(int), cudaHostAllocDefault));
@@ -1794,17 +1798,21 @@ struct Engine {
             const int r = o.rank0 + i;
             const int vr = v_rows[size_t(i)];
             const int v0 = v_lo[size_t(i)];
-            hy4::linear_bf16_f32(blas, mixed_ln, lm_head[size_t(i)], head_logits, M, vr, geom::HID, stream);
-            if (out_full_logits) {
-                HY4_CK(cudaStreamSynchronize(stream));
-                std::vector<float> tmp(size_t(M) * vr);
-                HY4_CK(cudaMemcpy(tmp.data(), head_logits, tmp.size() * sizeof(float), cudaMemcpyDeviceToHost));
-                for (int m = 0; m < M; ++m) {
-                    std::memcpy(out_full_logits->data() + size_t(m) * geom::VOCAB + v0,
-                                tmp.data() + size_t(m) * vr, size_t(vr) * sizeof(float));
+            std::vector<float> tmp;
+            if (out_full_logits) tmp.resize(size_t(head_cap) * vr);
+            for (int m0 = 0; m0 < M; m0 += head_cap) {
+                const int mb = std::min(head_cap, M - m0);
+                hy4::linear_bf16_f32(blas, mixed_ln + size_t(m0) * geom::HID, lm_head[size_t(i)], head_logits, mb, vr, geom::HID, stream);
+                if (out_full_logits) {
+                    HY4_CK(cudaStreamSynchronize(stream));
+                    HY4_CK(cudaMemcpy(tmp.data(), head_logits, size_t(mb) * vr * sizeof(float), cudaMemcpyDeviceToHost));
+                    for (int m = 0; m < mb; ++m) {
+                        std::memcpy(out_full_logits->data() + size_t(m0 + m) * geom::VOCAB + v0,
+                                    tmp.data() + size_t(m) * vr, size_t(vr) * sizeof(float));
+                    }
                 }
+                ink2::k_ink2_head_pack<<<mb, 256, 0, stream>>>(head_logits, vr, v0, o.nc, head_dev_pkt + size_t(m0) * rb, rb);
             }
-            ink2::k_ink2_head_pack<<<M, 256, 0, stream>>>(head_logits, vr, v0, o.nc, head_dev_pkt, rb);
             HY4_CK(cudaMemcpyAsync(head_host_parts + static_cast<size_t>(r) * M * rb,
                                    head_dev_pkt, size_t(M) * rb, cudaMemcpyDeviceToHost, stream));
         }
