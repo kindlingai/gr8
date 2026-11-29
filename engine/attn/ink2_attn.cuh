@@ -73,6 +73,28 @@ __device__ __forceinline__ float2 attn_e4m3x2_to_f2(uint32_t b2)
 #endif
 }
 
+__device__ __forceinline__ void attn_ldsm_x4(const void* p, uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3)
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint32_t a = static_cast<uint32_t>(__cvta_generic_to_shared(p));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(a));
+#else
+    (void)p; r0 = r1 = r2 = r3 = 0u;
+#endif
+}
+
+__device__ __forceinline__ void attn_ldsm_x4_trans(const void* p, uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3)
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint32_t a = static_cast<uint32_t>(__cvta_generic_to_shared(p));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(a));
+#else
+    (void)p; r0 = r1 = r2 = r3 = 0u;
+#endif
+}
+
 // CTA = (row, K / V head). kv_new [M][2][nk]. pages != nullptr: also into the row's page in format kv_fmt.
 __global__ void __launch_bounds__(ACT) k_ink2_kv_prep(const uint16_t* kc, const uint16_t* vc, uint16_t* kv_new, uint16_t* pages, const int* page_table, int max_pps, Rows rw, int nkv, int hd, int kv_fmt)
 {
@@ -1195,6 +1217,16 @@ inline bool& pf_fast_attn_enabled()
     static bool on = true;
     return on;
 }
+inline bool& pf_attn_v2_enabled()
+{
+    static bool on = false;
+    return on;
+}
+inline bool& pf_attn_fp8_enabled()
+{
+    static bool on = mx8::mx8_supported();
+    return on;
+}
 inline bool& dec_fast_attn_enabled()
 {
     static bool on = true;
@@ -1327,7 +1359,22 @@ inline void attn_forward(const AttnGeom& g, const AttnWeights& w, const AttnStat
             k_ink2_attn_qr_prep<<<M * g.nh_q, ACT, 0, st>>>(wk.q_raw, wk.r_raw, w.q_clip, w.rel_clip, rw, g.nh_q, hd, g.rel_dim, g.log_scale_base, g.global ? 1 : 0);
             a.m0 = 0;
             a.rows = M;
-            if (pf_fast_attn_enabled() && M >= 32 && g.gqa <= 3 && (!g.global || s.kv_fmt == KV_BF16))
+            if (pf_attn_v2_enabled() && M >= 32 && g.gqa <= 3)
+            {
+                if (pf_attn_fp8_enabled() && g.global && s.kv_fmt == KV_FP8)
+                {
+                    static const cudaError_t fp8attr = cudaFuncSetAttribute(k_ink2_attn_prefill_tc_fp8, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(attn_tc_fp8_smem(3)));
+                    if (fp8attr != cudaSuccess) throw std::runtime_error("ink2::attn_forward: shared memory of fp8 tensor-core kernel");
+                    k_ink2_attn_prefill_tc_fp8<<<dim3((M + 16 * FATC_NQB - 1) / (16 * FATC_NQB), g.nh_kv), FATC_NQB * g.gqa * 32, attn_tc_fp8_smem(g.gqa), st>>>(a, g.gqa, rpt);
+                }
+                else
+                {
+                    static const cudaError_t v2attr = cudaFuncSetAttribute(k_ink2_attn_prefill_tc_fast_v2, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(attn_tc_fast_v2_smem(3)));
+                    if (v2attr != cudaSuccess) throw std::runtime_error("ink2::attn_forward: shared memory of v2 fast tensor-core kernel");
+                    k_ink2_attn_prefill_tc_fast_v2<<<dim3((M + 16 * FATC_NQB - 1) / (16 * FATC_NQB), g.nh_kv), FATC_NQB * g.gqa * 32, attn_tc_fast_v2_smem(g.gqa), st>>>(a, g.gqa, rpt);
+                }
+            }
+            else if (pf_fast_attn_enabled() && M >= 32 && g.gqa <= 3 && (!g.global || s.kv_fmt == KV_BF16))
             {
                 static const cudaError_t fattr = cudaFuncSetAttribute(k_ink2_attn_prefill_tc_fast, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(attn_tc_fast_smem(3)));
                 if (fattr != cudaSuccess) throw std::runtime_error("ink2::attn_forward: shared memory of fast tensor-core kernel");
