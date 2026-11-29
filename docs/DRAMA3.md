@@ -16,9 +16,9 @@ Release repository: `https://huggingface.co/kindlingai/drama-3-exlr8` (EXLR8 tre
 
 | Variant | Manifest | Expert Width | Notes |
 |---|---|---:|---|
-| `bit200` | `exlr8-manifest-bit200.json` | 2.0 bpw (K2) | Smallest footprint / fastest expert bandwidth |
-| `bit300` | `exlr8-manifest-bit300.json` | 3.0 bpw (K3) | Default balanced variant (updated after Gate Q) |
-| `bit400` | `exlr8-manifest-bit400.json` | 4.0 bpw (K4) | Highest expert fidelity |
+| `bit200` | `exlr8-manifest-bit200.json` | 2.0 bpw (K2) | Smallest footprint (`9.56 GiB`) / fastest bandwidth; EN WER PASS, ZH CER `+0.306 pp` vs `+0.300 pp` Gate Q cap |
+| `bit300` | `exlr8-manifest-bit300.json` | 3.0 bpw (K3) | **Default balanced variant** (`13.31 GiB`, Gate Q PASS; launcher default in `tools/launch/models.py`) |
+| `bit400` | `exlr8-manifest-bit400.json` | 4.0 bpw (K4) | Highest expert fidelity (`17.06 GiB`, Gate Q PASS) |
 
 ## Launch & Smoke Test
 
@@ -95,6 +95,27 @@ Measured on one DGX Spark (GB10, `sm_121a`) with SHA-256 weight verification ena
 > ⁴ Pass 15's scalar FMA Split-K Trellis K4 kernel improved `m1` (`-5.0%`, `3.01× RT`), `m3` (`-2.7%`), and `m4` (`-1.1%`, `c=4` run 0 peak `5.93 audio-s/s`), but crossed over TensorCore `k_emb_tr_h16` at `M >= 6` (`m6` `31.12 -> 31.77 ms/step`, `+2.1%`, plus a run-3 host co-tenant blip on `c=4`/`c=8`). Pass 16 clamps Split-K dispatch to `M <= 4`, keeping TensorCore `k_emb_tr_h16` for `M >= 5`.
 >
 > ⁵ Pass 17 (`#675`) was validated on single-layer real EXLR8 `pmcgx` Gate E3 + 40-layer micro-benchmarks (`m1` `20.80 -> 11.46 ms`, `m4` `23.56 -> 16.93 ms` on `bit200`) while full 40-layer expert encoding completed; full live `tts_bench.py` sweeps across all 40 real layers (`bit200`/`bit300`/`bit400`) are recorded at Pass 18 (`#676`) in the Phase 2 table above.
+
+## Quality Evaluation (Gate Q)
+
+End-to-end generation parity across the full 40-layer EXLR8 release (`bit200`, `bit300`, `bit400`) against the FP8/BF16 reference (`ref`) on `seedtts-en` (`n = 1,088`, Whisper-large-v3 WER) and `seedtts-zh` (`n = 500`, Paraformer-zh CER), plus WavLM-large speaker similarity (`SIM`) and runaway rate (`6,352 / 6,352` utterances synthesized with `0` failures; `seed = 0`, `temperature = 0.7`, `top_p = 0.7`, `top_k = 30`, `max_new_tokens = 1024`).
+
+Gate Q pass thresholds: `ΔWER (EN) <= +0.30 pp`, `ΔCER (ZH) <= +0.30 pp`, `ΔSIM >= -0.010`, `Δrunaway <= +0.50 pp`. Default selection picks the smallest passing variant (`default_variant = bit300`).
+
+| Arm (Model VRAM) | `seedtts-en` WER (`Δ` vs `ref`) | `seedtts-zh` CER (`Δ` vs `ref`) | Speaker `SIM` EN / ZH (`Δmin`) | Runaway EN / ZH (`Δmax`) | Gate Q Verdict |
+|---|---:|---:|---:|---:|---|
+| `ref` (`35.93 GiB`) | `0.91%` (ref) | `6.18%` (ref) | `0.9332 / 0.9517` (ref) | `0.00% / 0.00%` (ref) | reference |
+| **`bit400`** (`17.06 GiB`) | `0.90%` (`-0.017 pp`) | `5.88%` (`-0.306 pp`) | `0.9320 / 0.9518` (`-0.0012`) | `0.00% / 0.00%` (`0.00 pp`) | **PASS** |
+| **`bit300`** (`13.31 GiB`) | `0.89%` (`-0.025 pp`) | `6.30%` (`+0.112 pp`) | `0.9306 / 0.9522` (`-0.0026`) | `0.00% / 0.00%` (`0.00 pp`) | **PASS (default)** |
+| `bit200` (`9.56 GiB`) | `0.88%` (`-0.033 pp`) | `6.49%` (`+0.306 pp`) | `0.9324 / 0.9511` (`-0.0008`) | `0.00% / 0.20%` (`+0.20 pp`) | FAIL *(ZH CER `+0.0056 pp` over cap)* |
+
+Teacher-forced hidden-state & logit parity on `256` held-out calibration sequences (`76,603` total rows / `57,372` semantic rows vs `ref`):
+
+| Variant | `final_hidden_cos` (mean) | Main Head Top-1 / Mean KL | 9-Head Residual Mean Top-1 / Mean KL |
+|---|---:|---:|---:|
+| `bit400` | `0.99805` | `89.75%` / `0.0146` | `81.88%` / `0.0257` |
+| `bit300` | `0.99700` | `87.69%` / `0.0206` | `81.12%` / `0.0293` |
+| `bit200` | `0.99259` | `83.35%` / `0.0467` | `78.56%` / `0.0433` |
 
 ## License & Attribution
 
