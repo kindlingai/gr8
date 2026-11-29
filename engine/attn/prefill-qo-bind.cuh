@@ -339,7 +339,23 @@ extern "C" int g6a_qo_run(G6AttnQo* p, G6AttnBinding* b, const G6AttnQoStep* s, 
 #endif
     cudaError_t e;
     gqi::prof_tick(st, 0);
-    if (p->kernel == 0) {
+    const bool use_fp8 = (p->kernel == 0) && knob::pf_attn_fp8() && (s->context > 1024);
+    if (use_fp8) {
+        const gqfp8::TableView tv = gqfp8::table_view(p->table, p->cap);
+#if G6_KV4
+        if (ga::kv4_fold())
+            gqfp8::prepass_kv4<true><<<(s->context + 7) / 8, 256, 0, st>>>((const uint8_t*)b->args.mla_cache, tv.table8, tv.kscale, p->bad, s->context);
+        else
+            gqfp8::prepass_kv4<false><<<(s->context + 7) / 8, 256, 0, st>>>((const uint8_t*)b->args.mla_cache, tv.table8, tv.kscale, p->bad, s->context);
+#else
+        gqfp8::prepass_fp8<<<(s->context + 7) / 8, 256, 0, st>>>((const uint8_t*)b->args.mla_cache, tv.table8, tv.kscale, p->bad, s->context);
+#endif
+        e = cudaGetLastError();
+        if (e != cudaSuccess) return int(e);
+        gqi::prof_tick(st, 1);
+        gqfp8::Args fa{p->q, tv.table8, tv.kscale, p->bad, s->ids, s->positions, p->ctxh, err, R, H, s->context, 0};
+        e = gqfp8::run<false>(fa, st);
+    } else if (p->kernel == 0) {
 #if G6_KV4
         if (knob::pf_attn_opt()) {
             if (ga::kv4_fold()) pf_attn_opt::prepass_opt<true><<<(s->context + 7) / 8, 256, 0, st>>>((const uint8_t*)b->args.mla_cache, p->table, p->bad, s->context);
@@ -374,6 +390,8 @@ extern "C" int g6a_qo_run(G6AttnQo* p, G6AttnBinding* b, const G6AttnQoStep* s, 
     gqi::prof_tick(st, 2);
 #if PF_QOBH
     if (p->kernel != 0)   // v1/R1 still produce FP32; preserve their cast.
+#else
+    if (!use_fp8)
 #endif
     gp::cast_half<<<(R * H * 512 + 255) / 256, 256, 0, st>>>(p->ctx, p->ctxh, R * H * 512);
     // UV: out[row][h*256 + 0..255] = UV_h (256 x 512) x ctxh[row][h]
