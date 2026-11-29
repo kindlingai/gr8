@@ -779,6 +779,8 @@ public:
         ink2::msg_bf16_enabled() = knob::ink2_msg_bf16();
         ink2::mx8::mx8_tc_min_m_ref() = static_cast<int>(knob::ink2_mx8_tc_min_m());
         ink2::msg_tc_enabled() = knob::ink2_msg_tc();
+        ink2::pf_attn_v2_enabled() = knob::ink2_pf_attn_v2();
+        ink2::pf_attn_fp8_enabled() = knob::ink2_pf_attn_fp8() && ink2::mx8::mx8_supported();
         {
             const std::string kf = o.kv_fmt.empty() ? std::string(knob::ink2_kv_fmt()) : o.kv_fmt;
             kv_fmt = ink2::KV_BF16;
