@@ -54,7 +54,7 @@ struct BenchOpts {
     std::string model_dir;
     std::string manifest;
     std::string codec_path;
-    g6tts::WeightMode weight_mode = g6tts::WeightMode::Ref;
+    g6tts::WeightMode weight_mode = g6tts::WeightMode::Native;
     bool weight_mode_explicit = false;
     bool verify_checksums = true;
 
@@ -81,7 +81,7 @@ struct BenchOpts {
 
 void usage() {
     std::fprintf(stderr,
-                 "usage: g6tts_bench --model-dir DIR [--manifest NAME] [--weight-mode ref|ref-fp16|ref-f32|native] [--no-hash]\n"
+                 "usage: g6tts_bench --model-dir DIR [--manifest NAME] [--weight-mode native|ref|ref-fp16|ref-f32] [--no-hash]\n"
                  "                   [--teacher ROWS.bin --dump OUT.bin]\n"
                  "                   [--verify-kernels [--rows ROWS.bin]] [--verify-graph] [--scenarios [m1,m4]] [--graph|--no-graph] [--profile]\n"
                  "                   [--prompt-len N] [--frames N] [--cap N] [--codec-path PATH] [--voc-strides 1,1,2,4]\n"

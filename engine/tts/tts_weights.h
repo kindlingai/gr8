@@ -1,14 +1,14 @@
 // Drama 3 (fish_omni) weight structs and 64K-page-safe pinned-staging GPU loader for g6tts.
 //
 // Memory modes:
-//   - WeightMode::Ref (default): dense/tower/vocab/shared in FP16 (~5 GB); store-0 routed experts kept
-//     in block-128 FP8 E4M3 + F32 scales on GPU (~32.2 GB, ~37 GB total) and dequantized on the fly
-//     for active routed experts. Store-1 (trellis) layers decode to FP16 on load.
-//   - WeightMode::RefFp16: all matrices including every routed expert pre-decoded to FP16 on load (~72 GB).
-//   - WeightMode::Native (Wave 3.2): dense/tower matrices kept in native EXLR8 formats (Trellis K4 mcg,
+//   - WeightMode::Native (default): dense/tower matrices kept in native EXLR8 formats (Trellis K4 mcg,
 //     FP8_ROW, INT4, BF16), sliced FP8_ROW lm_head (4097 rows) & residual heads (1024 rows), native FP8_ROW
 //     embed_tokens, and TP=1 grouped Trellis experts planned via `g6l_dr3_plan` (falling back cleanly to
 //     Ref FP8_BLOCK/FP16 experts on layers without trellis experts).
+//   - WeightMode::Ref: dense/tower/vocab/shared in FP16 (~5 GB); store-0 routed experts kept in block-128
+//     FP8 E4M3 + F32 scales on GPU (~32.2 GB, ~37 GB total) and dequantized on the fly for active routed
+//     experts. Store-1 (trellis) layers decode to FP16 on load (~64.4 GB).
+//   - WeightMode::RefFp16: all matrices including every routed expert pre-decoded to FP16 on load (~72 GB).
 #pragma once
 
 #include <cuda_bf16.h>
@@ -179,7 +179,7 @@ struct TowerLayerW {
 
 struct TtsWeights {
     TtsConfig cfg;
-    WeightMode mode = WeightMode::Ref;
+    WeightMode mode = WeightMode::Native;
 
     uint8_t* dense_arena = nullptr;
     size_t dense_bytes = 0;
@@ -369,7 +369,7 @@ inline void parse_expert_format(const std::string& xf, int& cb, bool& e4) {
 inline TtsWeights load_tts_weights(const std::string& release_dir,
                                    const std::string& manifest_name = "",
                                    bool verify_checksums = true,
-                                   WeightMode mode = WeightMode::Ref,
+                                   WeightMode mode = WeightMode::Native,
                                    uint32_t decode_threads = 8,
                                    bool strict_geometry = true) {
     const auto t0 = std::chrono::steady_clock::now();
