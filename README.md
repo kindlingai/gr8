@@ -144,6 +144,20 @@ cache hit across 11.74M prompt tokens, `enable_thinking=false`) · measured 2026
 
 **[Recipe](https://github.com/kindlingai/recipes/tree/main/qwen3.8-flash-next/dgx-spark/1x/exlr8-gr8)** · [Model page](docs/QWEN38.md)
 
+### Drama 3 on 1 Spark
+
+[![Drama 3 on one DGX Spark: native CUDA TTS and codec concurrency](docs/cards/drama-3-exlr8-1x-spark.png)](https://github.com/kindlingai/recipes/tree/main/drama-3/dgx-spark/1x/exlr8-gr8)
+
+Native CUDA text-to-speech (`g6tts`, Built with Fish Audio) + native 44.1 kHz `modded_dac` codec on `bit300` (3.0 bpw K3
+default, `13.31 GiB` model VRAM + `1.12 GiB` state = `14.4 GiB` peak, `3.93 s` warm boot): **48.6 ms** TTFA p50 · **0.259**
+RTF@1 (`3.86 audio-s/s`) · **8.14 audio-s/s** at 4 streams (`1.94×` SGLang-Omni) · **10.95 audio-s/s** at 8 streams
+(`235.8 frames/s`, `0.659` RTF) · Gate Q PASS (`seedtts-en` `0.89%` WER `Δ -0.025 pp`, `seedtts-zh` `6.30%` CER
+`Δ +0.112 pp`, `0.00%` runaway, speaker SIM `0.9306 / 0.9522`) · `bit400` (4.0 bpw, Gate Q PASS) and `bit200` (2.0 bpw,
+`9.56 GiB`, `42.7 ms` TTFA / `12.59 audio-s/s@8`) in the same release · streaming `/v1/audio/speech` and `/v1/audio/voices`
+· measured 2026-11-29 on `gr8 v1.7.0`.
+
+**[Recipe](https://github.com/kindlingai/recipes/tree/main/drama-3/dgx-spark/1x/exlr8-gr8)** · [Model page](docs/DRAMA3.md)
+
 <sub>Each card is drawn by `bench/gif.py card` from the recipe's `kindling.json` ([docs/cards/make.sh](docs/cards/make.sh)
 redraws them from the list in [recipes.json](recipes.json), reading each recipe from
 [kindlingai/recipes](https://github.com/kindlingai/recipes)). The model pages give each benchmark and its date.</sub>
@@ -166,6 +180,7 @@ measured results, pinned to one gr8 image. gr8 holds the engine only.
 | Inkling-2-Mini (`bit325`/`k4`/`bit225`, 1.18M KV pool, 8 streams, DFlash) | 1 | [inkling-2-mini-exlr8-1x-spark](https://github.com/kindlingai/recipes/tree/main/inkling-2-mini/dgx-spark/1x/exlr8-gr8) |
 | Inkling-2-Mini (`bit325`/`k4`/`bit225`, 262K KV pool, DFlash, RTX 5090) | 1 GPU | [inkling-2-mini-exlr8-1x-rtx5090](https://github.com/kindlingai/recipes/tree/main/inkling-2-mini/rtx-5090/1x/exlr8-gr8) |
 | Qwen3.8-Flash-Next (256K, DFlash + MTP=3) | 1 | [qwen3.8-flash-next-exlr8-1x-spark](https://github.com/kindlingai/recipes/tree/main/qwen3.8-flash-next/dgx-spark/1x/exlr8-gr8) |
+| Drama 3 (`bit300` default, native CUDA TTS + 44.1 kHz codec, 8 streams) | 1 | [drama-3-exlr8-1x-spark](https://github.com/kindlingai/recipes/tree/main/drama-3/dgx-spark/1x/exlr8-gr8) |
 
 ## How `int4` KV and mixed-precision compression preserve quality
 
@@ -284,6 +299,7 @@ If you are an agent (or developer) building on gr8, start from the matching entr
 | GLM-5.3-Flash | 3 or 4 | [docs/FLASH.md](docs/FLASH.md) | see the page | |
 | [Inkling-2-Mini](docs/INKLING.md) | 1 (Spark or RTX 5090) | [1x Spark](https://github.com/kindlingai/recipes/tree/main/inkling-2-mini/dgx-spark/1x/exlr8-gr8) (`bit325` default, `1.18M` KV, 8 streams) · [1x RTX 5090](https://github.com/kindlingai/recipes/tree/main/inkling-2-mini/rtx-5090/1x/exlr8-gr8) (`bit325` default, `262K` KV / `303K` long) | ~31 GB (full K2/K3/K4 pack) | [kindlingai/inkling-2-mini-exlr8-k2-k3-k4](https://huggingface.co/kindlingai/inkling-2-mini-exlr8-k2-k3-k4) |
 | [Qwen3.8-Flash-Next](docs/QWEN38.md) | 1 | [qwen3.8-flash-next-exlr8-1x-spark](https://github.com/kindlingai/recipes/tree/main/qwen3.8-flash-next/dgx-spark/1x/exlr8-gr8): `bit300` (K3, 6×262K) or `bit400` (K4, 4×262K), auto-loaded DFlash + `MTP=3` | about 164 GB (`bit300`) / 179 GB (`bit400`) incl. 102.4 GB PLE | [kindlingai/Qwen3.8-Flash-Next-exlr8](https://huggingface.co/kindlingai/Qwen3.8-Flash-Next-exlr8) |
+| [Drama 3](docs/DRAMA3.md) | 1 | [drama-3-exlr8-1x-spark](https://github.com/kindlingai/recipes/tree/main/drama-3/dgx-spark/1x/exlr8-gr8): `bit300` (K3 default, Gate Q PASS) / `bit400` / `bit200`, native CUDA TTS + 44.1 kHz codec, 8 streams | 16.8 GB (`bit300`) / 38.3 GB (full K2/K3/K4 pack) | [kindlingai/drama-3-exlr8](https://huggingface.co/kindlingai/drama-3-exlr8) |
 
 Each model's page has its results, how to start it and its known issues.
 

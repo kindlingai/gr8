@@ -98,7 +98,7 @@ Measured on one DGX Spark (GB10, `sm_121a`) with SHA-256 weight verification ena
 
 ## Quality Evaluation (Gate Q)
 
-End-to-end generation parity across the full 40-layer EXLR8 release (`bit200`, `bit300`, `bit400`) against the FP8/BF16 reference (`ref`) on `seedtts-en` (`n = 1,088`, Whisper-large-v3 WER) and `seedtts-zh` (`n = 500`, Paraformer-zh CER), plus WavLM-large speaker similarity (`SIM`) and runaway rate (`6,352 / 6,352` utterances synthesized with `0` failures; `seed = 0`, `temperature = 0.7`, `top_p = 0.7`, `top_k = 30`, `max_new_tokens = 1024`).
+End-to-end generation parity across the full 40-layer EXLR8 release (`bit200`, `bit300`, `bit400`) against the FP8/BF16 reference (`ref`) on `seedtts-en` (`n = 1,088`, Whisper-large-v3 WER) and `seedtts-zh` (`n = 500`, Whisper-large-v3 CER), plus `microsoft/wavlm-base-plus-sv` speaker similarity (`SIM`) and runaway rate (`6,352 / 6,352` utterances synthesized with `0` failures; `seed = 0`, `temperature = 0.7`, `top_p = 0.7`, `top_k = 30`, `max_new_tokens = 1024`).
 
 Gate Q pass thresholds: `ΔWER (EN) <= +0.30 pp`, `ΔCER (ZH) <= +0.30 pp`, `ΔSIM >= -0.010`, `Δrunaway <= +0.50 pp`. Default selection picks the smallest passing variant (`default_variant = bit300`).
 
