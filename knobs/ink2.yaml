@@ -460,3 +460,12 @@ knobs:
       1 (the default on SM120/SM121 Blackwell) = use the double-buffered FP8 tensor-core prefill attention kernel
       for Inkling-2 global attention when GR8_INK2_TC_PREFILL_ATTN=1, GR8_INK2_PF_ATTN_V2=1, and global KV format is
       fp8. 0 forces the BF16 v2 tensor-core prefill attention kernel. Every rank must agree.
+  GR8_INK2_DEC_GRP_TC:
+    scope: local
+    kind: flag
+    default: "0"
+    values: "0|1"
+    legacy: []
+    doc: >-
+      1 = use the grouped multi-session FlashDecode tensor-core attention kernel for Inkling-2 decode and verify
+      attention steps (both global and local). 0 (the default) uses the per-row decode attention kernel.

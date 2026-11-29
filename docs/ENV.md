@@ -482,6 +482,7 @@ These may differ between ranks: paths, per-box resources, logging and timing.
 | `GR8_IMG_VMM` | int | `0` |  | Builds the device weight image from cuMemCreate chunks mapped into one range, 1 = the recommended granularity, N = N MB chunks. Same bytes. Falls back to cudaMalloc and says why. |
 | `GR8_INK2_BATCH_COMMIT` | flag | `1` | 0\|1 | 1 (the default) = commit KV cache and short-conv history across all layers in a single batched kernel launch. 0 = launch per-layer commit kernels. |
 | `GR8_INK2_DEC_FAST_ATTN` | flag | `1` | 0\|1 | 1 (the default) = use the coalesced warp-per-head decode/verify attention kernel with transposed rel_proj_t for head_dim == 128. 0 = stock decode attention kernel. |
+| `GR8_INK2_DEC_GRP_TC` | flag | `0` | 0\|1 | 1 = use the grouped multi-session FlashDecode tensor-core attention kernel for Inkling-2 decode and verify attention steps (both global and local). 0 (the default) uses the per-row decode attention kernel. |
 | `GR8_INK2_DF2_DP` | flag | `0` | 0\|1 | 0 (the default) = greedy bilinear candidate selector walk in DFlash2. 1 = calibrated expected-reach Viterbi DP path selection across the K x 16 candidate lattice. |
 | `GR8_INK2_DF2_EMBNORM` | flag | `1` | 0\|1 | 1 (the default) = apply target embed_norm when embedding DFlash2 input tokens. 0 = raw target embeddings. |
 | `GR8_INK2_DF2_GRAPH` | flag | `1` | 0\|1 | 1 (the default) = capture and replay per-session-count (S = 1..8) CUDA graphs for DFlash2 block drafting. 0 = eager launches. |
