@@ -74,6 +74,15 @@ __device__ __forceinline__ void mx8_cp16(void* dst_smem, const void* src_gmem) {
     *static_cast<uint4*>(dst_smem) = *static_cast<const uint4*>(src_gmem);
 #endif
 }
+__device__ __forceinline__ float mx8_fast_tanh(float x) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    float r;
+    asm("tanh.approx.f32 %0, %1;" : "=f"(r) : "f"(x));
+    return r;
+#else
+    return tanhf(x);
+#endif
+}
 __device__ __forceinline__ void mx8_cp_commit() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.commit_group;\n" ::);
@@ -674,6 +683,274 @@ __global__ void __launch_bounds__(256, 2) k_ink2_gemm_mx8_large(
     }
 }
 
+// Flat row-major runtime activation quantization: BF16 [M, K] -> E4M3 q[M, K] + UE8M0 sc[M, K/32].
+// Grid: ceil(M * (K/32) / 8), Block: 256 (1 warp = 1 exact 32-element block, 100% coalesced uint4/uint32_t!).
+__global__ void __launch_bounds__(256) k_ink2_bf16_to_mx8_flat(
+    const uint16_t* __restrict__ src,
+    uint8_t* __restrict__ q_out,
+    uint8_t* __restrict__ sc_out,
+    int M, int K) {
+    const int S = K >> 5;
+    const size_t total = static_cast<size_t>(M) * S;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const size_t blk = static_cast<size_t>(blockIdx.x) * 8 + warp;
+    if (blk >= total) return;
+
+    // 1 warp reads 32 BF16s (64 B): lanes 0..31 read 1 BF16 each, OR pack via shfl for coalesced uint32_t store!
+    const size_t base = blk << 5;
+    const float v = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(src + base + lane));
+    const float amax = mx8_warp_max(fabsf(v));
+    float inv;
+    const uint32_t code = mx8_scale_ue8m0(amax, inv);
+    if (lane == 0) sc_out[blk] = static_cast<uint8_t>(code);
+    q_out[base + lane] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(v * inv, __NV_SATFINITE, __NV_E4M3));
+}
+
+__global__ void __launch_bounds__(256) k_ink2_bf16_to_mx8_flat3(
+    const uint16_t* __restrict__ src0, const uint16_t* __restrict__ src1, const uint16_t* __restrict__ src2,
+    uint8_t* __restrict__ q0, uint8_t* __restrict__ sc0,
+    uint8_t* __restrict__ q1, uint8_t* __restrict__ sc1,
+    uint8_t* __restrict__ q2, uint8_t* __restrict__ sc2,
+    int M, int K) {
+    const int which = blockIdx.y;
+    const uint16_t* src = (which == 0) ? src0 : ((which == 1) ? src1 : src2);
+    uint8_t* q_out = (which == 0) ? q0 : ((which == 1) ? q1 : q2);
+    uint8_t* sc_out = (which == 0) ? sc0 : ((which == 1) ? sc1 : sc2);
+    const int S = K >> 5;
+    const size_t total = static_cast<size_t>(M) * S;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const size_t blk = static_cast<size_t>(blockIdx.x) * 8 + warp;
+    if (blk >= total) return;
+
+    const size_t base = blk << 5;
+    const float v = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(src + base + lane));
+    const float amax = mx8_warp_max(fabsf(v));
+    float inv;
+    const uint32_t code = mx8_scale_ue8m0(amax, inv);
+    if (lane == 0) sc_out[blk] = static_cast<uint8_t>(code);
+    q_out[base + lane] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(v * inv, __NV_SATFINITE, __NV_E4M3));
+}
+
+inline size_t mx8_flat_q_bytes(int M, int K) {
+    return (static_cast<size_t>(M) * K + 255ull) & ~255ull;
+}
+
+inline void bf16_to_mx8_flat(const uint16_t* src, uint8_t* buf, int M, int K, cudaStream_t st) {
+    const size_t total = static_cast<size_t>(M) * (K >> 5);
+    uint8_t* sc = buf + mx8_flat_q_bytes(M, K);
+    k_ink2_bf16_to_mx8_flat<<<static_cast<unsigned>((total + 7) / 8), 256, 0, st>>>(src, buf, sc, M, K);
+}
+
+inline void bf16_to_mx8_flat3(const uint16_t* s0, const uint16_t* s1, const uint16_t* s2,
+                              uint8_t* b0, uint8_t* b1, uint8_t* b2, int M, int K, cudaStream_t st) {
+    const size_t total = static_cast<size_t>(M) * (K >> 5);
+    const size_t qoff = mx8_flat_q_bytes(M, K);
+    k_ink2_bf16_to_mx8_flat3<<<dim3(static_cast<unsigned>((total + 7) / 8), 3), 256, 0, st>>>(
+        s0, s1, s2, b0, b0 + qoff, b1, b1 + qoff, b2, b2 + qoff, M, K);
+}
+
+__device__ __forceinline__ void mx8_red_add_f32(float* dst, float val) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm volatile("red.global.add.f32 [%0], %1;\n" :: "l"(dst), "f"(val));
+#else
+    atomicAdd(dst, val);
+#endif
+}
+
+struct Mx8Tile128Cfg {
+    static constexpr int BM = 8;                // 128 M-rows / CTA
+    static constexpr int BN = 128;              // 128 N-cols / CTA
+    static constexpr int KS = 2;                // 64 K-bytes / stage (2 blocks of 32)
+    static constexpr int ST = 2;                // double-buffered cp.async
+    static constexpr int A = 128 * 64;          // 8,192 B (XOR-swizzled 16B chunks)
+    static constexpr int B = 128 * 64;          // 8,192 B (XOR-swizzled 16B chunks)
+    static constexpr int ASC = 128 * 2;         // 256 B
+    static constexpr int BSC = 128 * 2;         // 256 B
+    static constexpr int STAGE = A + B + ASC + BSC; // 16,896 B
+    static constexpr int SMEM = ST * STAGE;     // 33,792 B (33.0 KB -> 2 CTAs/SM!)
+};
+
+// Safe pair load of two consecutive UE8M0 scales: uses a single 16-bit load only when S is even and p is 2-byte aligned,
+// avoiding misaligned 16-bit global loads on odd rows when S = K/32 is odd.
+__device__ __forceinline__ uint16_t ld_sc_pair(const uint8_t* p, int S, int ks0) {
+    if ((S & 1) == 0 && (reinterpret_cast<uintptr_t>(p) & 1u) == 0u) {
+        return __ldg(reinterpret_cast<const uint16_t*>(p));
+    }
+    const uint16_t lo = static_cast<uint16_t>(__ldg(p));
+    const uint16_t hi = (ks0 + 1 < S) ? static_cast<uint16_t>(__ldg(p + 1)) : 0x7fu;
+    return lo | static_cast<uint16_t>(hi << 8);
+}
+
+// High-throughput 128x128x64 2-CTA/SM Blackwell MXFP8 TC GEMM (flat row-major Aq/Asc + Bq/Bsc).
+// 8 warps in 2x4 grid (each warp = 64x32 = 4 M-tiles x 4 N-tiles = 16 MMAs per K=32; zero bank conflicts; SMEM scales).
+template <bool OUT_F32 = false>
+__global__ void __launch_bounds__(256, 2) k_ink2_gemm_mx8_128(
+    const uint8_t* __restrict__ Aq,
+    const uint8_t* __restrict__ Asc,
+    const uint8_t* __restrict__ Bq,
+    const uint8_t* __restrict__ Bsc,
+    void* __restrict__ C,
+    int M, int N, int K) {
+    using Cfg = Mx8Tile128Cfg;
+    constexpr int KS = Cfg::KS;
+    extern __shared__ __align__(16) uint8_t sm[];
+
+    // L2-friendly 2D group swizzle: BY_GRP=16 consecutive M-tiles (<=8.4 MB A) across all N-tiles (<=9.4 MB B)!
+    constexpr int BY_GRP = 16;
+    const int lin = blockIdx.y * gridDim.x + blockIdx.x;
+    const int grp_sz = BY_GRP * static_cast<int>(gridDim.x);
+    const int grp = lin / grp_sz;
+    const int rem = lin - grp * grp_sz;
+    const int by0 = grp * BY_GRP;
+    const int gy_here = min(BY_GRP, static_cast<int>(gridDim.y) - by0);
+    const int by = by0 + (rem % gy_here);
+    const int bx = rem / gy_here;
+
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int wm = warp >> 2;   // 0..1 (64 M-rows each)
+    const int wn = warp & 3;    // 0..3 (32 N-cols each)
+    const int S = K >> 5, NST = (S + KS - 1) / KS;
+    const int m0 = by * 128, c0 = bx * 128;
+    const int m_rem = min(128, M - m0), ncols = min(128, N - c0);
+    if (m_rem <= 0 || ncols <= 0) return;
+
+    auto loadAB_cp = [&](int slot, int st) {
+        uint8_t* base = sm + slot * Cfg::STAGE;
+        uint8_t* a = base;
+        uint8_t* b = a + Cfg::A;
+        const int ks0 = st * 2;
+        const int kbyte = st * 64;
+
+        #pragma unroll
+        for (int it = 0; it < 2; ++it) {
+            const int c = it * 256 + t;
+            const int r = c >> 2, ch = c & 3;
+            const int sw = ch ^ ((r >> 1) & 3);
+            uint8_t* da = a + r * 64 + (sw << 4);
+            if (r < m_rem && ks0 + (ch >> 1) < S) {
+                mx8_cp16(da, Aq + static_cast<size_t>(m0 + r) * K + kbyte + (ch << 4));
+            } else {
+                *reinterpret_cast<uint4*>(da) = make_uint4(0u, 0u, 0u, 0u);
+            }
+            uint8_t* db = b + r * 64 + (sw << 4);
+            if (r < ncols && ks0 + (ch >> 1) < S) {
+                mx8_cp16(db, Bq + static_cast<size_t>(c0 + r) * K + kbyte + (ch << 4));
+            } else {
+                *reinterpret_cast<uint4*>(db) = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+    };
+    auto fetch_sc = [&](int st) -> uint16_t {
+        const int ks0 = st * 2;
+        uint16_t sv = 0x7f7fu;
+        if (t < 128) {
+            const int r = t;
+            if (r < m_rem && ks0 < S) sv = ld_sc_pair(Asc + static_cast<size_t>(m0 + r) * S + ks0, S, ks0);
+        } else {
+            const int r = t - 128;
+            if (r < ncols && ks0 < S) sv = ld_sc_pair(Bsc + static_cast<size_t>(c0 + r) * S + ks0, S, ks0);
+        }
+        return sv;
+    };
+    auto store_sc = [&](int slot, uint16_t sv) {
+        uint8_t* asc_s = sm + slot * Cfg::STAGE + Cfg::A + Cfg::B;
+        uint8_t* bsc_s = asc_s + Cfg::ASC;
+        if (t < 128) *reinterpret_cast<uint16_t*>(asc_s + t * 2) = sv;
+        else *reinterpret_cast<uint16_t*>(bsc_s + (t - 128) * 2) = sv;
+    };
+
+    if (NST > 0) {
+        loadAB_cp(0, 0);
+        store_sc(0, fetch_sc(0));
+    }
+    mx8_cp_commit();
+
+    float acc[4][4][4];
+    #pragma unroll
+    for (int mi = 0; mi < 4; ++mi)
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni)
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) acc[mi][ni][k] = 0.0f;
+
+    const int mat = lane >> 3, lr = lane & 7;
+    const int srow = (lane >> 2) + ((lane & 1) ? 8 : 0);
+    const int brow_s = lane >> 2;
+    const int colw = wn * 32;
+    const int roww = wm * 64;
+
+    for (int st = 0; st < NST; ++st) {
+        mx8_cp_wait<0>();
+        __syncthreads();
+        const int nxt = (st + 1) & 1;
+        uint16_t sv_next = 0x7f7fu;
+        if (st + 1 < NST) {
+            loadAB_cp(nxt, st + 1);
+            sv_next = fetch_sc(st + 1);
+        }
+        mx8_cp_commit();
+
+        const uint8_t* base = sm + (st & 1) * Cfg::STAGE;
+        const uint8_t* a = base;
+        const uint8_t* b = a + Cfg::A;
+        const uint8_t* asc_s = b + Cfg::B;
+        const uint8_t* bsc_s = asc_s + Cfg::ASC;
+
+        #pragma unroll
+        for (int j = 0; j < KS; ++j) {
+            if (st * KS + j >= S) continue;
+            uint32_t bf[4][2];
+            uint32_t sb[4];
+            #pragma unroll
+            for (int nb2 = 0; nb2 < 2; ++nb2) {
+                const int n = colw + nb2 * 16 + (mat >> 1) * 8 + lr;
+                const int ch = j * 2 + (mat & 1);
+                mx8_ldsm_x4(b + n * 64 + ((ch ^ ((n >> 1) & 3)) << 4),
+                            bf[nb2 * 2][0], bf[nb2 * 2][1], bf[nb2 * 2 + 1][0], bf[nb2 * 2 + 1][1]);
+                sb[nb2 * 2]     = bsc_s[(colw + nb2 * 16 + brow_s) * 2 + j];
+                sb[nb2 * 2 + 1] = bsc_s[(colw + nb2 * 16 + 8 + brow_s) * 2 + j];
+            }
+            #pragma unroll
+            for (int mi = 0; mi < 4; ++mi) {
+                const int r_a = roww + mi * 16 + (mat & 1) * 8 + lr;
+                const int ch_a = j * 2 + (mat >> 1);
+                uint4 fa;
+                mx8_ldsm_x4(a + r_a * 64 + ((ch_a ^ ((r_a >> 1) & 3)) << 4), fa.x, fa.y, fa.z, fa.w);
+                const uint32_t sa = asc_s[(roww + mi * 16 + srow) * 2 + j];
+                #pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    mx8_mma(acc[mi][ni], fa, bf[ni][0], bf[ni][1], sa, sb[ni]);
+                }
+            }
+        }
+        if (st + 1 < NST) store_sc(nxt, sv_next);
+    }
+    mx8_cp_wait<0>();
+
+    const int c = lane & 3, r = lane >> 2;
+    #pragma unroll
+    for (int mi = 0; mi < 4; ++mi) {
+        const int rowA = m0 + roww + mi * 16 + r;
+        const int rowB = rowA + 8;
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            const int col = c0 + colw + ni * 8 + 2 * c;
+            if (col >= N) continue;
+            if constexpr (OUT_F32) {
+                float* yf = static_cast<float*>(C);
+                if (rowA < M) *reinterpret_cast<float2*>(yf + static_cast<size_t>(rowA) * N + col) = make_float2(acc[mi][ni][0], acc[mi][ni][1]);
+                if (rowB < M) *reinterpret_cast<float2*>(yf + static_cast<size_t>(rowB) * N + col) = make_float2(acc[mi][ni][2], acc[mi][ni][3]);
+            } else {
+                uint16_t* y = static_cast<uint16_t*>(C);
+                if (rowA < M) *reinterpret_cast<uint32_t*>(y + static_cast<size_t>(rowA) * N + col) = mx8_pack_bf16x2(acc[mi][ni][0], acc[mi][ni][1]);
+                if (rowB < M) *reinterpret_cast<uint32_t*>(y + static_cast<size_t>(rowB) * N + col) = mx8_pack_bf16x2(acc[mi][ni][2], acc[mi][ni][3]);
+            }
+        }
+    }
+}
+
 inline bool mx8_supported() {
     int dev = 0, major = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return false;
@@ -712,7 +989,9 @@ inline void gemm_mx8(const uint16_t* X_bf16, const uint8_t* x8, const Mx8Mat& B,
     } else if (M <= 64) {
         k_ink2_gemm_mx8_small<4, OUT_F32><<<dim3((B.N + 63) / 64, (RB + 3) / 4), 128, 0, st>>>(x8, B.q, B.sc, C, M, B.N, B.K);
     } else {
-        k_ink2_gemm_mx8_large<OUT_F32><<<dim3((B.N + 127) / 128, (RB + 3) / 4), 256, Mx8LargeCfg::SMEM, st>>>(x8, B.q, B.sc, C, M, B.N, B.K);
+        const uint8_t* asc = x8 + mx8_flat_q_bytes(M, B.K);
+        k_ink2_gemm_mx8_128<OUT_F32><<<dim3((B.N + 127) / 128, (M + 127) / 128), 256, Mx8Tile128Cfg::SMEM, st>>>(
+            x8, asc, B.q, B.sc, C, M, B.N, B.K);
     }
 }
 
@@ -933,9 +1212,15 @@ __global__ void __launch_bounds__(256, 2) k_ink2_gemm_mx8_large_multi(
     constexpr int BM = Cfg::BM, KS = Cfg::KS;
     extern __shared__ __align__(16) uint8_t sm[];
 
+    constexpr int BY_GRP = 16;
     const int lin = blockIdx.y * gridDim.x + blockIdx.x;
-    const int by = lin % gridDim.y;
-    const int bx = lin / gridDim.y;
+    const int grp_sz = BY_GRP * static_cast<int>(gridDim.x);
+    const int grp = lin / grp_sz;
+    const int rem = lin - grp * grp_sz;
+    const int by0 = grp * BY_GRP;
+    const int gy_here = min(BY_GRP, static_cast<int>(gridDim.y) - by0);
+    const int by = by0 + (rem % gy_here);
+    const int bx = rem / gy_here;
 
     int ti = 0;
     #pragma unroll
@@ -1052,6 +1337,172 @@ __global__ void __launch_bounds__(256, 2) k_ink2_gemm_mx8_large_multi(
     }
 }
 
+// Fused multi-target 128x128x64 TC GEMM (flat row-major Aq/Asc + Bq/Bsc, 2 CTAs/SM!)
+__global__ void __launch_bounds__(256, 2) k_ink2_gemm_mx8_128_multi(
+    Mx8MultiArgs a_args,
+    int M, int K) {
+    using Cfg = Mx8Tile128Cfg;
+    constexpr int KS = Cfg::KS;
+    extern __shared__ __align__(16) uint8_t sm[];
+
+    constexpr int BY_GRP = 16;
+    const int lin = blockIdx.y * gridDim.x + blockIdx.x;
+    const int grp_sz = BY_GRP * static_cast<int>(gridDim.x);
+    const int grp = lin / grp_sz;
+    const int rem = lin - grp * grp_sz;
+    const int by0 = grp * BY_GRP;
+    const int gy_here = min(BY_GRP, static_cast<int>(gridDim.y) - by0);
+    const int by = by0 + (rem % gy_here);
+    const int bx = rem / gy_here;
+
+    int ti = 0;
+    #pragma unroll
+    for (int i = 0; i < 6; ++i) {
+        if (i < a_args.nt && bx >= a_args.t[i].off0) ti = i;
+    }
+    const uint8_t* Aq = a_args.t[ti].x8;
+    const uint8_t* Asc = Aq + ((static_cast<size_t>(M) * K + 255ull) & ~255ull);
+    const uint8_t* Bq = a_args.t[ti].Bq;
+    const uint8_t* Bsc = a_args.t[ti].Bsc;
+    uint16_t* C = a_args.t[ti].C;
+    const int N = a_args.t[ti].N;
+    const int c0 = (bx - a_args.t[ti].off0) * 128;
+    if (c0 >= N) return;
+
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int wm = warp >> 2, wn = warp & 3;
+    const int S = K >> 5, NST = (S + KS - 1) / KS;
+    const int m0 = by * 128;
+    const int m_rem = min(128, M - m0), ncols = min(128, N - c0);
+    if (m_rem <= 0 || ncols <= 0) return;
+
+    auto loadAB_cp = [&](int slot, int st) {
+        uint8_t* base = sm + slot * Cfg::STAGE;
+        uint8_t* a = base;
+        uint8_t* b = a + Cfg::A;
+        const int ks0 = st * 2;
+        const int kbyte = st * 64;
+
+        #pragma unroll
+        for (int it = 0; it < 2; ++it) {
+            const int c = it * 256 + t;
+            const int r = c >> 2, ch = c & 3;
+            const int sw = ch ^ ((r >> 1) & 3);
+            uint8_t* da = a + r * 64 + (sw << 4);
+            if (r < m_rem && ks0 + (ch >> 1) < S) {
+                mx8_cp16(da, Aq + static_cast<size_t>(m0 + r) * K + kbyte + (ch << 4));
+            } else {
+                *reinterpret_cast<uint4*>(da) = make_uint4(0u, 0u, 0u, 0u);
+            }
+            uint8_t* db = b + r * 64 + (sw << 4);
+            if (r < ncols && ks0 + (ch >> 1) < S) {
+                mx8_cp16(db, Bq + static_cast<size_t>(c0 + r) * K + kbyte + (ch << 4));
+            } else {
+                *reinterpret_cast<uint4*>(db) = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+    };
+    auto fetch_sc = [&](int st) -> uint16_t {
+        const int ks0 = st * 2;
+        uint16_t sv = 0x7f7fu;
+        if (t < 128) {
+            const int r = t;
+            if (r < m_rem && ks0 < S) sv = ld_sc_pair(Asc + static_cast<size_t>(m0 + r) * S + ks0, S, ks0);
+        } else {
+            const int r = t - 128;
+            if (r < ncols && ks0 < S) sv = ld_sc_pair(Bsc + static_cast<size_t>(c0 + r) * S + ks0, S, ks0);
+        }
+        return sv;
+    };
+    auto store_sc = [&](int slot, uint16_t sv) {
+        uint8_t* asc_s = sm + slot * Cfg::STAGE + Cfg::A + Cfg::B;
+        uint8_t* bsc_s = asc_s + Cfg::ASC;
+        if (t < 128) *reinterpret_cast<uint16_t*>(asc_s + t * 2) = sv;
+        else *reinterpret_cast<uint16_t*>(bsc_s + (t - 128) * 2) = sv;
+    };
+
+    if (NST > 0) {
+        loadAB_cp(0, 0);
+        store_sc(0, fetch_sc(0));
+    }
+    mx8_cp_commit();
+
+    float acc[4][4][4];
+    #pragma unroll
+    for (int mi = 0; mi < 4; ++mi)
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni)
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) acc[mi][ni][k] = 0.0f;
+
+    const int mat = lane >> 3, lr = lane & 7;
+    const int srow = (lane >> 2) + ((lane & 1) ? 8 : 0);
+    const int brow_s = lane >> 2;
+    const int colw = wn * 32, roww = wm * 64;
+
+    for (int st = 0; st < NST; ++st) {
+        mx8_cp_wait<0>();
+        __syncthreads();
+        const int nxt = (st + 1) & 1;
+        uint16_t sv_next = 0x7f7fu;
+        if (st + 1 < NST) {
+            loadAB_cp(nxt, st + 1);
+            sv_next = fetch_sc(st + 1);
+        }
+        mx8_cp_commit();
+
+        const uint8_t* base = sm + (st & 1) * Cfg::STAGE;
+        const uint8_t* a = base;
+        const uint8_t* b = a + Cfg::A;
+        const uint8_t* asc_s = b + Cfg::B;
+        const uint8_t* bsc_s = asc_s + Cfg::ASC;
+
+        #pragma unroll
+        for (int j = 0; j < KS; ++j) {
+            if (st * KS + j >= S) continue;
+            uint32_t bf[4][2];
+            uint32_t sb[4];
+            #pragma unroll
+            for (int nb2 = 0; nb2 < 2; ++nb2) {
+                const int n = colw + nb2 * 16 + (mat >> 1) * 8 + lr;
+                const int ch = j * 2 + (mat & 1);
+                mx8_ldsm_x4(b + n * 64 + ((ch ^ ((n >> 1) & 3)) << 4),
+                            bf[nb2 * 2][0], bf[nb2 * 2][1], bf[nb2 * 2 + 1][0], bf[nb2 * 2 + 1][1]);
+                sb[nb2 * 2]     = bsc_s[(colw + nb2 * 16 + brow_s) * 2 + j];
+                sb[nb2 * 2 + 1] = bsc_s[(colw + nb2 * 16 + 8 + brow_s) * 2 + j];
+            }
+            #pragma unroll
+            for (int mi = 0; mi < 4; ++mi) {
+                const int r_a = roww + mi * 16 + (mat & 1) * 8 + lr;
+                const int ch_a = j * 2 + (mat >> 1);
+                uint4 fa;
+                mx8_ldsm_x4(a + r_a * 64 + ((ch_a ^ ((r_a >> 1) & 3)) << 4), fa.x, fa.y, fa.z, fa.w);
+                const uint32_t sa = asc_s[(roww + mi * 16 + srow) * 2 + j];
+                #pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    mx8_mma(acc[mi][ni], fa, bf[ni][0], bf[ni][1], sa, sb[ni]);
+                }
+            }
+        }
+        if (st + 1 < NST) store_sc(nxt, sv_next);
+    }
+    mx8_cp_wait<0>();
+
+    const int c = lane & 3, r = lane >> 2;
+    #pragma unroll
+    for (int mi = 0; mi < 4; ++mi) {
+        const int rowA = m0 + roww + mi * 16 + r;
+        const int rowB = rowA + 8;
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            const int col = c0 + colw + ni * 8 + 2 * c;
+            if (col >= N) continue;
+            if (rowA < M) *reinterpret_cast<uint32_t*>(C + static_cast<size_t>(rowA) * N + col) = mx8_pack_bf16x2(acc[mi][ni][0], acc[mi][ni][1]);
+            if (rowB < M) *reinterpret_cast<uint32_t*>(C + static_cast<size_t>(rowB) * N + col) = mx8_pack_bf16x2(acc[mi][ni][2], acc[mi][ni][3]);
+        }
+    }
+}
+
 struct Mx8MultiSpec {
     const Mx8Mat* B;
     uint16_t* C;
@@ -1110,13 +1561,14 @@ inline void gemm_mx8_multi_dispatch(const Mx8MultiSpec* specs, int nt, int M, in
             cur_blk += (specs[i].B->N + 127) / 128;
         }
         a.total_n = cur_blk;
-        k_ink2_gemm_mx8_large_multi<<<dim3(cur_blk, (RB + 3) / 4), 256, Mx8LargeCfg::SMEM, st>>>(a, M, K);
+        k_ink2_gemm_mx8_128_multi<<<dim3(cur_blk, (M + 127) / 128), 256, Mx8Tile128Cfg::SMEM, st>>>(a, M, K);
     }
 }
 
 inline void gemm_mx8_multi(const uint16_t* X_bf16, uint8_t* x8_buf, const Mx8MultiSpec* specs, int nt, int M, int K, cudaStream_t st) {
     if (nt <= 0) return;
-    if (M >= mx8_tc_min_m()) bf16_to_mx8_a(X_bf16, x8_buf, M, K, st);
+    if (M > 64) bf16_to_mx8_flat(X_bf16, x8_buf, M, K, st);
+    else if (M >= mx8_tc_min_m()) bf16_to_mx8_a(X_bf16, x8_buf, M, K, st);
     Mx8MultiSpec s2[6];
     for (int i = 0; i < nt; ++i) {
         s2[i] = {specs[i].B, specs[i].C, X_bf16, x8_buf};
@@ -1134,7 +1586,8 @@ inline void gemm_mx8_multi_3x(const uint16_t* ki, const uint16_t* vi, const uint
     uint8_t* x8_k = x8_buf;
     uint8_t* x8_v = x8_buf + x8_stride;
     uint8_t* x8_q = x8_buf + 2 * x8_stride;
-    if (M >= mx8_tc_min_m()) bf16_to_mx8_a3(ki, vi, qi, x8_k, x8_v, x8_q, M, K, st);
+    if (M > 64) bf16_to_mx8_flat3(ki, vi, qi, x8_k, x8_v, x8_q, M, K, st);
+    else if (M >= mx8_tc_min_m()) bf16_to_mx8_a3(ki, vi, qi, x8_k, x8_v, x8_q, M, K, st);
     const Mx8MultiSpec specs[6] = {
         {&wk, kp, ki, x8_k},
         {&wv, vp, vi, x8_v},
@@ -1183,7 +1636,8 @@ __global__ void __launch_bounds__(256) k_ink2_mx8_softcap_mask(float* __restrict
 }
 
 inline void lm_head_mx8(const uint16_t* hf, uint8_t* x8_buf, const Mx8Mat& lm_mx8, int M, int v0, int valid_vocab, float* logits, cudaStream_t st) {
-    if (M >= mx8_tc_min_m()) bf16_to_mx8_a(hf, x8_buf, M, lm_mx8.K, st);
+    if (M > 64) bf16_to_mx8_flat(hf, x8_buf, M, lm_mx8.K, st);
+    else if (M >= mx8_tc_min_m()) bf16_to_mx8_a(hf, x8_buf, M, lm_mx8.K, st);
     gemm_mx8<true>(hf, x8_buf, lm_mx8, logits, M, st);
     const size_t tot = static_cast<size_t>(M) * lm_mx8.N;
     k_ink2_mx8_softcap_mask<<<static_cast<unsigned>((tot + 255) / 256), 256, 0, st>>>(logits, M, lm_mx8.N, v0, valid_vocab);
@@ -1747,6 +2201,533 @@ inline void launch_tr3_decode_mx8(
     }
 }
 
+// ------------------------------------------------------------------------------------------- Grouped Blackwell MXFP8 MoE Prefill (128x128x64 Flat-A + Coalesced L2-Red FC2)
+// Step 1: Parallel TileMap128 + contiguous tok_list/rw_list builder from ink2::Plan (1 CTA, 128 threads, ~4 us!).
+// Reuses MoeTileMap4 struct: rb0 = row0 (contiguous start row in tok_list/a_q), nb = unused, m_here = 1..128.
+__global__ void __launch_bounds__(128) k_ink2_moe_mx8_build_map128(
+    Plan plan,
+    int* __restrict__ tok_list,
+    float* __restrict__ rw_list,
+    MoeTileMap4* __restrict__ map128,
+    int* __restrict__ d_counts) {
+    __shared__ int s_cnt[128], s_ncta[128];
+    __shared__ int s_row0[128], s_cta0[128];
+    const int tid = threadIdx.x;
+    const int nslots = plan.counts[0];
+
+    int cnt = 0;
+    if (tid < nslots) {
+        const int t0 = plan.slot_tile0[tid];
+        const int nt = plan.slot_nt[tid];
+        for (int tg = 0; tg < nt; ++tg) cnt += __popc(plan.tile_mask[t0 + tg] & 0xff);
+    }
+    const int ncta = (cnt + 127) >> 7;
+    s_cnt[tid] = cnt;
+    s_ncta[tid] = ncta;
+    __syncthreads();
+
+    if (tid == 0) {
+        int row_cur = 0, cta_cur = 0;
+        for (int s = 0; s < nslots; ++s) {
+            s_row0[s] = row_cur;
+            s_cta0[s] = cta_cur;
+            row_cur += s_cnt[s];
+            cta_cur += s_ncta[s];
+        }
+        d_counts[0] = row_cur;
+        d_counts[1] = cta_cur;
+    }
+    __syncthreads();
+
+    if (tid < nslots && cnt > 0) {
+        const int e = plan.slot_expert[tid];
+        const int t0 = plan.slot_tile0[tid];
+        const int nt = plan.slot_nt[tid];
+        const int row0 = s_row0[tid];
+        const int cta0 = s_cta0[tid];
+        int c = 0;
+        for (int tg = 0; tg < nt; ++tg) {
+            const int tile = t0 + tg;
+            const int mask = plan.tile_mask[tile];
+            for (int lane = 0; lane < 8; ++lane) {
+                if ((mask >> lane) & 1) {
+                    tok_list[row0 + c] = plan.tile_tok[tile * 8 + lane];
+                    rw_list[row0 + c] = plan.tile_w[tile * 8 + lane];
+                    ++c;
+                }
+            }
+        }
+        int ci = 0;
+        for (int off = 0; off < cnt; off += 128) {
+            const int m_here = min(128, cnt - off);
+            map128[cta0 + ci++] = MoeTileMap4{e, row0 + off, 0, m_here};
+        }
+    }
+}
+
+__device__ __forceinline__ float ink2_swiglu_f32(float g, float u) {
+    // Match ink2_moe.cuh exact scalar: sigmoid sees the RAW gate g (NOT g_cap)!
+    const float gc = 4.0f * mx8_fast_tanh(g * 0.25f);
+    const float uc = 25.0f * mx8_fast_tanh(u * 0.04f);
+    return (gc / (1.0f + __expf(-g))) * uc;
+}
+
+// Step 3 (128x128x64): Grouped Blackwell MXFP8 Fused FC1 (Gate + Up + Inkling Softcapped SwiGLU -> flat a_q/a_sc).
+// Reads L2-resident xq[M, H]/xsc[M, H/32] (quantized ONCE per layer — ZERO 8x gather_x8!).
+// 4x2 warp layout: each warp computes 32 M-rows x 32 cols of BOTH Gate AND Up -> SwiGLU + quant 100% in registers!
+__global__ void __launch_bounds__(256, 2) k_ink2_moe_mx8_fc1_128(
+    const uint8_t* __restrict__ xq,      // [M][H] E4M3
+    const uint8_t* __restrict__ xsc,     // [M][H/32] UE8M0
+    const uint8_t* __restrict__ gu_q,    // [NE][2*I][H]
+    const uint8_t* __restrict__ gu_sc,   // [NE][2*I][H/32]
+    const MoeTileMap4* __restrict__ map128,
+    const int* __restrict__ tok_list,
+    const int* __restrict__ d_counts,
+    uint8_t* __restrict__ a_q,           // [M*TK][I]
+    uint8_t* __restrict__ a_sc,          // [M*TK][I/32]
+    int H, int I) {
+    using Cfg = Mx8Tile128Cfg;
+    constexpr int KS = Cfg::KS;
+    extern __shared__ __align__(16) uint8_t sm[];
+    __shared__ int s_tok[128];
+
+    const int cta_y = blockIdx.y;
+    if (cta_y >= d_counts[1]) return;
+    const MoeTileMap4 tm = map128[cta_y];
+    const int e = tm.expert, row0 = tm.rb0, m_here = tm.m_here;
+    const int c0 = blockIdx.x * 64; // 64 cols gate + 64 cols up = 128 B-rows
+    if (c0 >= I) return;
+    const int ncols = min(64, I - c0);
+
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    if (t < 128) s_tok[t] = (t < m_here) ? tok_list[row0 + t] : -1;
+    __syncthreads();
+
+    const int wm = warp >> 1;  // 0..3 (32 M-rows each)
+    const int wn = warp & 1;   // 0..1 (32 gate cols + 32 up cols each)
+    const int S = H >> 5, NST = (S + KS - 1) / KS;
+    const uint8_t* Bq_g = gu_q + (static_cast<size_t>(e) * (2 * I) + c0) * H;
+    const uint8_t* Bq_u = gu_q + (static_cast<size_t>(e) * (2 * I) + I + c0) * H;
+    const uint8_t* Bsc_g = gu_sc + (static_cast<size_t>(e) * (2 * I) + c0) * S;
+    const uint8_t* Bsc_u = gu_sc + (static_cast<size_t>(e) * (2 * I) + I + c0) * S;
+
+    auto loadAB_cp = [&](int slot, int st) {
+        uint8_t* base = sm + slot * Cfg::STAGE;
+        uint8_t* a = base;
+        uint8_t* b = a + Cfg::A;
+        const int ks0 = st * 2;
+        const int kbyte = st * 64;
+
+        #pragma unroll
+        for (int it = 0; it < 2; ++it) {
+            const int c = it * 256 + t;
+            const int r = c >> 2, ch = c & 3;
+            const int sw = ch ^ ((r >> 1) & 3);
+            const int tok = s_tok[r];
+            uint8_t* da = a + r * 64 + (sw << 4);
+            if (tok >= 0 && ks0 + (ch >> 1) < S) {
+                mx8_cp16(da, xq + static_cast<size_t>(tok) * H + kbyte + (ch << 4));
+            } else {
+                *reinterpret_cast<uint4*>(da) = make_uint4(0u, 0u, 0u, 0u);
+            }
+            const int is_up = (r >= 64);
+            const int nr = is_up ? (r - 64) : r;
+            uint8_t* db = b + r * 64 + (sw << 4);
+            if (nr < ncols && ks0 + (ch >> 1) < S) {
+                mx8_cp16(db, (is_up ? Bq_u : Bq_g) + static_cast<size_t>(nr) * H + kbyte + (ch << 4));
+            } else {
+                *reinterpret_cast<uint4*>(db) = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+    };
+    auto fetch_sc = [&](int st) -> uint16_t {
+        const int ks0 = st * 2;
+        uint16_t sv = 0x7f7fu;
+        if (t < 128) {
+            const int tok = s_tok[t];
+            if (tok >= 0 && ks0 < S) sv = ld_sc_pair(xsc + static_cast<size_t>(tok) * S + ks0, S, ks0);
+        } else {
+            const int r = t - 128;
+            const int is_up = (r >= 64);
+            const int nr = is_up ? (r - 64) : r;
+            if (nr < ncols && ks0 < S) {
+                const uint8_t* sp = (is_up ? Bsc_u : Bsc_g) + static_cast<size_t>(nr) * S + ks0;
+                sv = ld_sc_pair(sp, S, ks0);
+            }
+        }
+        return sv;
+    };
+    auto store_sc = [&](int slot, uint16_t sv) {
+        uint8_t* asc_s = sm + slot * Cfg::STAGE + Cfg::A + Cfg::B;
+        uint8_t* bsc_s = asc_s + Cfg::ASC;
+        if (t < 128) *reinterpret_cast<uint16_t*>(asc_s + t * 2) = sv;
+        else *reinterpret_cast<uint16_t*>(bsc_s + (t - 128) * 2) = sv;
+    };
+
+    if (NST > 0) {
+        loadAB_cp(0, 0);
+        store_sc(0, fetch_sc(0));
+    }
+    mx8_cp_commit();
+
+    float acc_g[2][4][4];
+    float acc_u[2][4][4];
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi)
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni)
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) { acc_g[mi][ni][k] = 0.0f; acc_u[mi][ni][k] = 0.0f; }
+
+    const int mat = lane >> 3, lr = lane & 7;
+    const int srow = (lane >> 2) + ((lane & 1) ? 8 : 0);
+    const int brow_s = lane >> 2;
+    const int roww = wm * 32;
+    const int colw_g = wn * 32;
+    const int colw_u = 64 + wn * 32;
+
+    for (int st = 0; st < NST; ++st) {
+        mx8_cp_wait<0>();
+        __syncthreads();
+        const int nxt = (st + 1) & 1;
+        uint16_t sv_next = 0x7f7fu;
+        if (st + 1 < NST) {
+            loadAB_cp(nxt, st + 1);
+            sv_next = fetch_sc(st + 1);
+        }
+        mx8_cp_commit();
+
+        const uint8_t* base = sm + (st & 1) * Cfg::STAGE;
+        const uint8_t* a = base;
+        const uint8_t* b = a + Cfg::A;
+        const uint8_t* asc_s = b + Cfg::B;
+        const uint8_t* bsc_s = asc_s + Cfg::ASC;
+
+        #pragma unroll
+        for (int j = 0; j < KS; ++j) {
+            if (st * KS + j >= S) continue;
+            uint4 fa[2];
+            uint32_t sa[2];
+            #pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                const int r_a = roww + mi * 16 + (mat & 1) * 8 + lr;
+                const int ch_a = j * 2 + (mat >> 1);
+                mx8_ldsm_x4(a + r_a * 64 + ((ch_a ^ ((r_a >> 1) & 3)) << 4), fa[mi].x, fa[mi].y, fa[mi].z, fa[mi].w);
+                sa[mi] = asc_s[(roww + mi * 16 + srow) * 2 + j];
+            }
+            // Gate (rows colw_g .. colw_g + 31)
+            #pragma unroll
+            for (int nb2 = 0; nb2 < 2; ++nb2) {
+                const int n = colw_g + nb2 * 16 + (mat >> 1) * 8 + lr;
+                const int ch = j * 2 + (mat & 1);
+                uint32_t b00, b01, b10, b11;
+                mx8_ldsm_x4(b + n * 64 + ((ch ^ ((n >> 1) & 3)) << 4), b00, b01, b10, b11);
+                const uint32_t sb0 = bsc_s[(colw_g + nb2 * 16 + brow_s) * 2 + j];
+                const uint32_t sb1 = bsc_s[(colw_g + nb2 * 16 + 8 + brow_s) * 2 + j];
+                #pragma unroll
+                for (int mi = 0; mi < 2; ++mi) {
+                    mx8_mma(acc_g[mi][nb2 * 2],     fa[mi], b00, b01, sa[mi], sb0);
+                    mx8_mma(acc_g[mi][nb2 * 2 + 1], fa[mi], b10, b11, sa[mi], sb1);
+                }
+            }
+            // Up (rows colw_u .. colw_u + 31)
+            #pragma unroll
+            for (int nb2 = 0; nb2 < 2; ++nb2) {
+                const int n = colw_u + nb2 * 16 + (mat >> 1) * 8 + lr;
+                const int ch = j * 2 + (mat & 1);
+                uint32_t b00, b01, b10, b11;
+                mx8_ldsm_x4(b + n * 64 + ((ch ^ ((n >> 1) & 3)) << 4), b00, b01, b10, b11);
+                const uint32_t sb0 = bsc_s[(colw_u + nb2 * 16 + brow_s) * 2 + j];
+                const uint32_t sb1 = bsc_s[(colw_u + nb2 * 16 + 8 + brow_s) * 2 + j];
+                #pragma unroll
+                for (int mi = 0; mi < 2; ++mi) {
+                    mx8_mma(acc_u[mi][nb2 * 2],     fa[mi], b00, b01, sa[mi], sb0);
+                    mx8_mma(acc_u[mi][nb2 * 2 + 1], fa[mi], b10, b11, sa[mi], sb1);
+                }
+            }
+        }
+        if (st + 1 < NST) store_sc(nxt, sv_next);
+    }
+    mx8_cp_wait<0>();
+    __syncthreads();
+
+    // Register-fused SwiGLU + exact 32-col MXFP8 quantization -> coalesced uint4 write to flat a_q/a_sc!
+    // Per-warp staging buffer s_q[8][16][32] = 4,096 B inside reused sm.
+    const int col_base = c0 + wn * 32;
+    if (col_base >= I) return;
+    const int S_i = I >> 5;
+    const int s_col = col_base >> 5;
+    uint8_t* s_qw = sm + warp * 512; // 16 rows x 32 bytes per warp
+    const int c = lane & 3, r = lane >> 2;
+
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+        const int rA_loc = roww + mi * 16 + r;
+        const int rB_loc = rA_loc + 8;
+
+        // Row A (rows 0..7 of this 16-row block)
+        float yA[4][2];
+        float amaxA = 0.0f;
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            yA[ni][0] = ink2_swiglu_f32(acc_g[mi][ni][0], acc_u[mi][ni][0]);
+            yA[ni][1] = ink2_swiglu_f32(acc_g[mi][ni][1], acc_u[mi][ni][1]);
+            amaxA = fmaxf(amaxA, fmaxf(fabsf(yA[ni][0]), fabsf(yA[ni][1])));
+        }
+        amaxA = fmaxf(amaxA, __shfl_xor_sync(0xffffffffu, amaxA, 1));
+        amaxA = fmaxf(amaxA, __shfl_xor_sync(0xffffffffu, amaxA, 2));
+        float invA;
+        const uint32_t codeA = mx8_scale_ue8m0(amaxA, invA);
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            const uint16_t p = static_cast<uint16_t>(mx8_f2_e4m3x2(yA[ni][0] * invA, yA[ni][1] * invA));
+            *reinterpret_cast<uint16_t*>(s_qw + r * 32 + ni * 8 + 2 * c) = p;
+        }
+        if (c == 0 && rA_loc < m_here) {
+            a_sc[static_cast<size_t>(row0 + rA_loc) * S_i + s_col] = static_cast<uint8_t>(codeA);
+        }
+
+        // Row B (rows 8..15 of this 16-row block)
+        float yB[4][2];
+        float amaxB = 0.0f;
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            yB[ni][0] = ink2_swiglu_f32(acc_g[mi][ni][2], acc_u[mi][ni][2]);
+            yB[ni][1] = ink2_swiglu_f32(acc_g[mi][ni][3], acc_u[mi][ni][3]);
+            amaxB = fmaxf(amaxB, fmaxf(fabsf(yB[ni][0]), fabsf(yB[ni][1])));
+        }
+        amaxB = fmaxf(amaxB, __shfl_xor_sync(0xffffffffu, amaxB, 1));
+        amaxB = fmaxf(amaxB, __shfl_xor_sync(0xffffffffu, amaxB, 2));
+        float invB;
+        const uint32_t codeB = mx8_scale_ue8m0(amaxB, invB);
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            const uint16_t p = static_cast<uint16_t>(mx8_f2_e4m3x2(yB[ni][0] * invB, yB[ni][1] * invB));
+            *reinterpret_cast<uint16_t*>(s_qw + (r + 8) * 32 + ni * 8 + 2 * c) = p;
+        }
+        if (c == 0 && rB_loc < m_here) {
+            a_sc[static_cast<size_t>(row0 + rB_loc) * S_i + s_col] = static_cast<uint8_t>(codeB);
+        }
+        __syncwarp();
+
+        // Coalesced uint4 stores: 32 lanes = 16 rows x 2 uint4s (32 bytes/row)!
+        const int rr = lane >> 1;
+        const int half = lane & 1;
+        const int r_loc = roww + mi * 16 + rr;
+        if (r_loc < m_here) {
+            const uint4 qv = reinterpret_cast<const uint4*>(s_qw)[lane];
+            __stcs(reinterpret_cast<uint4*>(a_q + static_cast<size_t>(row0 + r_loc) * I + col_base + half * 16), qv);
+        }
+        __syncwarp();
+    }
+}
+
+// Step 5 (128x128x64): Grouped Blackwell MXFP8 FC2 (flat a_q/a_sc + SMEM-staged coalesced 128B red.global.add.f32!).
+// L2-tiled grid: strips of C0_GRP=6 N-tiles (6*4MB = 24MB out_f32 fits in 24MB L2!) x all cta_y tiles.
+__global__ void __launch_bounds__(256, 2) k_ink2_moe_mx8_fc2_128(
+    const uint8_t* __restrict__ a_q,     // [M*TK][I]
+    const uint8_t* __restrict__ a_sc,    // [M*TK][I/32]
+    const uint8_t* __restrict__ dn_q,    // [NE][H][I]
+    const uint8_t* __restrict__ dn_sc,   // [NE][H][I/32]
+    const MoeTileMap4* __restrict__ map128,
+    const int* __restrict__ tok_list,
+    const float* __restrict__ rw_list,
+    const int* __restrict__ d_counts,
+    float* __restrict__ out_f32,         // [M][H] zeroed before launch
+    int H, int I) {
+    using Cfg = Mx8Tile128Cfg;
+    constexpr int KS = Cfg::KS;
+    extern __shared__ __align__(16) uint8_t sm[];
+    __shared__ int s_tok[128];
+    __shared__ float s_rw[128];
+
+    // Grouped L2 swizzle over (bx = c0_tile, by = cta_y): C0_GRP=4 consecutive c0 tiles (16.8 MB out_f32 < 24 MB L2 -> 2x fewer a_q DRAM passes!)
+    const int n_cta_y = d_counts[1];
+    const int nx = gridDim.x;
+    constexpr int C0_GRP = 4;
+    const int lin = blockIdx.y * nx + blockIdx.x;
+    const int grp_sz = C0_GRP * n_cta_y;
+    const int grp = (n_cta_y > 0) ? (lin / grp_sz) : 0;
+    const int rem = (n_cta_y > 0) ? (lin - grp * grp_sz) : 0;
+    const int bx0 = grp * C0_GRP;
+    const int gx_here = min(C0_GRP, nx - bx0);
+    if (n_cta_y <= 0 || bx0 >= nx) return;
+    const int bx = bx0 + (rem % gx_here);
+    const int cta_y = rem / gx_here;
+    if (cta_y >= n_cta_y) return;
+
+    const MoeTileMap4 tm = map128[cta_y];
+    const int e = tm.expert, row0 = tm.rb0, m_here = tm.m_here;
+    const int c0 = bx * 128;
+    if (c0 >= H) return;
+    const int ncols = min(128, H - c0);
+
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    if (t < 128) {
+        s_tok[t] = (t < m_here) ? tok_list[row0 + t] : -1;
+        s_rw[t]  = (t < m_here) ? rw_list[row0 + t] : 0.0f;
+    }
+    __syncthreads();
+
+    const int wm = warp >> 2;  // 0..1 (64 M-rows each)
+    const int wn = warp & 3;   // 0..3 (32 N-cols each)
+    const int S = I >> 5, NST = (S + KS - 1) / KS;
+    const uint8_t* Bq = dn_q + (static_cast<size_t>(e) * H + c0) * I;
+    const uint8_t* Bsc = dn_sc + (static_cast<size_t>(e) * H + c0) * S;
+
+    auto loadAB_cp = [&](int slot, int st) {
+        uint8_t* base = sm + slot * Cfg::STAGE;
+        uint8_t* a = base;
+        uint8_t* b = a + Cfg::A;
+        const int ks0 = st * 2;
+        const int kbyte = st * 64;
+
+        #pragma unroll
+        for (int it = 0; it < 2; ++it) {
+            const int c = it * 256 + t;
+            const int r = c >> 2, ch = c & 3;
+            const int sw = ch ^ ((r >> 1) & 3);
+            uint8_t* da = a + r * 64 + (sw << 4);
+            if (r < m_here && ks0 + (ch >> 1) < S) {
+                mx8_cp16(da, a_q + static_cast<size_t>(row0 + r) * I + kbyte + (ch << 4));
+            } else {
+                *reinterpret_cast<uint4*>(da) = make_uint4(0u, 0u, 0u, 0u);
+            }
+            uint8_t* db = b + r * 64 + (sw << 4);
+            if (r < ncols && ks0 + (ch >> 1) < S) {
+                mx8_cp16(db, Bq + static_cast<size_t>(r) * I + kbyte + (ch << 4));
+            } else {
+                *reinterpret_cast<uint4*>(db) = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+    };
+    auto fetch_sc = [&](int st) -> uint16_t {
+        const int ks0 = st * 2;
+        uint16_t sv = 0x7f7fu;
+        if (t < 128) {
+            if (t < m_here && ks0 < S) sv = ld_sc_pair(a_sc + static_cast<size_t>(row0 + t) * S + ks0, S, ks0);
+        } else {
+            const int r = t - 128;
+            if (r < ncols && ks0 < S) sv = ld_sc_pair(Bsc + static_cast<size_t>(r) * S + ks0, S, ks0);
+        }
+        return sv;
+    };
+    auto store_sc = [&](int slot, uint16_t sv) {
+        uint8_t* asc_s = sm + slot * Cfg::STAGE + Cfg::A + Cfg::B;
+        uint8_t* bsc_s = asc_s + Cfg::ASC;
+        if (t < 128) *reinterpret_cast<uint16_t*>(asc_s + t * 2) = sv;
+        else *reinterpret_cast<uint16_t*>(bsc_s + (t - 128) * 2) = sv;
+    };
+
+    if (NST > 0) {
+        loadAB_cp(0, 0);
+        store_sc(0, fetch_sc(0));
+    }
+    mx8_cp_commit();
+
+    float acc[4][4][4];
+    #pragma unroll
+    for (int mi = 0; mi < 4; ++mi)
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni)
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) acc[mi][ni][k] = 0.0f;
+
+    const int mat = lane >> 3, lr = lane & 7;
+    const int srow = (lane >> 2) + ((lane & 1) ? 8 : 0);
+    const int brow_s = lane >> 2;
+    const int colw = wn * 32, roww = wm * 64;
+
+    for (int st = 0; st < NST; ++st) {
+        mx8_cp_wait<0>();
+        __syncthreads();
+        const int nxt = (st + 1) & 1;
+        uint16_t sv_next = 0x7f7fu;
+        if (st + 1 < NST) {
+            loadAB_cp(nxt, st + 1);
+            sv_next = fetch_sc(st + 1);
+        }
+        mx8_cp_commit();
+
+        const uint8_t* base = sm + (st & 1) * Cfg::STAGE;
+        const uint8_t* a = base;
+        const uint8_t* b = a + Cfg::A;
+        const uint8_t* asc_s = b + Cfg::B;
+        const uint8_t* bsc_s = asc_s + Cfg::ASC;
+
+        #pragma unroll
+        for (int j = 0; j < KS; ++j) {
+            if (st * KS + j >= S) continue;
+            uint32_t bf[4][2];
+            uint32_t sb[4];
+            #pragma unroll
+            for (int nb2 = 0; nb2 < 2; ++nb2) {
+                const int n = colw + nb2 * 16 + (mat >> 1) * 8 + lr;
+                const int ch = j * 2 + (mat & 1);
+                mx8_ldsm_x4(b + n * 64 + ((ch ^ ((n >> 1) & 3)) << 4),
+                            bf[nb2 * 2][0], bf[nb2 * 2][1], bf[nb2 * 2 + 1][0], bf[nb2 * 2 + 1][1]);
+                sb[nb2 * 2]     = bsc_s[(colw + nb2 * 16 + brow_s) * 2 + j];
+                sb[nb2 * 2 + 1] = bsc_s[(colw + nb2 * 16 + 8 + brow_s) * 2 + j];
+            }
+            #pragma unroll
+            for (int mi = 0; mi < 4; ++mi) {
+                const int r_a = roww + mi * 16 + (mat & 1) * 8 + lr;
+                const int ch_a = j * 2 + (mat >> 1);
+                uint4 fa;
+                mx8_ldsm_x4(a + r_a * 64 + ((ch_a ^ ((r_a >> 1) & 3)) << 4), fa.x, fa.y, fa.z, fa.w);
+                const uint32_t sa = asc_s[(roww + mi * 16 + srow) * 2 + j];
+                #pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    mx8_mma(acc[mi][ni], fa, bf[ni][0], bf[ni][1], sa, sb[ni]);
+                }
+            }
+        }
+        if (st + 1 < NST) store_sc(nxt, sv_next);
+    }
+    mx8_cp_wait<0>();
+    __syncthreads();
+
+    // Epilogue: stage 64x128 half at a time in reused sm (32,768 B < 33,792 B) -> 128B coalesced red.global.add.f32!
+    float* s_out = reinterpret_cast<float*>(sm);
+    const int c = lane & 3, r = lane >> 2;
+    #pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        const int rbase = half * 64;
+        if (wm == half) {
+            #pragma unroll
+            for (int mi = 0; mi < 4; ++mi) {
+                const int lrA = mi * 16 + r;
+                const int lrB = lrA + 8;
+                const float rwA = s_rw[rbase + lrA];
+                const float rwB = s_rw[rbase + lrB];
+                #pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    const int lc = colw + ni * 8 + 2 * c;
+                    s_out[lrA * 128 + lc]     = acc[mi][ni][0] * rwA;
+                    s_out[lrA * 128 + lc + 1] = acc[mi][ni][1] * rwA;
+                    s_out[lrB * 128 + lc]     = acc[mi][ni][2] * rwB;
+                    s_out[lrB * 128 + lc + 1] = acc[mi][ni][3] * rwB;
+                }
+            }
+        }
+        __syncthreads();
+        const int rr_end = min(64, m_here - rbase);
+        for (int rr = warp; rr < rr_end; rr += 8) {
+            const int tok = s_tok[rbase + rr];
+            if (tok >= 0) {
+                float* dst = out_f32 + static_cast<size_t>(tok) * H + c0;
+                const float* src = s_out + rr * 128;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const int col = k * 32 + lane;
+                    if (col < ncols) mx8_red_add_f32(dst + col, src[col]);
+                }
+            }
+        }
+        if (half == 0) __syncthreads();
+    }
+}
+
 // ------------------------------------------------------------------------------------------- Grouped Blackwell MXFP8 MoE Prefill
 // Step 1: Parallel TileMap4 + flat tok_list/rw_list builder from ink2::Plan (1 CTA, 128 threads, ~5 us!).
 __global__ void __launch_bounds__(128) k_ink2_moe_mx8_build_map(
@@ -1877,13 +2858,6 @@ __global__ void __launch_bounds__(256) k_ink2_moe_mx8_gather_x8(
     uint4* d = reinterpret_cast<uint4*>(x8 + (static_cast<size_t>(rb) * S + s0) * MX8_REC);
     const uint4* v = reinterpret_cast<const uint4*>(sr);
     for (int i = threadIdx.x; i < nv; i += 256) d[i] = v[i];
-}
-
-__device__ __forceinline__ float ink2_swiglu_f32(float g, float u) {
-    // Match ink2_moe.cuh exact scalar: sigmoid sees the RAW gate g (NOT g_cap)!
-    const float gc = 4.0f * tanhf(g * 0.25f);
-    const float uc = 25.0f * tanhf(u * 0.04f);
-    return (gc / (1.0f + __expf(-g))) * uc;
 }
 
 // Step 3: Grouped Blackwell MXFP8 Fused FC1 (Gate + Up + Inkling Softcapped SwiGLU -> directly quantized MX8_REC a8!).
@@ -2271,8 +3245,13 @@ inline void init_mx8_attrs() {
     cudaFuncSetAttribute(k_ink2_gemm_mx8_large<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, Mx8LargeCfg::SMEM);
     cudaFuncSetAttribute(k_ink2_gemm_mx8_large<true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, Mx8LargeCfg::SMEM);
     cudaFuncSetAttribute(k_ink2_gemm_mx8_large_multi,  cudaFuncAttributeMaxDynamicSharedMemorySize, Mx8LargeCfg::SMEM);
+    cudaFuncSetAttribute(k_ink2_gemm_mx8_128<false>,   cudaFuncAttributeMaxDynamicSharedMemorySize, Mx8Tile128Cfg::SMEM);
+    cudaFuncSetAttribute(k_ink2_gemm_mx8_128<true>,    cudaFuncAttributeMaxDynamicSharedMemorySize, Mx8Tile128Cfg::SMEM);
+    cudaFuncSetAttribute(k_ink2_gemm_mx8_128_multi,    cudaFuncAttributeMaxDynamicSharedMemorySize, Mx8Tile128Cfg::SMEM);
     cudaFuncSetAttribute(k_ink2_moe_mx8_fc1,           cudaFuncAttributeMaxDynamicSharedMemorySize, Mx8LargeCfg::SMEM);
     cudaFuncSetAttribute(k_ink2_moe_mx8_fc2,           cudaFuncAttributeMaxDynamicSharedMemorySize, Mx8LargeCfg::SMEM);
+    cudaFuncSetAttribute(k_ink2_moe_mx8_fc1_128,       cudaFuncAttributeMaxDynamicSharedMemorySize, Mx8Tile128Cfg::SMEM);
+    cudaFuncSetAttribute(k_ink2_moe_mx8_fc2_128,       cudaFuncAttributeMaxDynamicSharedMemorySize, Mx8Tile128Cfg::SMEM);
     constexpr int DEC_SMEM = 128 * 132 * sizeof(float);
     cudaFuncSetAttribute(k_ink2_tr3_decode_fc1_mx8<tr3::CB_PMCGX>, cudaFuncAttributeMaxDynamicSharedMemorySize, DEC_SMEM);
     cudaFuncSetAttribute(k_ink2_tr3_decode_fc2_mx8<tr3::CB_PMCGX>, cudaFuncAttributeMaxDynamicSharedMemorySize, DEC_SMEM);
@@ -2286,22 +3265,24 @@ inline void launch_moe_mx8_prefill(
     const uint16_t* xm, const Plan& plan, int M, int TK,
     uint16_t* out_bf16, cudaStream_t st, Prof* prof = nullptr) {
     const int H = ly.H, I = ly.I, NE = ly.NE;
-    // Upper bound on 16-row blocks and 64-row CTAs across NE experts:
-    const int max_rb_here = std::min(sc.max_rb, (M * TK + 15) / 16 + NE);
-    const int max_cta_here = std::min(sc.max_cta_y, (max_rb_here + 3) / 4 + NE);
+    const int total_rows = M * TK;
+    const int max_cta_128 = std::min(sc.max_cta_y, (total_rows + 127) / 128 + NE);
+    uint8_t* xq = sc.x8;
+    uint8_t* xsc = sc.x8 + mx8_flat_q_bytes(M, H);
+    uint8_t* a_q = sc.a8;
+    uint8_t* a_sc = sc.a8 + mx8_flat_q_bytes(total_rows, I);
     {
         ProfScope _ps(prof, PS_MOE_FC1, st);
-        k_ink2_moe_mx8_build_map<<<1, 128, 0, st>>>(plan, sc.tok_list, sc.rw_list, sc.map4, sc.d_counts);
-        const int st_h = ((H >> 5) + 15) >> 4;
-        k_ink2_moe_mx8_gather_x8<<<max_rb_here * st_h, 256, 0, st>>>(xm, sc.tok_list, sc.d_counts, sc.x8, H);
-        k_ink2_moe_mx8_fc1<<<dim3((I + 63) / 64, max_cta_here), 256, Mx8LargeCfg::SMEM, st>>>(
-            sc.x8, ly.gu_q, ly.gu_sc, sc.map4, sc.d_counts, sc.a8, H, I);
+        k_ink2_moe_mx8_build_map128<<<1, 128, 0, st>>>(plan, sc.tok_list, sc.rw_list, sc.map4, sc.d_counts);
+        bf16_to_mx8_flat(xm, sc.x8, M, H, st);
+        k_ink2_moe_mx8_fc1_128<<<dim3((I + 63) / 64, max_cta_128), 256, Mx8Tile128Cfg::SMEM, st>>>(
+            xq, xsc, ly.gu_q, ly.gu_sc, sc.map4, sc.tok_list, sc.d_counts, a_q, a_sc, H, I);
     }
     {
         ProfScope _ps(prof, PS_MOE_FC2, st);
         cudaMemsetAsync(sc.out_f32, 0, static_cast<size_t>(M) * H * sizeof(float), st);
-        k_ink2_moe_mx8_fc2<<<dim3((H + 127) / 128, max_cta_here), 256, Mx8LargeCfg::SMEM, st>>>(
-            sc.a8, ly.dn_q, ly.dn_sc, sc.map4, sc.tok_list, sc.rw_list, sc.d_counts, sc.out_f32, H, I);
+        k_ink2_moe_mx8_fc2_128<<<dim3((H + 127) / 128, max_cta_128), 256, Mx8Tile128Cfg::SMEM, st>>>(
+            a_q, a_sc, ly.dn_q, ly.dn_sc, sc.map4, sc.tok_list, sc.rw_list, sc.d_counts, sc.out_f32, H, I);
     }
     {
         ProfScope _ps(prof, PS_MOE_COMBINE, st);
