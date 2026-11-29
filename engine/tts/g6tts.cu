@@ -65,14 +65,14 @@ struct CliOpts {
     bool verify_checksums = true;
     bool dry_run_load = false;
     bool use_graph = true;
-    g6tts::WeightMode weight_mode = g6tts::WeightMode::Ref;
+    g6tts::WeightMode weight_mode = g6tts::WeightMode::Native;
 };
 
 void usage() {
     std::fprintf(stderr,
                  "usage: g6tts --model-dir DIR [--manifest NAME] [--socket PATH] [--model-name NAME]\n"
                  "             [--streams N] [--cap N] [--prefix-cache-entries N]\n"
-                 "             [--weight-mode ref|ref-fp16|native]\n"
+                 "             [--weight-mode native|ref|ref-fp16] (default: native)\n"
                  "             [--codec-path PATH] [--voc-strides 1,1,2,4] [--graph|--no-graph]\n"
                  "             [--no-hash] [--dry-run-load]\n");
 }
