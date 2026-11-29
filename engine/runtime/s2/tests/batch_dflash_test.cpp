@@ -51,6 +51,78 @@ int main()
     CHECK(b.round({0}));
     CHECK(!log.empty() && log[0] == "m3@304");   // MTP from here: 3 verify rows
     CHECK(b.stats(0).acc.size() == 8 && b.stats(0).rounds == 2 && b.stats(0).drafted == 7 + 2);
+
+    // MTP=0 + DFlash/DFly2 (Hy4-flash configuration): round_dfl still emits a Step::DRAFT pass with +1 shifted tokens,
+    // so an MTP=0 native adapter must ignore Step::DRAFT rather than forwarding it into target KV/state.
+    {
+        std::vector<int> kv_ref(400, -1), kv_dfl(400, -1);
+        auto next_tok = [](const std::vector<int>& kv, int pos) {
+            int h = 17 + pos * 13;
+            for (int i = 0; i <= pos; ++i) h = (h * 31 + kv[size_t(i)] + 7) % 997;
+            return h;
+        };
+        auto run_ref = [&](int n_prompt, int n_gen) {
+            std::vector<int> prompt(static_cast<size_t>(n_prompt));
+            for (int i = 0; i < n_prompt; ++i) { prompt[size_t(i)] = (i * 5 + 3) % 997; kv_ref[size_t(i)] = prompt[size_t(i)]; }
+            std::vector<int> out;
+            int tok = next_tok(kv_ref, n_prompt - 1);
+            out.push_back(tok);
+            for (int g = 1; g < n_gen; ++g) {
+                const int p = n_prompt + g - 1;
+                kv_ref[size_t(p)] = tok;
+                tok = next_tok(kv_ref, p);
+                out.push_back(tok);
+            }
+            return out;
+        };
+        const int n_prompt = 120, n_gen = 25;
+        const std::vector<int> ref_out = run_ref(n_prompt, n_gen);
+
+        int draft_steps_seen = 0;
+        std::vector<int> dfl_out;
+        for (int i = 0; i < n_prompt - 1; ++i) kv_dfl[size_t(i)] = (i * 5 + 3) % 997;
+        Hooks h0;
+        h0.run = [&](const Step& st) {
+            if (st.kind != Step::MAIN) {
+                ++draft_steps_seen;
+                return std::vector<int>(size_t(st.M()), 0);
+            }
+            std::vector<int> out(size_t(st.M()), 0);
+            for (int i = 0; i < st.M(); ++i) {
+                kv_dfl[size_t(st.r[size_t(i)].pos)] = st.r[size_t(i)].tok;
+                out[size_t(i)] = next_tok(kv_dfl, st.r[size_t(i)].pos);
+            }
+            return out;
+        };
+        h0.dfl_start = [&](int) { return 0; };
+        h0.dfl = [&](const DflReq& r) {
+            DflDrafts o{};
+            const int anchor = r.pos0 + r.rows;
+            // Alternate partial accepts (2 correct, then wrong) to exercise rollback + Step::DRAFT every round
+            for (int i = 1; i <= 5; ++i) {
+                const int idx = anchor + i - 1 - n_prompt;
+                o.tok[i] = (i <= 2 && idx >= 0 && idx + 1 < int(ref_out.size())) ? ref_out[size_t(idx + 1)] : 996;
+            }
+            return o;
+        };
+        h0.emit = [&](int, const int* t, int k, int) {
+            dfl_out.insert(dfl_out.end(), t, t + k);
+            return int(dfl_out.size()) >= n_gen;
+        };
+
+        Batch b0(0, 24, h0);
+        b0.dflash(5, g6rt::SpecLen());
+        Session s0;
+        s0.prompt.resize(size_t(n_prompt));
+        for (int i = 0; i < n_prompt; ++i) s0.prompt[size_t(i)] = (i * 5 + 3) % 997;
+        s0.first = n_prompt - 1; s0.chunk = 8; s0.n_gen = n_gen; s0.dflash = true;
+        b0.admit({0}, {s0});
+        while (int(dfl_out.size()) < n_gen && b0.round({0})) {}
+        CHECK(draft_steps_seen > 0);
+        CHECK(dfl_out == ref_out);
+        for (int i = 0; i < n_prompt + n_gen - 1; ++i) CHECK(kv_dfl[size_t(i)] == kv_ref[size_t(i)]);
+    }
+
     std::printf("batch_dflash_test: %s\n", fails ? "FAIL" : "PASS");
     return fails ? 1 : 0;
 }

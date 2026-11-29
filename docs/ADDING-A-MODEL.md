@@ -31,7 +31,7 @@ Use an existing entry as a checklist:
 | `name`, `title`, `architecture`, `release`, `group` | CLI identity, architecture check, example release and rendezvous group |
 | `engine`, `simulator`, `build` | Installed binary names and `scripts/build.sh` target |
 | `build_widths`, `build_define`, `build_fc2gl` | Compile widths, model define and FC2 split |
-| `build_flags_script`, `build_what_env`, `int4_row`, `build_markers` | Optional model build hooks and binary checks |
+| `build_flags_script`, `build_what_env`, `int4_row`, `int4_runtime`, `build_markers` | Optional model build hooks and binary checks (`int4_runtime=True` switches INT4 KV in the single engine binary) |
 | `tp`, `variants`, `default_variant` | Supported serving widths and release variants |
 | `defaults`, `tp_defaults` | Model and per-TP option defaults; CLI/config/environment override them |
 | `engine_profile` | Shell defaults/env/args implementation (`glm`, `flash`, `ds41`, `pseudo`) |

@@ -99,12 +99,61 @@ void test_rejection_sampling_unbiased() {
     }
 }
 
+// Verify exact idx_raw_thw rollback across all (pos0 % 4, n_acc, rdelta) combinations, including
+// pos0 % 4 == 0 with 1 <= n_acc <= 3 (where the incomplete group starts at pos0, NOT the prior group).
+void test_idx_raw_thw_rollback() {
+    struct Thw { int x, y, z; bool operator==(const Thw& o) const { return x == o.x && y == o.y && z == o.z; } };
+    const int deltas[3] = {0, -80, -340};
+    for (int rdelta : deltas) {
+        for (int pos0 = 400; pos0 < 404; ++pos0) {
+            // Simulate a 3D vision coordinate if the group containing pos0-1 started before pos0.
+            const Thw img_thw{100, 102, 107};
+            const Thw pre_verify_thw = img_thw;
+            for (int n_acc = 1; n_acc <= 5; ++n_acc) {
+                const int W = 6;
+                // Ground truth: sequential decode of positions [pos0 .. pos0 + n_acc - 1]
+                Thw want = pre_verify_thw;
+                for (int t = 0; t < n_acc; ++t) {
+                    const int p = pos0 + t;
+                    if ((p & 3) == 0) {
+                        const int rp = p + rdelta;
+                        want = Thw{rp, rp, rp};
+                    }
+                }
+                // Verify forward over W=6 tokens clobbers idx_raw_thw whenever (p & 3) == 0
+                Thw cur = pre_verify_thw;
+                const Thw bak = cur;
+                for (int t = 0; t < W; ++t) {
+                    const int p = pos0 + t;
+                    if ((p & 3) == 0) {
+                        const int rp = p + rdelta;
+                        cur = Thw{rp, rp, rp};
+                    }
+                }
+                // Rollback logic from hy4_step.cuh::dfly_rollback_slot
+                const int pos_next = pos0 + n_acc;
+                if ((pos_next & 3) != 0) {
+                    const int gp0 = pos_next & ~3;
+                    if (gp0 < pos0) {
+                        cur = bak;
+                    } else {
+                        const int gp0_r = gp0 + rdelta;
+                        cur = Thw{gp0_r, gp0_r, gp0_r};
+                    }
+                    check(cur == want, "idx_raw_thw rollback mismatch with sequential decode!");
+                }
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main() {
     test_dfly_target_layers();
     test_mtp_fusion_math();
     test_rejection_sampling_unbiased();
+    test_idx_raw_thw_rollback();
     std::printf("test_hy4_dfly: ALL PASS\n");
     return 0;
 }

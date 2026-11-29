@@ -731,6 +731,21 @@ class RequiredTests(unittest.TestCase):
         self.assertIn('--tp       2, 1, 4 or 3', qw)
         self.assertIn('qw38 (Qwen3.8-Flash-Next)', models.CHOICES)
         self.assertEqual(models.HY4.dialect, 'hy4')
+        hy4 = models.describe(models.HY4)
+        self.assertIn('--kv-format int4', hy4)
+        self.assertIn('g6m4_hy4', models.image_binaries())
+        self.assertNotIn('g6m4_hy4-int4', models.image_binaries())
+
+    def test_hy4_runtime_int4_kv(self):
+        for fmt in ('fp8', 'int4'):
+            with self.subTest(kv_format=fmt):
+                o = opt.parse(['--no-config', '--tp', '1', '--peers', '127.0.0.1', '--kv-format', fmt],
+                              {'GR8_MODEL': 'hy4'})
+                opt.validate(o)
+                self.assertEqual(o.get('KV_FORMAT'), fmt)
+                self.assertEqual(S.engine_bin(o), 'g6m4_hy4')
+                plan = opt.engine_plan(o)
+                self.assertIn(f'GR8_HY4_KV_FORMAT={fmt}', plan['env'])
 
 
 class PseudoTests(unittest.TestCase):

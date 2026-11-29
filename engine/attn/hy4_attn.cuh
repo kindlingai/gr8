@@ -2132,7 +2132,7 @@ inline void ensure_mla_tc_smem() {
     cudaFuncSetAttribute(k_hy4_mla_decode_tc<true,  KvFmt::INT4>, cudaFuncAttributeMaxDynamicSharedMemorySize, MLA_TC_SMEM);
     cudaFuncSetAttribute(k_hy4_mla_decode_tc<false, KvFmt::BF16>, cudaFuncAttributeMaxDynamicSharedMemorySize, MLA_TC_SMEM);
     cudaFuncSetAttribute(k_hy4_mla_decode_tc_h32<true,  KvFmt::BF16>, cudaFuncAttributeMaxDynamicSharedMemorySize, MLA_H32_SMEM);
-    cudaFuncSetAttribute(k_hy4_mla_decode_tc_h32<true,  KvFmt::FP8>,  cudaFuncAttributeMaxDynamicSharedMemorySize, MLA_TC_SMEM);
+    cudaFuncSetAttribute(k_hy4_mla_decode_tc_h32<true,  KvFmt::FP8>,  cudaFuncAttributeMaxDynamicSharedMemorySize, MLA_H32_SMEM);
     cudaFuncSetAttribute(k_hy4_mla_decode_tc_h32<true,  KvFmt::INT4>, cudaFuncAttributeMaxDynamicSharedMemorySize, MLA_H32_SMEM);
     cudaFuncSetAttribute(k_hy4_mla_decode_tc_h32<false, KvFmt::BF16>, cudaFuncAttributeMaxDynamicSharedMemorySize, MLA_H32_SMEM);
     cudaFuncSetAttribute(k_hy4_mla_prefill_tc<true,  KvFmt::BF16>, cudaFuncAttributeMaxDynamicSharedMemorySize, MLA_TC_SMEM);

@@ -103,6 +103,7 @@ inline void serve_hy4(Hy4Context c, const BootstrapConfig& bc, int chunk) {
                     c.engine.dfly_rollback_slot(q, pv.pos0, kept, pv.toks.data(), pv.saved_eng);
                 }
                 if (kept > 0) snap_off = std::min(kept - 1, c.engine.dfly_w_max - 1);
+                last_snap_off[size_t(q)] = snap_off;
                 pv.active = false;
             }
             s2::DflDrafts o{};
@@ -140,6 +141,11 @@ inline void serve_hy4(Hy4Context c, const BootstrapConfig& bc, int chunk) {
         const s2::Step& sp = l.step;
         const int M = sp.M();
         require(M >= 1 && M <= max_rows && l.samples.size() >= size_t(M), "hy4 launch: bad M");
+        // S2 Batch::round_dfl always runs a Step::DRAFT pass (rows [base..base+dn-1] with +1 shifted tokens
+        // for MTP's first-form layer), even when sc.mtp == 0. Hy4 has no MTP layer: forwarding DRAFT/CHAIN
+        // through the target model overwrites target KV/idx_raw/eng_ctx/dfly_target_hidden with shifted
+        // tokens and suppresses partial-accept rollback.
+        if (sp.kind != s2::Step::MAIN) return std::vector<int>(size_t(M), 0);
         std::vector<hy4::StepSeg> segs;
         std::vector<int> toks(size_t(M), 0);
         std::vector<hy4rt::RowSample> sm(static_cast<size_t>(M));

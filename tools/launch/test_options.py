@@ -423,6 +423,8 @@ class BuildTests(unittest.TestCase):
             ('glm53', {}, 'TP=6\n', ['glm:fp8', 'front']),
             ('glm53f', {}, '', ['flash:fp8', 'front']),
             ('glm53f', {'KV_FORMAT': 'int4'}, '', ['flash:fp8', 'flash:int4', 'front']),
+            ('hy4', {}, '', ['hy4:fp8', 'front']),
+            ('hy4', {'KV_FORMAT': 'int4'}, '', ['hy4:fp8', 'front']),
         ):
             with self.subTest(model=model, env=env, config=config), tempfile.TemporaryDirectory() as d:
                 with open(os.path.join(opt.REPO, 'gr8')) as f:

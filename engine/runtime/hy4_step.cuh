@@ -155,6 +155,10 @@ __global__ void __launch_bounds__(128) k_hy4_idx_raw_replay(
     }
 }
 
+__global__ void __launch_bounds__(1) k_hy4_set_int3(int3* __restrict__ dst, int3 val) {
+    *dst = val;
+}
+
 [[noreturn]] inline void die(const std::string& m) {
     std::fprintf(stderr, "hy4: %s\n", m.c_str());
     std::exit(2);
@@ -1458,19 +1462,25 @@ struct Engine {
                         idx_tk_ver[k]  + tk_base,
                         y.rk[size_t(i)].dsa_kv.idx_raw + static_cast<size_t>(slot) * 4 * geom::IDX_DIM,
                         pos0, n_acc);
-                    // Restore idx_raw_thw[slot]: if pos0+n_acc stays in the pre-verify group, restore backup;
-                    // else the new incomplete group starts at ((pos0+n_acc) & ~3) which is a decode 1D text token!
-                    if (((pos0 + n_acc) >> 2) == (pos0 >> 2)) {
-                        HY4_CK(cudaMemcpyAsync(
-                            y.rk[size_t(i)].dsa_kv.idx_raw_thw + slot,
-                            idx_raw_thw_bak[k] + slot,
-                            sizeof(int3), cudaMemcpyDeviceToDevice, stream));
-                    } else if (((pos0 + n_acc) & 3) != 0) {
-                        const int gp0_r = (((pos0 + n_acc) >> 2) << 2) + slot_mrope_delta[size_t(slot)];
-                        const int3 thw_val = make_int3(gp0_r, gp0_r, gp0_r);
-                        HY4_CK(cudaMemcpyAsync(
-                            y.rk[size_t(i)].dsa_kv.idx_raw_thw + slot,
-                            &thw_val, sizeof(int3), cudaMemcpyHostToDevice, stream));
+                    // Restore idx_raw_thw[slot] whenever pos0 + n_acc lands inside an incomplete 4-token group:
+                    //   - If that incomplete group started before pos0 (gp0 < pos0), restore its pre-verify backup
+                    //     (which may hold a 3D M-RoPE image coordinate from prefill).
+                    //   - Otherwise (gp0 >= pos0, including pos0 % 4 == 0 with 1 <= n_acc <= 3), the group started
+                    //     at a 1D decode token >= pos0, so write isotropic (gp0 + rdelta) on device.
+                    const int pos_next = pos0 + n_acc;
+                    if ((pos_next & 3) != 0) {
+                        const int gp0 = pos_next & ~3;
+                        if (gp0 < pos0) {
+                            HY4_CK(cudaMemcpyAsync(
+                                y.rk[size_t(i)].dsa_kv.idx_raw_thw + slot,
+                                idx_raw_thw_bak[k] + slot,
+                                sizeof(int3), cudaMemcpyDeviceToDevice, stream));
+                        } else {
+                            const int gp0_r = gp0 + slot_mrope_delta[size_t(slot)];
+                            k_hy4_set_int3<<<1, 1, 0, stream>>>(
+                                y.rk[size_t(i)].dsa_kv.idx_raw_thw + slot,
+                                make_int3(gp0_r, gp0_r, gp0_r));
+                        }
                     }
                 }
             }

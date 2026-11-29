@@ -32,7 +32,7 @@ class Model:
     group: str                  # the default mentat group, so two models' boxes never join one group
     architecture: str           # config.json `architectures[0]` of the release
     drafter: bool               # DFlash2 drafter (--drafter, DFLASH=1)
-    int4_kv: bool               # KV_FORMAT=int4 (bin/<engine>-int4)
+    int4_kv: bool               # KV_FORMAT=int4 (--kv-format int4; bin/<engine>-int4 unless int4_runtime)
     thinking_off: bool          # the chat template can turn thinking off (reasoning_effort none)
     fabric: bool = True         # the ranks talk over RDMA: rails and /dev/infiniband
     dialect: str = 'glm'        # the front end's --dialect: glm, ds41, hf, inkling, qwen, or hy4
@@ -68,6 +68,7 @@ class Model:
     build_flags_script: str = ''
     build_what_env: str = ''
     int4_row: str = 'int4g32h'
+    int4_runtime: bool = False  # True: single binary switches KV_FORMAT=fp8|int4 at runtime (no bin/<engine>-int4)
     build_markers: tuple = ()
     scalable: bool = False      # `./gr8 <name> scale` changes a running cluster's width (an orderly restart that holds requests)
 
@@ -154,13 +155,14 @@ HY4 = Model('hy4', 'Hy4-flash', 'https://huggingface.co/tencent/Hy4-flash',
             'g6m4_hy4', 'hy4', ('1', '2'),
             {'k2': 2.0, 'bit250': 2.5, 'bit275': 2.75, 'k3-sh3': 3.0, 'k3': 3.0, 'bit325': 3.25, 'bit350': 3.5, 'bit375': 3.75, 'k4': 4.0},
             {1: ('k4', 'bit375', 'bit350', 'bit325', 'k3'), 2: ('k4', 'bit375', 'bit350', 'k3')},
-            'gr8-hy4', 'HYV4FlashForCausalLM', False, False, True,
+            'gr8-hy4', 'HYV4FlashForCausalLM', False, True, True,
             dialect='hy4', served=('hy4-flash', 'hy4'), vocab=120832, eos_ids=(120025,),
             max_positions=1048576, per_slot_pool=False, stage_relay=True,
             engine_profile='hy4', simulator='m4sim_hy4', smoke_script='smoketest/hy4.sh',
             serve_options=('CHUNK', 'EAGER'), engine_prefixes=('GR8_HY4_',), vision_knob='GR8_HY4_VISION',
             min_free_gib=8, checkpoint_cache=False,
-            build_widths=('1', '2'), build_define='G6_MODEL_HY4', build_fc2gl=4, build_what_env='HY4_WHAT')
+            build_widths=('1', '2'), build_define='G6_MODEL_HY4', build_fc2gl=4, build_what_env='HY4_WHAT',
+            int4_row='GR8_HY4_KV_FORMAT', int4_runtime=True)
 # Dense multimodal embeddings (g6embed): Qwen3-VL-Embedding-2B / 8B in exlr8-v2 multi-group dense format
 # (exlr8-dense-{text,vision,global}-LLL.safetensors + exlr8-vocab.safetensors). TP=1, direct Unix socket to g6front-rs.
 EMBED = Model('embed', 'Qwen3-VL-Embedding', 'https://huggingface.co/kindlingai/Qwen3-VL-Embedding-8B-exlr8-k4',
@@ -289,7 +291,7 @@ def describe(m):
 def image_binaries():
     binaries = []
     for m in SERVED:
-        binaries += [m.engine, *([m.engine + '-int4'] if m.int4_kv else []), m.simulator]
+        binaries += [m.engine, *([m.engine + '-int4'] if m.int4_kv and not m.int4_runtime else []), m.simulator]
     return tuple(dict.fromkeys(b for b in binaries + ['gpuprobe', 'g6front-rs', 'g6load', 'g6layout', 'kvman-remote', 'kvman-peer'] if b))
 
 
@@ -311,7 +313,8 @@ def query(argv):
         fields = {'BUILD_ENGINE': m.engine, 'BUILD_SIM': m.simulator, 'BUILD_WIDTHS': ' '.join(m.build_widths),
                   'BUILD_DEFINE': m.build_define, 'BUILD_FC2GL': str(m.build_fc2gl),
                   'BUILD_FLAGS_SCRIPT': m.build_flags_script, 'BUILD_WHAT_ENV': m.build_what_env,
-                  'BUILD_INT4': str(int(m.int4_kv)), 'BUILD_INT4_ROW': m.int4_row,
+                  'BUILD_INT4': 'runtime' if (m.int4_kv and m.int4_runtime) else str(int(m.int4_kv)),
+                  'BUILD_INT4_ROW': m.int4_row,
                   'BUILD_MARKERS': '\n'.join(m.build_markers)}
         return '\n'.join(k + '=' + shlex.quote(v) for k, v in fields.items())
     if name not in MODELS:
