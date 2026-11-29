@@ -6,6 +6,20 @@ for versioning, release gates, and optional machine-readable specs in [`releases
 
 ---
 
+## [1.8.0](https://github.com/kindlingai/gr8/compare/v1.7.1...v1.8.0) (2026-11-29)
+
+
+### Features
+
+* **bench:** gif.py concurrency ramp, brand intro and engine header ([#699](https://github.com/kindlingai/gr8/issues/699)) ([f26e23d](https://github.com/kindlingai/gr8/commit/f26e23da570ba159030b2b0c7b38810d493560cb))
+* **frontend:** handle thinking-off and unclosed-think EOS on glm53v multimodal prompts ([#700](https://github.com/kindlingai/gr8/issues/700)) ([198eb20](https://github.com/kindlingai/gr8/commit/198eb20a7aa4ff1ca0b775119625024ed3d37fea))
+* **glm53:** add GLM-5.3 vision tower loader and glm53v serving path ([#650](https://github.com/kindlingai/gr8/issues/650)) ([e4950b4](https://github.com/kindlingai/gr8/commit/e4950b44d2cc0454b3919b28b1a483583b8ccd97))
+
+
+### Bug Fixes
+
+* **tts:** default g6tts weight_mode to native ([#697](https://github.com/kindlingai/gr8/issues/697)) ([b5f82dc](https://github.com/kindlingai/gr8/commit/b5f82dc578a753243b76aab81d8dadb7586aeef1))
+
 ## [1.7.1](https://github.com/kindlingai/gr8/compare/v1.7.0...v1.7.1) (2026-11-29)
 
 
