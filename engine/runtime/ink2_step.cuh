@@ -781,6 +781,7 @@ public:
         ink2::msg_tc_enabled() = knob::ink2_msg_tc();
         ink2::pf_attn_v2_enabled() = knob::ink2_pf_attn_v2();
         ink2::pf_attn_fp8_enabled() = knob::ink2_pf_attn_fp8() && ink2::mx8::mx8_supported();
+        ink2::dec_grp_tc_enabled() = knob::ink2_dec_grp_tc();
         {
             const std::string kf = o.kv_fmt.empty() ? std::string(knob::ink2_kv_fmt()) : o.kv_fmt;
             kv_fmt = ink2::KV_BF16;
@@ -1132,6 +1133,24 @@ public:
                               samples != nullptr && !vis_rows && !compact_commit && M <= 256 && !tc && !want_blas && use_ghp;
         const int pf_mx8_min_m = static_cast<int>(knob::ink2_pf_mx8_min_m());
         const bool use_stream_mx8 = (T == 1 && o.nloc == 1 && mx8_moe_slots > 0 && M >= pf_mx8_min_m && first_tr3_layer >= 0 && !graph_ok);
+        int dec_grp_rows = 1;
+        if (!tc && ink2::dec_grp_tc_enabled())
+        {
+            int max_rl = 1, cur_rl = 1;
+            for (int m = 1; m < M; ++m)
+            {
+                if (rh.slot[static_cast<size_t>(m)] == rh.slot[static_cast<size_t>(m - 1)] && rh.run0[static_cast<size_t>(m)] == rh.run0[static_cast<size_t>(m - 1)])
+                {
+                    ++cur_rl;
+                    if (cur_rl > max_rl) max_rl = cur_rl;
+                }
+                else cur_rl = 1;
+            }
+            if (max_rl >= 6) dec_grp_rows = 8;
+            else if (max_rl >= 3) dec_grp_rows = 4;
+            else if (max_rl == 2) dec_grp_rows = 2;
+            else dec_grp_rows = 1;
+        }
 
         auto enqueue_mx8_unpack = [&](int slot, int vj) {
             const Layer& tl = L[static_cast<size_t>(vj)];
@@ -1344,7 +1363,7 @@ public:
                     }
                     float* part_out = (T == 1) ? nullptr : (parts + static_cast<size_t>(o.rank0 + i) * n);
                     ink2::attn_forward(x.g, x.aw, x.as, wk_run, rw, rh.max_pos, qi, split_kv ? ki : qi, split_kv ? vi : qi, M, T == 1 ? att_dst : nullptr,
-                                       part_out, st, tc, pf, T == 1 ? &x.mx8_aw : nullptr, glob_span);
+                                       part_out, st, tc, pf, T == 1 ? &x.mx8_aw : nullptr, glob_span, dec_grp_rows);
                 }
                 if (T > 1)
                 {
@@ -1554,10 +1573,21 @@ public:
         if (graph_ok)
         {
             const int eff_glob_span = ink2::attn_effective_glob_span(glob_span, rh.max_pos);
-            const int sm_loc = ink2::attn_splits(false, c.window, rh.max_pos);
+            const int eff_grp_r = std::max(1, std::min(8, dec_grp_rows));
+            const auto g0 = rank_geom(o.rank0, false);
+            int max_gq0 = 1;
+            for (int lkv = 0; lkv < g0.nh_kv; ++lkv)
+            {
+                const int lq0 = std::max(0, (g0.kv0 + lkv) * g0.gqa - g0.q0);
+                const int lq1 = std::min(g0.nh_q, (g0.kv0 + lkv + 1) * g0.gqa - g0.q0);
+                if (lq1 - lq0 > max_gq0) max_gq0 = lq1 - lq0;
+            }
+            const bool grp_tc_dec0 = ink2::dec_grp_tc_enabled() && ink2::attn_sm80_supported() && g0.hd == ink2::ATTN_MAX_HD && g0.rel_dim == ink2::TC_RD && max_gq0 <= 3;
+            const bool loc_single = grp_tc_dec0 && ((M + eff_grp_r - 1) / eff_grp_r) * g0.nh_kv >= 48;
+            const int sm_loc = ink2::attn_splits(false, c.window, rh.max_pos, ink2::attn_effective_local_span(c.window, loc_single));
             const int sm_glb = ink2::attn_splits(true, c.window, rh.max_pos, eff_glob_span);
             const int loc_flag = (rh.max_pos < c.window) ? 1 : 0;
-            const FwdGraphKey gk{M, sm_loc, sm_glb, eff_glob_span, loc_flag, head_mode};
+            const FwdGraphKey gk{M, sm_loc, sm_glb, eff_glob_span, loc_flag, head_mode, dec_grp_rows};
             cudaGraphExec_t exec = fwd_graphs.find_touch(gk);
             if (!exec)
             {
@@ -2990,7 +3020,7 @@ private:
     bool use_graph = false;
     size_t max_graphs = 64;
     bool graph_oom_warned = false;
-    using FwdGraphKey = std::tuple<int, int, int, int, int, int>;
+    using FwdGraphKey = std::tuple<int, int, int, int, int, int, int>;
     using MtpGraphKey = std::tuple<int, int, int, int>;
     GraphLruCache<FwdGraphKey, cudaGraphExec_t> fwd_graphs;
     GraphLruCache<MtpGraphKey, cudaGraphExec_t> mtp_graphs;

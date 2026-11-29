@@ -110,13 +110,13 @@ int main()
 
     // Effective global span & split geometry consistency (shared between graph key and attn_forward launch)
     {
-        using FwdKey = std::tuple<int, int, int, int, int, int>;
-        auto make_key = [](int M, int window, int pos, int glob_span, int head_mode) -> FwdKey {
+        using FwdKey = std::tuple<int, int, int, int, int, int, int>;
+        auto make_key = [](int M, int window, int pos, int glob_span, int head_mode, int dec_grp_rows) -> FwdKey {
             const int eff = ink2::attn_effective_glob_span(glob_span, pos);
             const int sm_loc = ink2::attn_splits(false, window, pos);
             const int sm_glb = ink2::attn_splits(true, window, pos, eff);
             const int loc_flag = (pos < window) ? 1 : 0;
-            return FwdKey{M, sm_loc, sm_glb, eff, loc_flag, head_mode};
+            return FwdKey{M, sm_loc, sm_glb, eff, loc_flag, head_mode, dec_grp_rows};
         };
         // Regression test: cap=524288 -> glob_span=2048; positions 33791 vs 33792 must NOT collide!
         const int eff_33791 = ink2::attn_effective_glob_span(2048, 33791);
@@ -124,19 +124,26 @@ int main()
         assert(eff_33791 == 1024 && eff_33792 == 1024);
         assert(ink2::attn_splits(true, 1024, 33791, eff_33791) == 33);
         assert(ink2::attn_splits(true, 1024, 33792, eff_33792) == 34);
-        assert(make_key(1, 1024, 33791, 2048, 0) != make_key(1, 1024, 33792, 2048, 0));
+        assert(make_key(1, 1024, 33791, 2048, 0, 1) != make_key(1, 1024, 33792, 2048, 0, 1));
 
         // Regression test: 65535 -> 65536 effective span switch (1024 -> 2048)
         assert(ink2::attn_effective_glob_span(2048, 65535) == 1024);
         assert(ink2::attn_effective_glob_span(2048, 65536) == 2048);
         assert(ink2::attn_splits(true, 1024, 65535, 1024) == 64);
         assert(ink2::attn_splits(true, 1024, 65536, 2048) == 33);
-        assert(make_key(1, 1024, 65535, 2048, 0) != make_key(1, 1024, 65536, 2048, 0));
+        assert(make_key(1, 1024, 65535, 2048, 0, 1) != make_key(1, 1024, 65536, 2048, 0, 1));
 
         // Same split count (63) at different effective spans (1024 vs 2048) must produce distinct keys!
         assert(ink2::attn_splits(true, 1024, 63488, 1024) == 63);
         assert(ink2::attn_splits(true, 1024, 126976, 2048) == 63);
-        assert(make_key(1, 1024, 63488, 2048, 0) != make_key(1, 1024, 126976, 2048, 0));
+        assert(make_key(1, 1024, 63488, 2048, 0, 1) != make_key(1, 1024, 126976, 2048, 0, 1));
+
+        // Local effective span & grouped decode row-tile distinction
+        assert(ink2::attn_effective_local_span(1024, false) == ink2::ATTN_SPAN);
+        assert(ink2::attn_effective_local_span(1024, true) == 1024);
+        assert(ink2::attn_splits(false, 1024, 2048, ink2::attn_effective_local_span(1024, false)) == 4);
+        assert(ink2::attn_splits(false, 1024, 2048, ink2::attn_effective_local_span(1024, true)) == 1);
+        assert(make_key(8, 1024, 2048, 2048, 0, 1) != make_key(8, 1024, 2048, 2048, 0, 4));
     }
 
     printf("ink2_graph_cache_test: PASS (evictions, cap=1, shrinking-cap replace, non-copy/move + effective span/split geometry verified)\n");

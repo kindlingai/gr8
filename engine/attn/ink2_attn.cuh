@@ -1232,12 +1232,24 @@ inline bool& dec_fast_attn_enabled()
     static bool on = true;
     return on;
 }
+inline bool attn_sm80_supported()
+{
+    int dev = 0, major = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return false;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) return false;
+    return major >= 8;
+}
+inline bool& dec_grp_tc_enabled()
+{
+    static bool on = false;
+    return on;
+}
 
 // tc: the rows are one run of one slot at consecutive positions (a prefill chunk), and the caller wants the
 // tensor-core kernel for them (ink2_attn_tc.cuh). Geometries it does not cover take the stock kernels.
 inline void attn_forward(const AttnGeom& g, const AttnWeights& w, const AttnState& s, AttnWork& wk, const Rows& rw, int max_pos, const uint16_t* qi,
                          const uint16_t* ki, const uint16_t* vi, int M, uint16_t* out, float* out_f32, cudaStream_t st, bool tc = false, Prof* prof = nullptr,
-                         const mx8::Mx8AttnMats* mx8_w = nullptr, int span = ATTN_SPAN)
+                         const mx8::Mx8AttnMats* mx8_w = nullptr, int span = ATTN_SPAN, int dec_grp_rows = 8)
 {
     attn_check(g);
     if (M < 1 || M > wk.M) throw std::runtime_error("ink2::attn_forward: rows");
@@ -1337,9 +1349,13 @@ inline void attn_forward(const AttnGeom& g, const AttnWeights& w, const AttnStat
     }
     const bool use_tc = tc && hd == TC_HD && g.rel_dim == TC_RD && g.gqa <= TC_MAX_GQ;
     const bool fast_dec_attn = dec_fast_attn_enabled();
-    const uint16_t* rpt = mx8_w ? mx8_w->rel_proj_t : nullptr;
     const int eff_glob_span = attn_effective_glob_span(span, max_pos);
-    const int use_span = g.global ? eff_glob_span : ATTN_SPAN;
+    const bool grp_tc_dec = dec_grp_tc_enabled() && attn_sm80_supported() && hd == ATTN_MAX_HD && g.rel_dim == TC_RD && max_gq <= 3 &&
+                            (!g.global || (eff_glob_span % KV_PAGE_TOKENS) == 0);
+    const int eff_grp_r = std::max(1, std::min(8, dec_grp_rows));
+    const uint16_t* rpt = mx8_w ? mx8_w->rel_proj_t : nullptr;
+    const bool local_single_split = !g.global && !use_tc && grp_tc_dec && ((M + eff_grp_r - 1) / eff_grp_r) * g.nh_kv >= 48;
+    const int use_span = g.global ? eff_glob_span : attn_effective_local_span(g.window, local_single_split);
     const int smax = attn_splits(g.global, g.window, max_pos, use_span);
     const size_t per_row = static_cast<size_t>(g.nh_q) * smax * (hd + 2);
     int mb = smax == 1 ? M : static_cast<int>(wk.part_floats / per_row < static_cast<size_t>(M) ? wk.part_floats / per_row : static_cast<size_t>(M));
@@ -1392,7 +1408,14 @@ inline void attn_forward(const AttnGeom& g, const AttnWeights& w, const AttnStat
             const int rows = M - m0 < mb ? M - m0 : mb;
             a.m0 = m0;
             a.rows = rows;
-            if (fast_dec_attn && hd == ATTN_MAX_HD)
+            if (grp_tc_dec)
+            {
+                static const cudaError_t dattr = cudaFuncSetAttribute(k_ink2_attn_dec_grp_tc, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(DEC_GRP_TC_SMEM));
+                if (dattr != cudaSuccess) throw std::runtime_error("ink2::attn_forward: shared memory of dec_grp_tc kernel");
+                const int n_rgrp = (rows + eff_grp_r - 1) / eff_grp_r;
+                k_ink2_attn_dec_grp_tc<<<dim3(n_rgrp, smax, g.nh_kv), ACT, DEC_GRP_TC_SMEM, st>>>(a, rpt, eff_grp_r);
+            }
+            else if (fast_dec_attn && hd == ATTN_MAX_HD)
             {
                 k_ink2_attn_core_fast<<<dim3(rows * g.nh_q, smax), ACT, 0, st>>>(a, rpt);
             }
