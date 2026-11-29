@@ -141,7 +141,7 @@ template <class FindT> inline const char* bind_kda(KdaLayer& w, int l, const Fin
         i8_bind(A + "k_proj.weight.i8.gv", dl / 16, HID, w.k_i8, w.qkv_i8_codec[1]);
         i8_bind(A + "v_proj.weight.i8.gv", dl / 16, HID, w.v_i8, w.qkv_i8_codec[2]);
     }
-    else
+    else if (!knob::glm53f_kda_mx() || !find(A + "q_proj.weight.mx.codes").p || find(A + "q_proj.weight.gv").p)
     {
         const uint8_t* q = static_cast<const uint8_t*>(get(A + "q_proj.weight.gv", {D / 16, G, 512}));
         const uint8_t* k = static_cast<const uint8_t*>(get(A + "k_proj.weight.gv", {D / 16, G, 512}));

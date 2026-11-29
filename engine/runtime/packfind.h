@@ -152,7 +152,7 @@ struct RoutedRsSink
             st = s.streams[w];
         }
         const int rc = s.route->dispatch(off, static_cast<const uint8_t*>(src), n, [&](uint8_t* dst, const uint8_t* p, size_t len) {
-            return cudaMemcpyAsync(dst, p, len, cudaMemcpyHostToDevice, st) == cudaSuccess ? 0 : 3;
+            return cudaMemcpyAsync(dst, p, len, cudaMemcpyDefault, st) == cudaSuccess ? 0 : 3;
         });
         if (rc) return rc;
         return cudaStreamSynchronize(st) == cudaSuccess ? 0 : 4;
@@ -228,6 +228,79 @@ void rs_fill_direct_ptab(const g6::Pack& pack, g6::DevImage& img, DirectPtab& di
     direct.expert_bytes = 0;
     cudaStream_t st = nullptr;
     G6RT_CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+    if (ptab::vram_reserve_bytes() > 0)
+    {
+        struct LayerMeta
+        {
+            int lyr = 0, rows = 0;
+            uint64_t fc1_off = 0, fc2_off = 0;
+            std::vector<long long> h, k;
+            std::vector<uint8_t> done;
+            std::shared_ptr<ptab::Table> t;
+        };
+        std::map<int, LayerMeta> lm;
+        int max_routed = 0;
+        for (const auto& [lyr, sp] : moe_layers)
+        {
+            LayerMeta m;
+            m.lyr = lyr;
+            m.rows = static_cast<int>(sp.tab->shape[0]);
+            m.fc1_off = sp.fc1->offset;
+            m.fc2_off = sp.fc2->offset;
+            m.h.assign(static_cast<size_t>(m.rows) * 6, 0);
+            read_fn(sp.tab->offset, sp.tab->nbytes, m.h.data());
+            if (sp.kmix && sp.kmix->nbytes)
+            {
+                m.k.assign(static_cast<size_t>(m.rows), 0);
+                read_fn(sp.kmix->offset, sp.kmix->nbytes, m.k.data());
+            }
+            m.done.assign(static_cast<size_t>(m.rows), 0);
+            m.t = std::make_shared<ptab::Table>();
+            if (const char* e = ptab::init_direct_table(*m.t, m.rows, g6nr::EB))
+                die("GR8_PTAB=3 direct load layer " + std::to_string(lyr) + ": " + e);
+            if (m.rows > max_routed) max_routed = std::min(m.rows, geom::NEXP);
+            lm[lyr] = std::move(m);
+        }
+        auto alloc_one = [&](LayerMeta& m, int e) {
+            if (e < 0 || e >= m.rows || m.done[e]) return;
+            if (const char* err = ptab::alloc_direct_row(*m.t, e, m.h, m.k, *direct.pool, m.fc1_off, m.fc2_off, route))
+                die("GR8_PTAB=3 direct load layer " + std::to_string(m.lyr) + " expert " + std::to_string(e) + ": " + err);
+            m.done[e] = 1;
+        };
+        // Pass 1: shared experts (row >= NEXP) across all layers go into GPU VRAM first.
+        for (auto& [lyr, m] : lm)
+            for (int e = geom::NEXP; e < m.rows; ++e) alloc_one(m, e);
+        // Pass 2: optional priority hot experts file (lines: "L<layer>e<expert>" or "<layer> <expert>").
+        if (const auto hot_path = knob::ptab_hot_experts())
+        {
+            if (FILE* hf = fopen(hot_path->c_str(), "r"))
+            {
+                char line[128];
+                while (fgets(line, sizeof line, hf))
+                {
+                    int lyr = -1, exp = -1;
+                    if (sscanf(line, "L%de%d", &lyr, &exp) == 2 || sscanf(line, "%d %d", &lyr, &exp) == 2 ||
+                        sscanf(line, "%d,%d", &lyr, &exp) == 2)
+                    {
+                        auto it = lm.find(lyr);
+                        if (it != lm.end()) alloc_one(it->second, exp);
+                    }
+                }
+                fclose(hf);
+            }
+        }
+        // Pass 3: remaining routed experts round-robin across layers so every layer gets a balanced VRAM share.
+        for (int e = 0; e < max_routed; ++e)
+            for (auto& [lyr, m] : lm) alloc_one(m, e);
+        for (auto& [lyr, m] : lm)
+        {
+            if (const char* err = ptab::upload(*m.t, st))
+                die("GR8_PTAB=3 direct load layer " + std::to_string(lyr) + ": " + err);
+            direct.expert_bytes += m.t->slab_bytes;
+            direct.tables[lyr] = std::move(m.t);
+        }
+    }
+    else
     for (const auto& [lyr, sp] : moe_layers)
     {
         const int rows = static_cast<int>(sp.tab->shape[0]);
@@ -258,9 +331,13 @@ void rs_fill_direct_ptab(const g6::Pack& pack, g6::DevImage& img, DirectPtab& di
     if (load_fn(&s, &stats, err, sizeof err)) die(std::string("Rust loader (direct ptab): ") + err);
     for (cudaStream_t x : sink.streams) cudaStreamDestroy(x);
     img.adopt(pack, static_cast<uint8_t*>(dev), dense_bytes, release);
+    size_t sp_vram = 0, sp_host = 0;
+    ptab::cuda_spill_stats(sp_vram, sp_host);
     fprintf(stderr, "# rank %d: %s -> GR8_PTAB=3 direct slab load: compact dense %.2f GB + %zu MoE layers %.2f GB slabs "
-            "(pool held %.2f GB, VMM %d; %s, %u threads) in %.1f s (%.2f GB/s)\n",
+            "(pool held %.2f GB: VRAM %.2f GiB + HostPinned %.2f GiB [%.1f%% VRAM], VMM %d; %s, %u threads) in %.1f s (%.2f GB/s)\n",
             rank, what, dense_bytes / 1e9, direct.tables.size(), direct.expert_bytes / 1e9, direct.pool->held / 1e9,
+            sp_vram / 1073741824.0, sp_host / 1073741824.0,
+            (sp_vram + sp_host) ? 100.0 * sp_vram / (sp_vram + sp_host) : 100.0,
             direct.pool->vmm ? 1 : 0, stats.mode ? "read" : "mmap", stats.threads, stats.seconds,
             stats.image_bytes / 1e9 / std::max(stats.seconds, 1e-6));
 }

@@ -600,6 +600,14 @@ jobs:
             label: Inkling-2-Small
             target: dist-ink2
             scope: gr8-amd64-ink2
+          - leg: flash
+            label: Flash
+            target: dist-flash
+            scope: gr8-amd64-flash
+          - leg: flash-int4
+            label: Flash int4 KV
+            target: dist-flash-int4
+            scope: gr8-amd64-flash-int4
           - leg: hy4
             label: Hy4-flash
             target: dist-hy4

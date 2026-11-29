@@ -105,11 +105,11 @@ inline void build_flash(Model& m,int rank,const std::vector<int>& ids,const Find
             y.T.ptab=y.ptab->dev;
             y.flash_mlp_w.experts.ptab=y.ptab->dev;
         }
-        // GR8_PTAB (EL3, #151): the piece table is built here, once, for both binders. Flash widens tr3.fc1 / fc2 lazily
-        // in the prefill binder (flash_mlp_pf::bind_layer_tensors), and a SCATTER slab must hold the order the kernels
-        // read, so with the knob on that sequence runs now (the shared expert's FP8 copy first, as there: it reads the
-        // unwidened order), then the table; the binder then finds the layer widened and takes y.T.ptab.
-        if(y.moe && ptab::mode_env()!=ptab::OFF) {
+        // Widen tr3.fc1 / fc2 (and decode the shared FP8 copy first, if enabled) at build time before prepare_flash
+        // captures decode CUDA graphs and before build_ptab copies/binds slabs. Otherwise, when GR8_GLM53F_PF_PREWARM=0
+        // (the default at TP!=2) and GR8_PTAB=0, prepare_flash captures decode graphs with t_wide=0 and the first
+        // prefill mutates tr3.fc1/fc2 in place underneath the captured decode graphs.
+        if(y.moe) {
             const bool shfp8=knob::glm53f_pf_shfp8().value_or(knob::pf_moe8());
             if(shfp8 && !y.T.shfp8.codes[0])
                 if(const char* e=bind::make_shared_fp8(y.T,st)) die("layer "+std::to_string(y.l)+": "+e);
@@ -119,7 +119,7 @@ inline void build_flash(Model& m,int rank,const std::vector<int>& ids,const Find
             }
             G6RT_CK(cudaStreamSynchronize(st));
             y.flash_mlp_w.experts=y.T;
-            build_ptab(m,y,rank,i==0 || i==m.nl-1,st);
+            if(ptab::mode_env()!=ptab::OFF) build_ptab(m,y,rank,i==0 || i==m.nl-1,st);
         }
         errors[i]=y.ab.args.error;
         check_headroom(rank,capacity,false);

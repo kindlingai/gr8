@@ -25,7 +25,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <mutex>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 #include <cuda_runtime.h>
@@ -38,8 +40,35 @@
 namespace ptab
 {
 
-// CUDA chunk backend for SlabPool (ptab_pool.h): allocates chunks via g6vmm::alloc (when vmm=true) or cudaMalloc,
-// and releases empty chunks back to unified RAM / the EL5 KV pool via g6vmm::release or cudaFree.
+// Optional discrete-GPU VRAM spill reserve (GR8_PTAB_VRAM_RESERVE_MIB): when > 0, chunks that would drop free
+// GPU VRAM below the reserve allocate in mapped pinned host RAM (cudaHostAllocMapped, UVA zero-copy).
+inline size_t vram_reserve_bytes()
+{
+    const long long mib = knob::ptab_vram_reserve_mib();
+    return mib > 0 ? static_cast<size_t>(mib) << 20 : 0;
+}
+
+struct SpillTracker
+{
+    std::mutex mu;
+    std::unordered_set<uint8_t*> host_chunks;
+    std::map<uint8_t*, size_t> host_sizes;
+    std::map<uint8_t*, size_t> vram_sizes;
+    size_t vram_bytes = 0;
+    size_t host_bytes = 0;
+    static SpillTracker& get() { static SpillTracker t; return t; }
+};
+
+inline void cuda_spill_stats(size_t& vram_bytes, size_t& host_bytes)
+{
+    auto& st = SpillTracker::get();
+    std::lock_guard<std::mutex> lk(st.mu);
+    vram_bytes = st.vram_bytes;
+    host_bytes = st.host_bytes;
+}
+
+// CUDA chunk backend for SlabPool (ptab_pool.h): allocates chunks via g6vmm::alloc (when vmm=true), cudaMalloc,
+// or cudaHostAllocMapped spill when GR8_PTAB_VRAM_RESERVE_MIB > 0 and GPU VRAM headroom is reached.
 struct CudaBackend
 {
     static bool alloc_chunk(size_t want_bytes, bool want_vmm, uint8_t*& out_p, size_t& out_bytes, bool& out_vmm,
@@ -48,7 +77,14 @@ struct CudaBackend
         out_p = nullptr;
         out_bytes = want_bytes;
         out_vmm = false;
-        if (want_vmm)
+        const size_t reserve = vram_reserve_bytes();
+        bool spill = false;
+        if (reserve > 0)
+        {
+            size_t free_b = 0, total_b = 0;
+            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b < out_bytes + reserve) spill = true;
+        }
+        if (!spill && want_vmm)
         {
             std::string why;
             size_t gmin = 0, grec = 0;
@@ -64,17 +100,66 @@ struct CudaBackend
                 ++vmm_fallbacks;
             }
         }
-        if (!out_p && cudaMalloc(&out_p, out_bytes) != cudaSuccess)
+        if (!spill && !out_p)
         {
-            err = "ptab::Pool: cudaMalloc of a chunk failed";
+            if (cudaMalloc(&out_p, out_bytes) != cudaSuccess)
+            {
+                out_p = nullptr;
+                if (reserve > 0)
+                {
+                    cudaGetLastError();   // clear OOM error before falling back to mapped pinned host RAM
+                    spill = true;
+                }
+                else
+                {
+                    err = "ptab::Pool: cudaMalloc of a chunk failed";
+                    return false;
+                }
+            }
+        }
+        if (out_p)
+        {
+            auto& st = SpillTracker::get();
+            std::lock_guard<std::mutex> lk(st.mu);
+            st.vram_sizes[out_p] = out_bytes;
+            st.vram_bytes += out_bytes;
+            return true;
+        }
+        if (cudaHostAlloc(&out_p, out_bytes, cudaHostAllocMapped) != cudaSuccess)
+        {
+            err = "ptab::Pool: cudaHostAllocMapped spill chunk failed";
             return false;
+        }
+        {
+            auto& st = SpillTracker::get();
+            std::lock_guard<std::mutex> lk(st.mu);
+            st.host_chunks.insert(out_p);
+            st.host_sizes[out_p] = out_bytes;
+            st.host_bytes += out_bytes;
         }
         return true;
     }
     static void free_chunk(uint8_t* p, bool is_vmm)
     {
         if (!p) return;
-        if (is_vmm) g6vmm::release(p);
+        bool is_host = false;
+        {
+            auto& st = SpillTracker::get();
+            std::lock_guard<std::mutex> lk(st.mu);
+            if (st.host_chunks.erase(p))
+            {
+                is_host = true;
+                auto it = st.host_sizes.find(p);
+                if (it != st.host_sizes.end()) { st.host_bytes -= it->second; st.host_sizes.erase(it); }
+            }
+            else
+            {
+                auto it = st.vram_sizes.find(p);
+                if (it != st.vram_sizes.end()) { st.vram_bytes -= it->second; st.vram_sizes.erase(it); }
+            }
+        }
+        if (is_host) cudaFreeHost(p);
+        else if (is_vmm) g6vmm::release(p);
         else cudaFree(p);
     }
 };
@@ -306,47 +391,60 @@ inline const char* build(Table& t, const void* tab, const void* kmix, const uint
 // routed-expert piece contiguously per expert in `pool` (Mode::CONTIG), populates `t.dev`, and records every
 // piece's logical pack byte range [pack_lo, pack_hi) -> slab pointer into `route` so the Rust loader can stream
 // directly into slabs without allocating tr3.fc1 / tr3.fc2 in DevImage.
+inline const char* init_direct_table(Table& t, int rows, int eb)
+{
+    if (rows <= 0 || eb <= 0) return "ptab::init_direct_table: invalid rows/eb";
+    t.rows = rows; t.eb = eb; t.mode = CONTIG;
+    t.host.assign(t.n(), nullptr);
+    t.bytes.assign(t.n(), 0);
+    t.slab_bytes = 0;
+    if (!t.dev && cudaMalloc(&t.dev, t.n() * sizeof(void*)) != cudaSuccess) return "ptab::init_direct_table: cudaMalloc of table failed";
+    return nullptr;
+}
+
+inline const char* alloc_direct_row(Table& t, int e, const std::vector<long long>& h, const std::vector<long long>& k,
+                                    Pool& pool, uint64_t fc1_pack_off, uint64_t fc2_pack_off, RouteMap& route)
+{
+    if (e < 0 || e >= t.rows) return "ptab::alloc_direct_row: row out of range";
+    const long long* tr = &h[static_cast<size_t>(e) * 6];
+    const long long km = k.empty() ? 0 : k[e];
+    const int nb = static_cast<int>(tr[3]);
+    if (nb > t.eb) return "ptab::alloc_direct: a row has more blocks than EB";
+    if (km && nb > 8) return "ptab::alloc_direct: a row with mixed widths has more than 8 blocks (tr3.kmix ceiling)";
+    if (nb <= 0) return nullptr;
+    std::vector<size_t> f1_sz(nb), f2_sz(nb);
+    std::vector<uint8_t*> f1_p(nb), f2_p(nb);
+    for (int b = 0; b < nb; ++b)
+    {
+        f1_sz[b] = tr3_piece_fc1_bytes(km, tr, b);
+        f2_sz[b] = tr3_piece_fc2_bytes(tr);
+    }
+    const char* err = nullptr;
+    if (!pool.take_run(f1_sz.data(), nb, f1_p.data(), err)) return err;
+    if (!pool.take_run(f2_sz.data(), nb, f2_p.data(), err)) return err;
+    for (int b = 0; b < nb; ++b)
+    {
+        const int s = t.slot(e, b);
+        t.host[s] = f1_p[b];
+        t.host[s + 1] = f2_p[b];
+        t.bytes[s] = f1_sz[b];
+        t.bytes[s + 1] = f2_sz[b];
+        t.slab_bytes += Pool::round(f1_sz[b]) + Pool::round(f2_sz[b]);
+        route.add(fc1_pack_off + unit_off(km, tr, 2 * b), f1_sz[b], f1_p[b]);
+        route.add(fc2_pack_off + static_cast<uint64_t>(tr[1]) + static_cast<uint64_t>(b) * f2_sz[b], f2_sz[b], f2_p[b]);
+    }
+    return nullptr;
+}
+
 inline const char* alloc_direct(Table& t, const std::vector<long long>& h, const std::vector<long long>& k, int rows,
                                 int eb, Pool& pool, uint64_t fc1_pack_off, uint64_t fc2_pack_off, RouteMap& route,
                                 cudaStream_t st)
 {
     if (rows <= 0 || eb <= 0 || h.size() < static_cast<size_t>(rows) * 6 || (!k.empty() && k.size() < static_cast<size_t>(rows)))
         return "ptab::alloc_direct: invalid tr3.table / tr3.kmix";
-    t.rows = rows; t.eb = eb; t.mode = CONTIG;
-    t.host.assign(t.n(), nullptr);
-    t.bytes.assign(t.n(), 0);
-    t.slab_bytes = 0;
-    if (!t.dev && cudaMalloc(&t.dev, t.n() * sizeof(void*)) != cudaSuccess) return "ptab::alloc_direct: cudaMalloc of table failed";
-    std::vector<size_t> f1_sz(eb), f2_sz(eb);
-    std::vector<uint8_t*> f1_p(eb), f2_p(eb);
-    for (int e = 0; e < rows; ++e)
-    {
-        const long long* tr = &h[static_cast<size_t>(e) * 6];
-        const long long km = k.empty() ? 0 : k[e];
-        const int nb = static_cast<int>(tr[3]);
-        if (nb > eb) return "ptab::alloc_direct: a row has more blocks than EB";
-        if (km && nb > 8) return "ptab::alloc_direct: a row with mixed widths has more than 8 blocks (tr3.kmix ceiling)";
-        if (nb <= 0) continue;
-        for (int b = 0; b < nb; ++b)
-        {
-            f1_sz[b] = tr3_piece_fc1_bytes(km, tr, b);
-            f2_sz[b] = tr3_piece_fc2_bytes(tr);
-        }
-        const char* err = nullptr;
-        if (!pool.take_run(f1_sz.data(), nb, f1_p.data(), err)) return err;
-        if (!pool.take_run(f2_sz.data(), nb, f2_p.data(), err)) return err;
-        for (int b = 0; b < nb; ++b)
-        {
-            const int s = t.slot(e, b);
-            t.host[s] = f1_p[b];
-            t.host[s + 1] = f2_p[b];
-            t.bytes[s] = f1_sz[b];
-            t.bytes[s + 1] = f2_sz[b];
-            t.slab_bytes += Pool::round(f1_sz[b]) + Pool::round(f2_sz[b]);
-            route.add(fc1_pack_off + unit_off(km, tr, 2 * b), f1_sz[b], f1_p[b]);
-            route.add(fc2_pack_off + static_cast<uint64_t>(tr[1]) + static_cast<uint64_t>(b) * f2_sz[b], f2_sz[b], f2_p[b]);
-        }
-    }
+    if (const char* e = init_direct_table(t, rows, eb)) return e;
+    for (int r = 0; r < rows; ++r)
+        if (const char* e = alloc_direct_row(t, r, h, k, pool, fc1_pack_off, fc2_pack_off, route)) return e;
     return upload(t, st);
 }
 
