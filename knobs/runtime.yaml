@@ -39,6 +39,15 @@ knobs:
     values: "1.."
     doc: >-
       GR8_BUSY_GUARD=1: the seconds in a refused request's Retry-After header (HTTP 429) and error body.
+  GR8_COMM_FP8:
+    scope: agree
+    kind: flag
+    default: "0"
+    doc: >-
+      GLM-5.3 only (requires GR8_PF_RS=1): compresses cross-rank prefill all-gather hidden rows (6144 cols) on the wire
+      using block-128 FP8 E4M3 with per-block FP32 scales (6,336 B/row vs 12,288 B/row FP16, 48.4% wire reduction; keeps
+      RS partials in exact BF16 with GR8_PF_RSDIRECT=1 zero-copy and writes register-dequantized FP16 locally so every
+      rank holds bit-identical rows). Inspired by Arlo Gilbert. 0 = off (raw FP16, default).
   GR8_FABRIC_CONNECT_TRIES:
     scope: local
     kind: int
