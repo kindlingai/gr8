@@ -179,6 +179,98 @@ int main() {
         CHECK(qm_big.page_planes.back().page_bytes() == uint64_t(2) * 64 * NK * 2);
     }
 
+    // StashPool policy + pre-tail checkpoint sharing (longctx new-question hit + short-prompt refusal)
+    {
+        StashPool stash(2, 64, d.state_blocks(), false);
+        stash.set_rules(false, true, 0);
+        const uint64_t tier_blocks = uint64_t(d.state_blocks()) * 6 + 64;
+        g6kv_tier* tier = nullptr;
+        CHECK(g6kv_tier_open("mem:", "ink2-test", d.raw_block_bytes(), tier_blocks, &tier) == 0);
+        stash.add_tier(tier_blocks, 2, nullptr, nullptr);
+        stash.set_policy(0, 256, 0, d.slot_bytes());
+        const g6rt::CacheNamespace ns{};
+        auto run_io = [&]() -> size_t {
+            const auto io = stash.io();
+            std::vector<uint8_t> blk(d.slot_bytes());
+            for (const auto& op : io) {
+                if (op.kind == 0) {
+                    if (op.part == 0) d.pack_page_host(op.page, blk.data());
+                    else d.pack_state_block_host(op.page, op.sub, blk.data());
+                    CHECK(g6kv_tier_write(tier, op.slot, blk.data()) == 0);
+                } else if (op.kind == 2) {
+                    CHECK(g6kv_tier_read(tier, op.slot, blk.data()) == 0);
+                    if (op.part == 0) d.unpack_page_host(op.page, blk.data());
+                    else d.unpack_state_block_host(op.page, op.sub, blk.data());
+                }
+            }
+            stash.io_done();
+            return io.size();
+        };
+        auto mk_pages = [&](uint32_t slot, uint32_t n) {
+            std::vector<uint32_t> v(n);
+            for (uint32_t i = 0; i < n; ++i) v[i] = pack_page_handle(slot, i, MAX_PAGES);
+            return v;
+        };
+        // Short prompt (< min_rows 256) is refused with zero I/O.
+        std::vector<int> pshort(40, 7);
+        CHECK(stash.capture(pshort, 39, 39, 39, {}, pack_state_handle(0, 39), 0, ns) == 0);
+        CHECK(run_io() == 0);
+
+        // Long prompt (500 tokens): capture pre-tail at 256 (4 pages), then prompt-end at 499 (7 pages, keep_from=true).
+        std::vector<int> plong(500);
+        for (size_t i = 0; i < plong.size(); ++i) plong[i] = int(1000 + i);
+        std::vector<int> ptail(plong.begin(), plong.begin() + 256);
+        const uint64_t tid = stash.capture(ptail, 256, 256, 256, mk_pages(0, 4), pack_state_handle(0, 256), 0, ns);
+        CHECK(tid != 0);
+        CHECK(run_io() == 4u + d.state_blocks());
+        // Extending with keep_from=true writes ONLY 3 delta pages + state_blocks (zero duplicate base pages).
+        const uint64_t pid = stash.capture(plong, 499, 499, 499, mk_pages(0, 7), pack_state_handle(0, 499),
+                                           0, ns, tid, 4, true, 0);
+        CHECK(pid != 0 && stash.has(tid));
+        CHECK(run_io() == 3u + d.state_blocks());
+
+        // Exact repeat hits prompt-end (499).
+        const g6kv_hit h_exact = stash.match(plong, 499, ns);
+        CHECK(h_exact.stored == 1 && h_exact.skip == 499 && h_exact.age == pid);
+
+        // New-question prompt diverging near the tail (pos 485) hits pre-tail (256) and restores slot 0 -> slot 1.
+        std::vector<int> pnew = plong;
+        for (size_t i = 485; i < pnew.size(); ++i) pnew[i] = 900000 + int(i);
+        pnew.push_back(999999);
+        const g6kv_hit h_tail = stash.match(pnew, int(pnew.size()) - 1, ns);
+        CHECK(h_tail.stored == 1 && h_tail.skip == 256 && h_tail.age == tid);
+        const auto r = stash.restore(h_tail.tier, h_tail.age, mk_pages(1, 4), pack_state_handle(1, 256));
+        CHECK(r.valid == 256 && r.full_pages == 4);
+        CHECK(run_io() == 4u + d.state_blocks());
+        CHECK(same_slot(d, 0, 1, 4));
+
+        // Restoring tid (valid == pf_end -> restored_end == false), skipping prompt-end capture (< 256 + 256),
+        // then retaining a longer answer (512 >= 256 + 256) with keep_from = !restored_end && id != 0 must
+        // preserve shared tid intact for subsequent diverging-tail prompts.
+        const auto tid_meta = stash.info(tid);
+        const bool restored_end = (uint32_t(h_tail.skip) != uint32_t(tid_meta.pf_end));
+        CHECK(!restored_end);
+        const bool retain_keep_from = !restored_end && (tid != 0);
+        CHECK(retain_keep_from);
+        std::vector<int> pnew_ans = pnew;
+        pnew_ans.resize(512);
+        for (size_t i = pnew.size(); i < pnew_ans.size(); ++i) pnew_ans[i] = 700000 + int(i);
+        stash.earn(8u - 4u + d.state_blocks());
+        const uint64_t rid = stash.capture(pnew_ans, 512, 512, 500, mk_pages(1, 8), pack_state_handle(1, 512),
+                                           r.hits + 1, ns, tid, 4, retain_keep_from, 0);
+        CHECK(rid != 0 && rid != tid);
+        CHECK(run_io() == 4u + d.state_blocks());
+        CHECK(stash.has(tid));
+        CHECK(stash.info(rid).pf_end == 500);
+
+        // A 3rd prompt sharing the same prefix with a different tail still hits preserved tid at 256.
+        std::vector<int> p3 = plong;
+        for (size_t i = 400; i < p3.size(); ++i) p3[i] = 800000 + int(i);
+        const g6kv_hit h3 = stash.match(p3, int(p3.size()) - 1, ns);
+        CHECK(h3.stored == 1 && h3.skip == 256 && h3.age == tid);
+        g6kv_tier_free(tier);
+    }
+
     std::printf("ink2_kv_state_test: PASS (%zu page planes, %zu tail extents, %u state blocks of %zu bytes)\n", d.page_planes.size(),
                 d.tail_extents.size(), d.state_blocks(), d.slot_bytes());
     return 0;

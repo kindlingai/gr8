@@ -657,6 +657,7 @@ struct Options
     int slots = 1;       // sessions
     int max_rows = 8;    // rows of a step
     int cap = 4096;      // positions of a session
+    int pool_rows = 0;   // 0 = slots * cap (static); >0 = shared dynamic RunPool rows (multiple of 64, >= cap)
     int nc = 256;        // candidates of a row's head
     int mtp = 0;         // drafts of a round (0 = no drafter: no taps, no drafter state)
     std::string layers = "all";
@@ -750,6 +751,13 @@ public:
         c.rel_win = static_cast<int>(a.dim(lname(l0, "rel_logits_proj"), 1));
         vr = static_cast<int>(a.dim("G.lm_head", 0));
         max_pps = (o.cap + ink2::KV_PAGE_TOKENS - 1) / ink2::KV_PAGE_TOKENS;
+        const int max_total_pages = o.slots * max_pps;
+        pool_pages = (o.pool_rows > 0) ? std::min(max_total_pages, (o.pool_rows + ink2::KV_PAGE_TOKENS - 1) / ink2::KV_PAGE_TOKENS) : max_total_pages;
+        if (pool_pages < max_pps) die("pool_rows must be >= cap");
+        h_page_table.resize(static_cast<size_t>(max_total_pages));
+        for (int p = 0; p < max_total_pages; ++p) h_page_table[static_cast<size_t>(p)] = p % pool_pages;
+        glob_page_table = dalloc<int>(static_cast<size_t>(max_total_pages));
+        INK2RT_CK(cudaMemcpy(glob_page_table, h_page_table.data(), sizeof(int) * static_cast<size_t>(max_total_pages), cudaMemcpyHostToDevice));
         use_far = o.fast_allreduce < 0 ? knob::ink2_fast_allreduce() : o.fast_allreduce != 0;
         use_ghp = (o.gpu_head_pack < 0 ? knob::ink2_gpu_head_pack() : o.gpu_head_pack != 0) && o.nc <= ink2::INK2_HEAD_MAX_NC;
         use_blas = o.cublas_prefill < 0 ? knob::ink2_cublas_prefill() : o.cublas_prefill != 0;
@@ -1113,11 +1121,11 @@ public:
         const int head_mode = (T == 1 && o.nloc == 1 && use_ghp && fast_greedy_head && !exact_head && all_greedy) ? 1 : 0;
         const size_t hb = head_bytes(M), rb = head_row_bytes(o.nc);
 
-        const bool graph_ok = use_graph && !prof.enabled && T == 1 && o.nloc == 1 && st != nullptr && h_head_pin != nullptr &&
-                              samples != nullptr && !vis_rows && M <= 64 && !tc && !want_blas && use_ghp;
         const bool compact_commit = (M > keep_rows);
         if (compact_commit && !chunk) die("step with M > keep_rows must be a single contiguous run");
         last_compact_commit = compact_commit;
+        const bool graph_ok = use_graph && !prof.enabled && T == 1 && o.nloc == 1 && st != nullptr && h_head_pin != nullptr &&
+                              samples != nullptr && !vis_rows && !compact_commit && M <= 256 && !tc && !want_blas && use_ghp;
         const int pf_mx8_min_m = static_cast<int>(knob::ink2_pf_mx8_min_m());
         const bool use_stream_mx8 = (T == 1 && o.nloc == 1 && mx8_moe_slots > 0 && M >= pf_mx8_min_m && first_tr3_layer >= 0 && !graph_ok);
 
@@ -1543,7 +1551,7 @@ public:
     }
 
     // Keep the rows of the last forward: all of them, or the ones acc marks.
-    void commit(const std::vector<uint8_t>* acc = nullptr)
+    void commit(const std::vector<uint8_t>* acc = nullptr, bool skip_df2_mtp = false)
     {
         const cudaStream_t st = stream;
         ink2::Prof* pf = prof.enabled ? &prof : nullptr;
@@ -1581,9 +1589,19 @@ public:
         }
         if (o.mtp > 0)
         {
-            ink2::ProfScope _ps(pf, ink2::PS_COMMIT_MTP, st);
-            if (df2.loaded) df2.commit(step_taps, static_cast<size_t>(o.max_rows) * c.H, rw, acc, M, blas, st);
-            else mtp_commit(rw, am, st);
+            if (df2.loaded)
+            {
+                if (!skip_df2_mtp)
+                {
+                    ink2::ProfScope _ps(pf, ink2::PS_COMMIT_MTP, st);
+                    df2.commit(step_taps, static_cast<size_t>(o.max_rows) * c.H, rw, acc, M, blas, st);
+                }
+            }
+            else
+            {
+                ink2::ProfScope _ps(pf, ink2::PS_COMMIT_MTP, st);
+                mtp_commit(rw, am, st);
+            }
         }
         INK2RT_CK(cudaStreamSynchronize(st));
         if (pf) pf->end_op(st);
@@ -1949,6 +1967,21 @@ public:
         return m;
     }
     int max_pages_per_slot() const { return max_pps; }
+    int total_pool_pages() const { return pool_pages; }
+    void set_slot_pages(int slot, const std::vector<int>& phys_pages)
+    {
+        if (slot < 0 || slot >= o.slots) die("set_slot_pages: slot");
+        if (phys_pages.size() > static_cast<size_t>(max_pps)) die("set_slot_pages: too many pages");
+        const int n = static_cast<int>(phys_pages.size());
+        if (n <= 0) return;
+        for (int i = 0; i < n; ++i)
+            if (phys_pages[static_cast<size_t>(i)] < 0 || phys_pages[static_cast<size_t>(i)] >= pool_pages)
+                die("set_slot_pages: physical page out of range");
+        const size_t off = static_cast<size_t>(slot) * max_pps;
+        std::memcpy(h_page_table.data() + off, phys_pages.data(), static_cast<size_t>(n) * sizeof(int));
+        INK2RT_CK(cudaMemcpyAsync(glob_page_table + off, h_page_table.data() + off, static_cast<size_t>(n) * sizeof(int),
+                                  cudaMemcpyHostToDevice, stream));
+    }
     int global_kv_fmt() const { return kv_fmt; }
     size_t global_kv_page_bytes(int i = 0) const { return ink2::kv_page_bytes(kv_fmt, rank_nk(i), c.hd); }
     size_t max_global_kv_page_bytes() const { return ink2::kv_page_bytes(kv_fmt, max_rank_nk(), c.hd); }
@@ -1998,7 +2031,9 @@ public:
             uint8_t* stg = reinterpret_cast<uint8_t*>(x.staging) + static_cast<size_t>(slot) * pb;
             if (rem > 0 && p < static_cast<uint32_t>(max_pps))
             {
-                uint8_t* pg = reinterpret_cast<uint8_t*>(x.as.pages) + (static_cast<size_t>(slot) * max_pps + p) * pb;
+                const int phys = h_page_table[static_cast<size_t>(slot) * max_pps + p];
+                if (phys < 0 || phys >= pool_pages) die("stage_partial_page: physical page out of range");
+                uint8_t* pg = reinterpret_cast<uint8_t*>(x.as.pages) + static_cast<size_t>(phys) * pb;
                 if (to_staging) INK2RT_CK(cudaMemcpy(stg, pg, pb, cudaMemcpyDeviceToDevice));
                 else INK2RT_CK(cudaMemcpy(pg, stg, pb, cudaMemcpyDeviceToDevice));
             }
@@ -2012,7 +2047,9 @@ public:
             uint16_t* stg = x.staging + static_cast<size_t>(slot) * elems;
             if (rem > 0 && p < static_cast<uint32_t>(max_pps))
             {
-                uint16_t* pg = x.pages + (static_cast<size_t>(slot) * max_pps + p) * elems;
+                const int phys = h_page_table[static_cast<size_t>(slot) * max_pps + p];
+                if (phys < 0 || phys >= pool_pages) die("stage_partial_page: mtp physical page out of range");
+                uint16_t* pg = x.pages + static_cast<size_t>(phys) * elems;
                 if (to_staging) INK2RT_CK(cudaMemcpy(stg, pg, elems * sizeof(uint16_t), cudaMemcpyDeviceToDevice));
                 else INK2RT_CK(cudaMemcpy(pg, stg, elems * sizeof(uint16_t), cudaMemcpyDeviceToDevice));
             }
@@ -2169,16 +2206,11 @@ private:
             if (!s.glob) x.as.ring = dalloc<uint16_t>(sl * 2 * x.g.window * nk);
             else
             {
-                // every slot owns max_pps pages, in order
-                const int total = o.slots * max_pps;
-                std::vector<int> table(static_cast<size_t>(total));
-                for (int p = 0; p < total; ++p) table[p] = p;
-                int* t = dalloc<int>(static_cast<size_t>(total));
-                INK2RT_CK(cudaMemcpy(t, table.data(), sizeof(int) * total, cudaMemcpyHostToDevice));
+                // global KV pool of `pool_pages` physical pages indexed through shared `glob_page_table`
                 const size_t pb = ink2::kv_page_bytes(kv_fmt, static_cast<int>(nk), x.g.hd);
-                x.as.pages = reinterpret_cast<uint16_t*>(dalloc<uint8_t>(static_cast<size_t>(total) * pb));
+                x.as.pages = reinterpret_cast<uint16_t*>(dalloc<uint8_t>(static_cast<size_t>(pool_pages) * pb));
                 x.staging = reinterpret_cast<uint16_t*>(dalloc<uint8_t>(sl * pb));
-                x.as.page_table = t;
+                x.as.page_table = glob_page_table;
                 x.as.max_pps = max_pps;
                 x.as.kv_fmt = kv_fmt;
             }
@@ -2301,16 +2333,9 @@ private:
             INK2RT_CK(cudaMemcpy2D(w_hid, static_cast<size_t>(H) * 2, w + 2 * R, pitch, static_cast<size_t>(H) * 2, G, cudaMemcpyDeviceToDevice));
             INK2RT_CK(cudaMemcpy2D(w_frnn, static_cast<size_t>(H) * 2, w + 2 * R + H, pitch, static_cast<size_t>(H) * 2, G, cudaMemcpyDeviceToDevice));
         }
-        // every slot owns max_pps pages, in order, as in the trunk
+        // Share the trunk's dynamic page table with MTP global layers
         bool any_glob = false;
-        {
-            const int total = o.slots * max_pps;
-            std::vector<int> table(static_cast<size_t>(total));
-            for (int p = 0; p < total; ++p) table[static_cast<size_t>(p)] = p;
-            int* t = dalloc<int>(static_cast<size_t>(total));
-            INK2RT_CK(cudaMemcpy(t, table.data(), sizeof(int) * total, cudaMemcpyHostToDevice));
-            mtp_page_table = t;
-        }
+        mtp_page_table = glob_page_table;
         ML.resize(static_cast<size_t>(nl));
         for (int l = 0; l < nl; ++l)
         {
@@ -2346,7 +2371,7 @@ private:
                 if (!y.glob) x.ring = dalloc<uint16_t>(sl * 2 * c.mtp_window * static_cast<size_t>(nk));
                 else
                 {
-                    x.pages = dalloc<uint16_t>(sl * max_pps * 2 * ink2::KV_PAGE_TOKENS * static_cast<size_t>(nk));
+                    x.pages = dalloc<uint16_t>(static_cast<size_t>(pool_pages) * 2 * ink2::KV_PAGE_TOKENS * static_cast<size_t>(nk));
                     x.staging = dalloc<uint16_t>(sl * 2 * ink2::KV_PAGE_TOKENS * static_cast<size_t>(nk));
                 }
             }
@@ -2845,7 +2870,9 @@ private:
     uint16_t *h = nullptr, *qi = nullptr, *ki = nullptr, *vi = nullptr, *a_ = nullptr, *mid = nullptr, *xm = nullptr, *ms = nullptr, *hf = nullptr, *scratch = nullptr;
     float* parts = nullptr;
     size_t part_stride = 0;
-    int M = 0, vr = 0, max_pps = 0;
+    int M = 0, vr = 0, max_pps = 0, pool_pages = 0;
+    int* glob_page_table = nullptr;
+    std::vector<int> h_page_table;
     // the drafter (Options::mtp > 0)
     std::vector<MtpLayer> ML;
     std::vector<MtpWork> mwk;

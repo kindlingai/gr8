@@ -61,10 +61,11 @@ inline void serve_ink2(Ink2Context c, const BootstrapConfig& bc, int chunk) {
     require(sc.mtp <= unsigned(std::max(0, c.engine.c.mtp_drafts)) && K == c.engine.o.mtp &&
             sc.max_sessions == unsigned(slots) && sc.max_rows <= unsigned(max_rows),
             "Inkling-2-Small serves --s2-sessions sessions at the engine's MTP in steps of at most the engine's rows");
-    require(sc.pool_rows % (unsigned(slots) * 64u) == 0 && sc.pool_rows / unsigned(slots) <= unsigned(c.engine.o.cap),
-            "Inkling-2-Small: the pool is sessions x whole pages within the cap");
-    const unsigned pages = sc.pool_rows / 64u;
     const unsigned max_pps = unsigned(c.engine.max_pages_per_slot());
+    const unsigned pool_pages = unsigned(c.engine.total_pool_pages());
+    require(sc.pool_rows % 64u == 0 && sc.pool_rows / 64u == pool_pages && pool_pages >= max_pps,
+            "Inkling-2-Small: pool_rows must match engine physical pool pages (>= cap)");
+    const unsigned pages = pool_pages;
     RunPool pool(pages, pages, sc.pool_rows);
     std::vector<ink2rt::RowOut> out;
     std::vector<int> targets;
@@ -77,15 +78,18 @@ inline void serve_ink2(Ink2Context c, const BootstrapConfig& bc, int chunk) {
     struct Claimed { uint64_t age = 0; uint32_t tier = 0; int skip = 0; };
     std::deque<Claimed> claimed;
     struct StoreSlot {
-        uint32_t hits = 0, pages = 0, earned = 0, ckpt = 0;
+        uint32_t hits = 0, pages = 0, earned = 0, ckpt = 0, restored_pos = 0;
         uint64_t id = 0, prompt_id = 0;
         int pf_end = 0;
         int64_t sys = -1;
-        bool restored_end = false;
+        bool restored_end = false, tail_ckpt_done = false;
     };
+    const uint32_t reuse_min_tok = uint32_t(std::max<long>(0, knob::ink2_reuse_min_tok()));
+    const uint32_t reuse_tail_guard = uint32_t(std::max<long>(0, knob::ink2_reuse_tail_guard()));
     std::array<StoreSlot, MAX_SESSIONS> store_slots{};
     std::array<Run, MAX_SESSIONS> bound{};
     std::array<bool, MAX_SESSIONS> bound_live{};
+    std::array<std::vector<int>, MAX_SESSIONS> slot_pages{};
     std::array<int64_t, MAX_SESSIONS> incoming_sys{};
     std::array<bool, MAX_SESSIONS> slot_want_lp{};
 
@@ -170,7 +174,7 @@ inline void serve_ink2(Ink2Context c, const BootstrapConfig& bc, int chunk) {
                                        " engine " + exe;
             stash->add_tier(blocks, (keep == "system" ? 1 : 2) | (whole ? 4 : 0),
                             index.empty() ? nullptr : index.c_str(), compat.c_str());
-            stash->set_policy(uint32_t(i), 0, keep == "sessions" ? 1 : 0, desc.slot_bytes());
+            stash->set_policy(uint32_t(i), reuse_min_tok, keep == "sessions" ? 1 : 0, desc.slot_bytes());
             fprintf(stderr, "# rank %d: s2 store %zu: %s, %llu blocks of %zu B, keep %s%s\n",
                     c.rank, i, tiers->describe(i).c_str(), (unsigned long long)blocks, desc.slot_bytes(),
                     keep.c_str(), index.empty() ? "" : ", indexed");
@@ -180,8 +184,11 @@ inline void serve_ink2(Ink2Context c, const BootstrapConfig& bc, int chunk) {
     }
 
     const auto state_pages = [&](unsigned q, unsigned pos) {
-        std::vector<uint32_t> v(pos / 64u);
-        for (unsigned i = 0; i < v.size(); ++i) v[i] = pack_page_handle(q, i, max_pps);
+        const unsigned np = pos / 64u;
+        const auto& sp = slot_pages[size_t(q)];
+        require(sp.size() >= np, "Inkling-2-Small state_pages: run shorter than pos");
+        std::vector<uint32_t> v(np);
+        for (unsigned i = 0; i < np; ++i) v[i] = uint32_t(sp[i]);
         return v;
     };
     const auto drain_store = [&]() {
@@ -202,12 +209,15 @@ inline void serve_ink2(Ink2Context c, const BootstrapConfig& bc, int chunk) {
 
     NativeHooks h;
     h.pool.pool = &pool;
-    h.pool.max_run_pages = pages / unsigned(slots);   // one run fits one slot's pages
+    h.pool.grow = true;
+    h.pool.max_run_pages = max_pps;   // one run may grow up to --cap pages from the shared pool
+    h.pool.status = true;
     if (stash) {
         h.checkpoint = [&](const g6rt::ServeReq& r) -> uint32_t {
             if (!store_shared || r.prompt.empty() || r.steering.enabled || !r.images.empty()) return 0;
             const uint64_t top = std::min<uint64_t>(r.prompt.size() - 1, r.sys < 0 ? r.prompt.size() - 1 : uint64_t(r.sys));
-            return uint32_t(top / 64u * 64u);
+            const uint32_t ck = uint32_t(top / 64u * 64u);
+            return ck >= reuse_min_tok ? ck : 0u;
         };
         h.pool.digest = [&]() -> uint64_t {
             std::lock_guard<std::mutex> lk(ck_mu);
@@ -263,7 +273,12 @@ inline void serve_ink2(Ink2Context c, const BootstrapConfig& bc, int chunk) {
                 w.rows = 0;
             }
             require(K == 0 || int(p) <= done_end[size_t(q)], "Inkling-2-Small retain: position past the session's committed rows");
-            if (p > 0) {
+            const StoreSlot& ss_chk = store_slots[size_t(q)];
+            const bool do_retain_capture = (p > 0) && (p >= reuse_min_tok) &&
+                (reuse_min_tok == 0 ||
+                 (ss_chk.prompt_id == 0 && p >= ss_chk.restored_pos + reuse_min_tok) ||
+                 (ss_chk.prompt_id != 0 && p >= uint32_t(ss_chk.pf_end) + reuse_min_tok));
+            if (do_retain_capture) {
                 c.engine.stage_partial_page(q, p, true);
                 std::lock_guard<std::mutex> lk(ck_mu);
                 StoreSlot& ss = store_slots[size_t(q)];
@@ -271,7 +286,7 @@ inline void serve_ink2(Ink2Context c, const BootstrapConfig& bc, int chunk) {
                     stash->earn(p / 64u - ss.earned / 64u + tiers->desc().state_blocks());
                     ss.earned = p;
                 }
-                const bool keep_from = !ss.restored_end && ss.prompt_id != 0 && ss.prompt_id == ss.id;
+                const bool keep_from = !ss.restored_end && ss.id != 0;
                 const uint64_t id = stash->capture(st.history, int32_t(p), int32_t(p), ss.pf_end,
                                                    state_pages(unsigned(q), p), pack_state_handle(uint32_t(q), p),
                                                    ss.hits, ns, ss.id, ss.pages, keep_from, 0);
@@ -309,6 +324,8 @@ inline void serve_ink2(Ink2Context c, const BootstrapConfig& bc, int chunk) {
         require(q >= 0 && q < slots, "Inkling-2-Small bind: slot outside the sessions");
         require((g.reuse == 0 && g.restored == 0) || stash, "Inkling-2-Small serve: prefix reuse requires --reuse-prefix or --kv-store");
         c.engine.reset_slot(q);
+        slot_pages[size_t(q)] = pool.list(g.run);
+        c.engine.set_slot_pages(q, slot_pages[size_t(q)]);
         INK2RT_CK(cudaDeviceSynchronize());
         pend[size_t(q)] = Pending{};
         drafts[size_t(q)] = Drafts{};
@@ -319,6 +336,8 @@ inline void serve_ink2(Ink2Context c, const BootstrapConfig& bc, int chunk) {
             StoreSlot ss{};
             ss.sys = incoming_sys[size_t(q)];
             ss.ckpt = g.req.ckpt_at > g.reuse ? g.req.ckpt_at : 0;
+            ss.restored_pos = g.reuse;
+            ss.tail_ckpt_done = false;
             if (g.reuse > 0) {
                 std::lock_guard<std::mutex> lk(ck_mu);
                 require(!claimed.empty(), "Inkling-2-Small bind: prefix hit without a claimed entry");
@@ -345,6 +364,12 @@ inline void serve_ink2(Ink2Context c, const BootstrapConfig& bc, int chunk) {
             }
             store_slots[size_t(q)] = ss;
         }
+    };
+    h.grown = [&](unsigned q, const Run& r) {
+        require(int(q) >= 0 && int(q) < slots, "Inkling-2-Small grown: slot outside the sessions");
+        bound[size_t(q)] = r;
+        slot_pages[size_t(q)] = pool.list(r);
+        c.engine.set_slot_pages(int(q), slot_pages[size_t(q)]);
     };
     h.retire = [&](const Slot& s) {
         if (!stash && int(s.key.slot) >= 0 && int(s.key.slot) < slots) bound_live[s.key.slot] = false;
@@ -486,15 +511,38 @@ inline void serve_ink2(Ink2Context c, const BootstrapConfig& bc, int chunk) {
         require(size_t(first) + rows <= p.prompt.size() && q >= 0 && q < slots, "Inkling-2-Small prefill: rows outside the prompt");
         uint32_t at = first;
         const uint32_t limit = first + rows;
+        const uint32_t prompt_end = p.prompt.empty() ? 0u : uint32_t(p.prompt.size() - 1);
+        uint32_t tail_ckpt = 0;
+        if (stash && p.images.empty() && !s.req.steering.enabled && reuse_tail_guard > 0 &&
+            !store_slots[size_t(q)].tail_ckpt_done && prompt_end > reuse_tail_guard + 64u) {
+            const uint32_t cand = (prompt_end - reuse_tail_guard) & ~63u;
+            if (cand >= reuse_min_tok && cand > store_slots[size_t(q)].restored_pos &&
+                cand > first && cand <= limit && cand < prompt_end) {
+                tail_ckpt = cand;
+            }
+        }
         while (at < limit) {
             uint32_t step_lim = std::min<uint32_t>(limit, at + uint32_t(max_rows));
             if (stash) {
                 const uint32_t ck = store_slots[size_t(q)].ckpt;
                 if (ck > at && ck < step_lim) step_lim = ck;   // stop on the system checkpoint boundary so promote captures exact state
+                if (tail_ckpt > at && tail_ckpt < step_lim) step_lim = tail_ckpt;
             }
             const int n = int(step_lim - at);
             const uint16_t* vis_rows = p.images.empty() ? nullptr : c.engine.stage_vision(p.images, int(at), n, s.req.id);
-            run_rows(q, &p.prompt[at], int(at), n, nullptr, vis_rows);
+            const bool skip_df2 = c.engine.dflash2_active() && prompt_end > step_lim &&
+                                  (prompt_end - step_lim) >= uint32_t(ink2::df2::WIN);
+            if (skip_df2) {
+                ink2::RowsHost rh;
+                rh.add(q, int(at), n);
+                settle(nullptr);
+                c.engine.forward(rh, &p.prompt[at], nullptr, out, vis_rows);
+                c.engine.commit(nullptr, true);
+                fwd_rows = 0;
+                done_end[size_t(q)] = int(at) + n;
+            } else {
+                run_rows(q, &p.prompt[at], int(at), n, nullptr, vis_rows);
+            }
             at = step_lim;
             if (stash && p.images.empty() && store_slots[size_t(q)].ckpt && at == store_slots[size_t(q)].ckpt) {
                 c.engine.stage_partial_page(q, at, true);
@@ -509,28 +557,59 @@ inline void serve_ink2(Ink2Context c, const BootstrapConfig& bc, int chunk) {
                 drain_store();
                 ss.ckpt = 0;
             }
-        }
-        if (stash && !p.prompt.empty() && limit == p.prompt.size() - 1 && limit > 0) {
-            c.engine.stage_partial_page(q, limit, true);
-            const g6rt::CacheNamespace ns = g6rt::steering::cache_namespace(s.req.steering);
-            std::lock_guard<std::mutex> lk(ck_mu);
-            StoreSlot& ss = store_slots[size_t(q)];
-            if (limit > ss.earned) {
-                stash->earn(limit / 64u - ss.earned / 64u + tiers->desc().state_blocks());
-                ss.earned = limit;
+            if (stash && tail_ckpt && at == tail_ckpt) {
+                c.engine.stage_partial_page(q, at, true);
+                const g6rt::CacheNamespace ns = g6rt::steering::cache_namespace(s.req.steering);
+                const std::vector<int> prefix_toks(p.prompt.begin(), p.prompt.begin() + at);
+                std::lock_guard<std::mutex> lk(ck_mu);
+                StoreSlot& ss = store_slots[size_t(q)];
+                if (at > ss.earned) {
+                    stash->earn(at / 64u - ss.earned / 64u + tiers->desc().state_blocks());
+                    ss.earned = at;
+                }
+                const bool keep_from = ss.id != 0;
+                const uint64_t tid = stash->capture(prefix_toks, int32_t(at), int32_t(at), int32_t(at),
+                                                    state_pages(unsigned(q), at), pack_state_handle(uint32_t(q), at),
+                                                    ss.hits, ns, ss.id, ss.pages, keep_from, 0);
+                drain_store();
+                ss.tail_ckpt_done = true;
+                if (tid) {
+                    ss.pages = uint32_t(stash->info(tid).pages);
+                    ss.id = tid;
+                    ss.restored_end = false;
+                    fprintf(stderr, "# rank %d ink2 kv capture id %llu slot %d pos %u (prefix tail)\n",
+                            c.rank, (unsigned long long)tid, q, at);
+                }
             }
-            ss.pf_end = int(limit);
-            const bool keep_from = ss.id != 0;   // keep an earlier restored prefix entry intact when extending it
-            const uint64_t id = stash->capture(p.prompt, int32_t(limit), int32_t(limit), ss.pf_end,
-                                               state_pages(unsigned(q), limit), pack_state_handle(uint32_t(q), limit),
-                                               ss.hits, ns, ss.id, ss.pages, keep_from, 0);
-            drain_store();
-            if (id) {
-                ss.pages = uint32_t(stash->info(id).pages);
-                ss.id = id;
-                ss.prompt_id = id;
-                fprintf(stderr, "# rank %d ink2 kv capture id %llu slot %d pos %u (prompt end)\n",
-                        c.rank, (unsigned long long)id, q, limit);
+        }
+        if (stash && !p.prompt.empty() && limit == prompt_end && limit > 0) {
+            store_slots[size_t(q)].pf_end = int(limit);
+            const uint32_t restored_pos = store_slots[size_t(q)].restored_pos;
+            const bool do_prompt_capture = (limit >= reuse_min_tok) &&
+                                           (reuse_min_tok == 0 || limit >= restored_pos + reuse_min_tok);
+            if (do_prompt_capture) {
+                c.engine.stage_partial_page(q, limit, true);
+                const g6rt::CacheNamespace ns = g6rt::steering::cache_namespace(s.req.steering);
+                std::lock_guard<std::mutex> lk(ck_mu);
+                StoreSlot& ss = store_slots[size_t(q)];
+                if (limit > ss.earned) {
+                    stash->earn(limit / 64u - ss.earned / 64u + tiers->desc().state_blocks());
+                    ss.earned = limit;
+                }
+                ss.pf_end = int(limit);
+                const bool keep_from = ss.id != 0;   // keep an earlier restored or prefix-tail entry intact when extending it
+                const uint64_t id = stash->capture(p.prompt, int32_t(limit), int32_t(limit), ss.pf_end,
+                                                   state_pages(unsigned(q), limit), pack_state_handle(uint32_t(q), limit),
+                                                   ss.hits, ns, ss.id, ss.pages, keep_from, 0);
+                drain_store();
+                if (id) {
+                    ss.pages = uint32_t(stash->info(id).pages);
+                    ss.id = id;
+                    ss.prompt_id = id;
+                    ss.restored_end = false;
+                    fprintf(stderr, "# rank %d ink2 kv capture id %llu slot %d pos %u (prompt end)\n",
+                            c.rank, (unsigned long long)id, q, limit);
+                }
             }
         }
         lp_rows = 0;
