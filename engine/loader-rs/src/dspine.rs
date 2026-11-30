@@ -25,8 +25,10 @@
 //! adjacent causal injection instead of block conv).
 
 use crate::dflash2::{bf16_record, cols, dims_of, mxfp8_record, replicated, Dims, Pack, St, REF_NR};
+use crate::exlr8::{self, bf16_bits, f16_to_f32, DecodedTensor, DenseRelease, StFile};
 use crate::json::{self, Json};
 use std::collections::BTreeMap;
+use std::path::Path;
 
 pub const VERSION: &str = "g6dspine-v1";
 pub const CLASSES: [&str; 5] = ["fc", "attn", "mlp", "bridge_rw", "conv"];
@@ -194,9 +196,152 @@ pub fn meta_values(cfg: &Json, nr: usize) -> Result<Vec<i32>, String> {
     v.into_iter().zip(&fields).map(|(x, k)| as_i32(x, k)).collect()
 }
 
-/// Converts rank `r` of `nr` into `<out>/dspine.r<r>.{pack,manifest.json}`.
+
+/// Abstract tensor source for DSpine packing (plain BF16 safetensors or baked-in EXLR8 release).
+pub trait TensorSource {
+    fn get(&self, name: &str, rows: Option<(usize, usize)>) -> Result<(Vec<u16>, Vec<usize>), String>;
+    fn is_exlr8(&self) -> bool {
+        false
+    }
+}
+
+impl TensorSource for St {
+    fn get(&self, name: &str, rows: Option<(usize, usize)>) -> Result<(Vec<u16>, Vec<usize>), String> {
+        St::get(self, name, rows)
+    }
+}
+
+/// Decoded EXLR8 drafter release (trellis/block/FP8 matrices decoded to BF16 + verbatim dense tensors).
+pub struct Exlr8Source {
+    tensors: BTreeMap<String, (Vec<u16>, Vec<usize>)>,
+}
+
+fn decoded_to_bf16(name: &str, t: DecodedTensor) -> Result<(Vec<u16>, Vec<usize>), String> {
+    let vals: Vec<u16> = match t.dtype.as_str() {
+        "BF16" => {
+            if t.bytes.len() % 2 != 0 {
+                return Err(format!("{name}: odd BF16 byte count {}", t.bytes.len()));
+            }
+            t.bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect()
+        }
+        "F16" => {
+            if t.bytes.len() % 2 != 0 {
+                return Err(format!("{name}: odd F16 byte count {}", t.bytes.len()));
+            }
+            t.bytes
+                .chunks_exact(2)
+                .map(|c| bf16_bits(f16_to_f32(u16::from_le_bytes([c[0], c[1]]))))
+                .collect()
+        }
+        "F32" => {
+            if t.bytes.len() % 4 != 0 {
+                return Err(format!("{name}: F32 byte count {} not multiple of 4", t.bytes.len()));
+            }
+            t.bytes
+                .chunks_exact(4)
+                .map(|c| bf16_bits(f32::from_le_bytes([c[0], c[1], c[2], c[3]])))
+                .collect()
+        }
+        "I64" | "I32" => return Ok((Vec::new(), t.shape)),
+        other => return Err(format!("{name}: unsupported decoded dtype {other}")),
+    };
+    Ok((vals, t.shape))
+}
+
+impl Exlr8Source {
+    /// Opens and decodes an EXLR8-encoded DSpine drafter directory (verifying matrix checksums).
+    pub fn open(dir: &str) -> Result<Self, String> {
+        let rel = DenseRelease::discover(dir)?;
+        let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+        let mut tensors = BTreeMap::new();
+        for entry in &rel.files {
+            let f = StFile::open(&entry.path)?;
+            let decoded = exlr8::decode_dense_file(&f, entry, true, true, threads)?;
+            for (raw_name, dt) in decoded {
+                let norm = raw_name.strip_prefix("model.").unwrap_or(&raw_name).to_string();
+                let (vals, shape) = decoded_to_bf16(&norm, dt)?;
+                if !vals.is_empty() || shape.is_empty() {
+                    tensors.insert(norm, (vals, shape));
+                }
+            }
+        }
+        Ok(Self { tensors })
+    }
+}
+
+impl TensorSource for Exlr8Source {
+    fn get(&self, name: &str, rows: Option<(usize, usize)>) -> Result<(Vec<u16>, Vec<usize>), String> {
+        let (vals, shape) = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| format!("EXLR8 drafter missing tensor {name}"))?;
+        let Some((lo, hi)) = rows else {
+            return Ok((vals.clone(), shape.clone()));
+        };
+        if shape.is_empty() || lo > hi || hi > shape[0] {
+            return Err(format!("{name}: row slice {lo}..{hi} out of range for shape {shape:?}"));
+        }
+        let stride: usize = shape[1..].iter().product();
+        let mut out_shape = shape.clone();
+        out_shape[0] = hi - lo;
+        Ok((vals[lo * stride..hi * stride].to_vec(), out_shape))
+    }
+
+    fn is_exlr8(&self) -> bool {
+        true
+    }
+}
+
+/// Resolves `--src DIR`: accepts either a drafter directory directly or a model release containing `drafter/`.
+pub fn resolve_src(src: &str) -> Result<String, String> {
+    let has_direct_weights = Path::new(&format!("{src}/model.safetensors")).is_file()
+        || DenseRelease::discover(src).is_ok();
+    if Path::new(&format!("{src}/config.json")).is_file() && has_direct_weights {
+        return Ok(src.to_string());
+    }
+    let embedded = format!("{src}/drafter");
+    if Path::new(&format!("{embedded}/config.json")).is_file()
+        && (Path::new(&format!("{embedded}/model.safetensors")).is_file()
+            || DenseRelease::discover(&embedded).is_ok())
+    {
+        return Ok(embedded);
+    }
+    Err(format!(
+        "{src}: expected DSpine config.json + model.safetensors (or EXLR8 release), or baked-in {embedded}/"
+    ))
+}
+
+/// Fails fast when `dflash_config.shared_tap_gauge=true` is requested on a non-EXLR8 drafter.
+pub fn check_source_gauge(cfg: &Json, is_exlr8: bool) -> Result<(), String> {
+    let shared = cfg
+        .get("dflash_config")
+        .and_then(|d| d.get("shared_tap_gauge"))
+        .is_some_and(Json::truthy);
+    if shared && !is_exlr8 {
+        return Err(
+            "dflash_config.shared_tap_gauge=true requires an EXLR8-rotated drafter release (Hadamard gauge guard)"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// Converts rank `r` of `nr` from a plain safetensors source into `<out>/dspine.r<r>.{pack,manifest.json}`.
 pub fn convert_rank(
     st: &St,
+    cfg: &Json,
+    dims: &Dims,
+    nr: usize,
+    r: usize,
+    out: &str,
+    bf16: &[String],
+) -> Result<Json, String> {
+    convert_rank_from(st, cfg, dims, nr, r, out, bf16)
+}
+
+/// Converts rank `r` of `nr` from any `TensorSource` (BF16 safetensors or EXLR8 release).
+pub fn convert_rank_from<S: TensorSource>(
+    st: &S,
     cfg: &Json,
     dims: &Dims,
     nr: usize,
@@ -249,6 +394,13 @@ pub fn convert_rank(
     );
     if rep {
         meta.insert("replicated_ks".into(), Json::Int(REF_NR as i64));
+    }
+    meta.insert(
+        "source_format".into(),
+        Json::Str(if st.is_exlr8() { "exlr8" } else { "safetensors" }.into()),
+    );
+    if d.get("shared_tap_gauge").is_some_and(Json::truthy) {
+        meta.insert("shared_tap_gauge".into(), Json::Bool(true));
     }
 
     let mut w = Pack::new(format!("{out}/dspine.r{r}.pack"), r)?;
@@ -417,9 +569,11 @@ pub fn convert_rank(
     w.close(meta)
 }
 
-/// g6load dspine: --src DIR (config.json + model.safetensors) --out DIR [--nr 4] [--ranks 0,1] [--bf16 bridge_rw].
+/// g6load dspine: --src DIR (config.json + model.safetensors, EXLR8 drafter dir, or model release with drafter/)
+/// --out DIR [--nr 4] [--ranks 0,1] [--bf16 bridge_rw].
 pub fn main(src: &str, out: &str, nr: usize, ranks: Option<&str>, bf16: &str) -> Result<(), String> {
-    let cp = format!("{src}/config.json");
+    let dir = resolve_src(src)?;
+    let cp = format!("{dir}/config.json");
     let cfg = json::parse(&std::fs::read_to_string(&cp).map_err(|e| format!("{cp}: {e}"))?)?;
     let dims = dims_of(&cfg)?;
     if nr < 1 || (replicated(dims, nr) && (dims.nkv % REF_NR != 0 || dims.nh % REF_NR != 0 || dims.inter % REF_NR != 0)) {
@@ -437,17 +591,33 @@ pub fn main(src: &str, out: &str, nr: usize, ranks: Option<&str>, bf16: &str) ->
         return Err(format!("--bf16: unknown class {c} (classes: {})", CLASSES.join(",")));
     }
     check_config(&cfg, dims)?;
-    let st = St::open(&format!("{src}/model.safetensors"))?;
+    let use_exlr8 = !Path::new(&format!("{dir}/model.safetensors")).is_file();
+    check_source_gauge(&cfg, use_exlr8)?;
     std::fs::create_dir_all(out).map_err(|e| format!("{out}: {e}"))?;
-    for r in ranks {
-        let t0 = std::time::Instant::now();
-        let m = convert_rank(&st, &cfg, dims, nr, r, out, &bf16)?;
-        println!(
-            "{{\"rank\": {r}, \"tensors\": {}, \"bytes\": {}, \"seconds\": {:.1}}}",
-            m.get("tensors").and_then(|t| t.arr()).map_or(0, |t| t.len()),
-            m.get("pack_bytes").and_then(|b| b.int()).unwrap_or(0),
-            t0.elapsed().as_secs_f64()
-        );
+    if use_exlr8 {
+        let ex = Exlr8Source::open(&dir)?;
+        for r in ranks {
+            let t0 = std::time::Instant::now();
+            let m = convert_rank_from(&ex, &cfg, dims, nr, r, out, &bf16)?;
+            println!(
+                "{{\"rank\": {r}, \"source\": \"exlr8\", \"tensors\": {}, \"bytes\": {}, \"seconds\": {:.1}}}",
+                m.get("tensors").and_then(|t| t.arr()).map_or(0, |t| t.len()),
+                m.get("pack_bytes").and_then(|b| b.int()).unwrap_or(0),
+                t0.elapsed().as_secs_f64()
+            );
+        }
+    } else {
+        let st = St::open(&format!("{dir}/model.safetensors"))?;
+        for r in ranks {
+            let t0 = std::time::Instant::now();
+            let m = convert_rank(&st, &cfg, dims, nr, r, out, &bf16)?;
+            println!(
+                "{{\"rank\": {r}, \"source\": \"safetensors\", \"tensors\": {}, \"bytes\": {}, \"seconds\": {:.1}}}",
+                m.get("tensors").and_then(|t| t.arr()).map_or(0, |t| t.len()),
+                m.get("pack_bytes").and_then(|b| b.int()).unwrap_or(0),
+                t0.elapsed().as_secs_f64()
+            );
+        }
     }
     Ok(())
 }
