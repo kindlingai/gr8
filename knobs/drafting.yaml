@@ -321,3 +321,362 @@ knobs:
     legacy: []
     doc: >-
       Finite nonnegative relative utility improvement required to widen a shared waterfill round.
+  GR8_DSP_BODY_I4:
+    scope: agree
+    kind: int
+    default: "0"
+    values: "0..6"
+    legacy: ["DSPINE_BODY_I4"]
+    doc: >-
+      Convert DSpine MXFP8 body GEMVs to INT4 g32 at boot: 0 off, 1 attn+mlp, 2 all body matrices, 3 attn+mlp+rw, 4 attn+mlp+fc, 5 attn+mlp+fc+conv, 6 attn+mlp+conv.
+  GR8_DSP_BUCKET_DECAY:
+    scope: agree
+    kind: float
+    default: "0.998"
+    values: "0.5..1.0"
+    legacy: ["DSPINE_BUCKET_DECAY"]
+    doc: >-
+      Exponential decay per round for DspSpecLen confidence bucket observations.
+  GR8_DSP_CONT_P:
+    scope: agree
+    kind: flag
+    default: "0"
+    values: "0|1"
+    legacy: ["DSPINE_CONT_P"]
+    doc: >-
+      Use continuous exp(lp) with bounded empirical odds correction inside DspSpecLen confidence buckets.
+  GR8_DSP_DET_DEBUG:
+    scope: agree
+    kind: flag
+    default: "0"
+    values: "0|1"
+    legacy: ["DSPINE_DET_DEBUG"]
+    doc: >-
+      Deterministic debug mode for exactness verification: disables adaptive verify length, DSel switching/probing,
+      and MoE union-cap bypass, resets per-request state, and verifies a fixed --dspine-k draft count every round.
+  GR8_DSP_ENT_W:
+    scope: agree
+    kind: float
+    default: "0.0"
+    values: "0.0..4.0"
+    legacy: []
+    doc: >-
+      Top-16 LWR Shannon entropy odds-penalty weight in k_ref_walk (p <- p / (p + (1 - p) * exp(w * H)); 0.0 = off,
+      bit-exact legacy).
+  GR8_DSP_MARKOV_W:
+    scope: agree
+    kind: float
+    default: "0.0"
+    values: "0.0..8.0"
+    legacy: []
+    doc: >-
+      Autoregressive Markov carry-over weight in k_ref_walk (p_j <- p_j / (p_j + (1 - p_j) * (1 + w * (1 - p_{j-1})));
+      0.0 = off, bit-exact legacy).
+  GR8_DSP_FC_DEC:
+    scope: agree
+    kind: float
+    default: "0.0"
+    values: "0.0..0.99"
+    legacy: []
+    doc: >-
+      Per-slot fast_cal EWMA decay override in DspSpecLen (0.0 = default 0.62 when GR8_DSP_DIRECT_LP>0 else 0.90).
+  GR8_DSP_FC_PRIOR:
+    scope: agree
+    kind: float
+    default: "0.0"
+    values: "0.0..10.0"
+    legacy: []
+    doc: >-
+      Per-slot fast_cal Beta prior override in DspSpecLen (0.0 = default 1.0 when GR8_DSP_DIRECT_LP>0 else 4.0).
+  GR8_DSP_BB_BLEND:
+    scope: agree
+    kind: float
+    default: "0.0"
+    values: "0.0..0.5"
+    legacy: ["DSPINE_BB_BLEND"]
+    doc: >-
+      Geometric blend weight between LWR refined probability and full-vocab backbone probability in k_ref_walk
+      (lp = (1 - w) * lp_ref + w * (lp_bb_top16 + log(cov16)); 0.0 = off, bit-exact legacy).
+  GR8_DSP_DISAGREE_PEN:
+    scope: agree
+    kind: float
+    default: "1.0"
+    values: "1.0..10.0"
+    legacy: ["DSPINE_DISAGREE_PEN"]
+    doc: >-
+      Bayesian miss-odds multiplier applied to DspDrafts.lp in k_ref_walk when LWR overrides the backbone top-1 candidate (1.0 = off, bit-exact legacy).
+  GR8_DSP_POS_SLOPE:
+    scope: agree
+    kind: float
+    default: "0.0"
+    values: "-0.15..0.15"
+    legacy: ["DSPINE_POS_SLOPE"]
+    doc: >-
+      Linear per-position odds-shrinkage slope applied to GR8_DSP_DIRECT_LP at draft depth j=1..15:
+      beta_j = direct_lp * max(0.2, 1.0 + pos_slope * (j - 1)). Negative values (e.g. -0.035) account
+      for survivorship bias on deeper accepted streaks (0.0 = off, bit-exact legacy).
+  GR8_DSP_DIRECT_LP:
+    scope: agree
+    kind: float
+    default: "0.0"
+    values: "0.0..10.0"
+    legacy: []
+    doc: >-
+      Stateless continuous exp(lp) odds-shrinkage beta for DspSpecLen adaptive verify-length estimation
+      (0.0 disables, preserving global empirical bucket table; >0 computes p_cal = p / (p + (1 - p) * beta * miss_ratio)
+      with zero cross-prompt state pollution).
+  GR8_DSP_DP_GAMMA:
+    scope: agree
+    kind: float
+    default: "1.0"
+    values: "0.01..2.0"
+    legacy: ["DSPINE_DP_GAMMA"]
+    doc: >-
+      Discount factor for optional Bellman DP chain walk when GR8_DSP_DP_TEMP > 0.
+  GR8_DSP_DP_TEMP:
+    scope: agree
+    kind: float
+    default: "0.0"
+    values: "0..10"
+    legacy: ["DSPINE_DP_TEMP"]
+    doc: >-
+      Temperature for optional Bellman DP chain walk over the 225x16 refinement table (0 disables DP, exact greedy walk).
+  GR8_DSP_DRAFT_MS:
+    scope: agree
+    kind: float
+    unset: "DSel draft cost + 1.5 ms"
+    values: "0.1..100"
+    legacy: ["DSPINE_DRAFT_MS"]
+    doc: >-
+      DSpine draft round cost in ms for DspSpecLen adaptive verify-length estimation.
+  GR8_DSP_FAST_CAL:
+    scope: agree
+    kind: float
+    default: "0.0"
+    values: "0..2.0"
+    legacy: ["DSPINE_FAST_CAL"]
+    doc: >-
+      Per-slot fast miss-ratio calibration blend weight in DspSpecLen (0 disables fast per-slot calibration).
+  GR8_DSP_FULL_LP:
+    scope: agree
+    kind: float
+    default: "0.0"
+    values: "0..2.0"
+    legacy: ["DSPINE_FULL_LP"]
+    doc: >-
+      Weight for exact full-vocab tail log-sum-exp correction to top-16 refined draft log-probabilities.
+  GR8_DSP_HEAD2:
+    scope: agree
+    kind: flag
+    default: "0"
+    values: "0|1"
+    legacy: ["DSPINE_HEAD2"]
+    doc: >-
+      Two-stage DSpine draft head (2-bit screen reusing GR8_DRAFT_HEAD2 records + exact MXFP8 top-64 rescore).
+  GR8_DSP_HEAD_I4:
+    scope: agree
+    kind: flag
+    default: "0"
+    values: "0|1"
+    legacy: ["DSPINE_HEAD_I4"]
+    doc: >-
+      Rebind the DSpine draft lm_head to shared INT4 g32 records (reusing GR8_DRAFT_HEAD_I4 when ks matches).
+  GR8_DSP_HEAD_KS:
+    scope: agree
+    kind: int
+    default: "0"
+    values: "0..64"
+    legacy: ["DSPINE_HEAD_KS"]
+    doc: >-
+      Split-K count for GR8_DSP_HEAD_I4 records (0 inherits GR8_DRAFT_HEAD_KS).
+  GR8_DSP_LAZY_DFL:
+    scope: agree
+    kind: flag
+    default: "0"
+    values: "0|1"
+    legacy: ["DSPINE_LAZY_DFL"]
+    doc: >-
+      Defer DFlash2 prompt/decode context maintenance in tandem while DSpine stays fast; wake DFlash2 on demand.
+  GR8_DSP_LAZY_MTP:
+    scope: agree
+    kind: flag
+    default: "0"
+    values: "0|1"
+    legacy: ["DSPINE_LAZY_MTP"]
+    doc: >-
+      Defer solo MTP DRAFT steps on CAND_DSP rounds and replay from a dedicated GPU hidden-state ring on demote/wake.
+  GR8_DSP_LP_TEMP:
+    scope: agree
+    kind: float
+    default: "1.0"
+    values: "0.25..4.0"
+    legacy: []
+    doc: >-
+      Temperature divisor applied only to DSpine k_ref_walk confidence log-probabilities (lp_val) for DspSpecLen calibration without altering sampled or argmax draft tokens.
+  GR8_DSP_MTP_HANDOFF:
+    scope: agree
+    kind: float
+    default: "0.0"
+    values: "0..16.0"
+    legacy: []
+    doc: >-
+      DSpine zero-contention lazy-MTP direct handoff threshold after 14+ rounds (0 disables; <1.0 = tok/ms; >=1.0 = scale-invariant tok/round, e.g. 2.40).
+  GR8_DSP_MTP_PROBE:
+    scope: agree
+    kind: int
+    default: "0"
+    values: "0..256"
+    legacy: []
+    doc: >-
+      DSpine probe period in rounds while on MTP in tandem DSel3 (0 inherits GR8_S2_DSEL_PROBE).
+  GR8_DSP_PLD:
+    scope: agree
+    kind: int
+    default: "0"
+    values: "0..64"
+    legacy: []
+    doc: >-
+      Session-local zero-GPU prompt-lookup drafting minimum prompt suffix match length (0 disables; generated-history matches require max(2*p, 32)).
+  GR8_DSP_DSEL_CTX:
+    scope: agree
+    kind: flag
+    default: "0"
+    legacy: ["DSPINE_DSEL_CTX"]
+    doc: >-
+      Charge MTP the same long-context target verify delta (verify_ms_ctx(k+1, ctx) - verify_ms_ctx(k+1, 0))
+      and GR8_DSP_MTP_PROBE period in DSel3 as DSpine, fixing long-context selection bias against DSpine.
+  GR8_DSP_FUSE_WAIT:
+    scope: agree
+    kind: flag
+    default: "0"
+    legacy: ["DSPINE_FUSE_WAIT"]
+    doc: >-
+      Fuse peer-tail wait directly into DSpine cluster norm/reduce kernels (k_ctx_norm, k_ar_norm,
+      k_ar_conv_norm, k_ar_pre_bridge, k_ar_conv_pre_bridge), eliminating 13 serialized graph launches per step (0-ULP bit-exact).
+  GR8_DSP_L75_PRE:
+    scope: agree
+    kind: flag
+    default: "0"
+    legacy: ["DSPINE_L75_PRE"]
+    doc: >-
+      Split solo target decode graphs at layer 75 and asynchronously overlap DSpine context pre-pass
+      (D.fc + c=0 + k_ctx_norm + kvc) on a side stream behind target layers 76..77 and head (0-ULP bit-exact).
+  GR8_DSP_PLD_VAL:
+    scope: agree
+    kind: int
+    default: "0"
+    values: "0..32"
+    legacy: ["DSPINE_PLD_VAL"]
+    doc: >-
+      Tier-2 DSpine-validated prompt-lookup drafting minimum match length (6..15; 0 = off). When Tier-1 GR8_DSP_PLD
+      does not fire, suffix matches whose first continuation token agrees with DSpine sd[1] splice prompt continuations.
+  GR8_DSP_PLD_MIN_CTX:
+    scope: agree
+    kind: int
+    default: "0"
+    values: "0..65536"
+    legacy: []
+    doc: >-
+      Minimum prompt token count required before session-local prompt-lookup drafting activates (0 = no minimum; e.g. 256 skips short structured/prose prompts).
+  GR8_DSP_FIX_DFL_SYNC:
+    scope: agree
+    kind: int
+    default: "0"
+    values: "0..65536"
+    legacy: []
+    doc: >-
+      Block unsynced DFlash2 selection in tandem DSel3 when lazy_dfl=1 (0 preserves legacy r2v15 behavior; 1 blocks on all prompts; >1 blocks only when prompt_tokens >= value).
+  GR8_DSP_PROMOTE_WARM:
+    scope: agree
+    kind: int
+    default: "24"
+    values: "1..1024"
+    legacy: ["DSPINE_PROMOTE_WARM"]
+    doc: >-
+      Minimum remaining tokens before a demoted MTP session promotes back to DSpine when returning to solo.
+  GR8_DSP_REFINE:
+    scope: agree
+    kind: flag
+    default: "1"
+    values: "0|1"
+    legacy: ["DSPINE_REFINE"]
+    doc: >-
+      Enable exact-sender Last-Write Refinement over top-16 candidates (0 runs backbone-only argmax).
+  GR8_DSP_TABLE:
+    scope: agree
+    kind: floats
+    unset: "built-in TP4 verify cost table"
+    legacy: ["DSPINE_TABLE"]
+    doc: >-
+      Sixteen comma-separated positive verify times in ms for 1..16 rows (short context <= 2048 tokens).
+  GR8_DSP_TABLE_LONG:
+    scope: agree
+    kind: floats
+    unset: "same as GR8_DSP_TABLE"
+    legacy: ["DSPINE_TABLE_LONG"]
+    doc: >-
+      Sixteen comma-separated positive verify times in ms for 1..16 rows (long context >= 8192 tokens).
+  GR8_DSP_TIMELOG:
+    scope: local
+    kind: flag
+    default: "0"
+    values: "0|1"
+    legacy: ["DSPINE_TIMELOG"]
+    doc: >-
+      Print per-round DSpine/DFlash2 step timing lines on rank 0 stderr.
+  GR8_S2_DSP_CONC:
+    scope: agree
+    kind: int
+    default: "0"
+    values: "0..8"
+    legacy: []
+    doc: >-
+      Keep DSpine causal block drafting active under S2 concurrency for 2..N sessions (N in 2..8, 0 = solo-only)
+      in a single M <= G6_MX batched forward pass with BS = min(16, conc_mb / S) strictly causal rows per session,
+      per-slot KV rings, per-slot prefill tap flush, calibrated waterfill verify-row allocation, and online
+      concurrent DSel fallback to MTP.
+  GR8_S2_DSP_CONC_MAX_ROWS:
+    scope: agree
+    kind: int
+    default: "0"
+    values: "0..48"
+    legacy: []
+    doc: >-
+      Optional verify/batch row ceiling for GR8_S2_DSP_CONC (0 = full G6_MX, e.g. 48 on GLM_MX=48 builds;
+      set 32 to cap concurrent verify/batch steps at 32 rows for A/B comparison).
+  GR8_S2_DSP_CONC_SLOPE:
+    scope: agree
+    kind: float
+    default: "0.65"
+    values: "0.05..2.0"
+    legacy: []
+    doc: >-
+      Marginal row verify cost slope multiplier beyond M=16 in verify_ms_ctx_wide for concurrent DSpine
+      waterfill (default 0.65; lower values reflect GR8_MOE_UNION_CAP expert saturation). Solo M<=16 untouched.
+  GR8_S2_DSP_CONC_V16:
+    scope: agree
+    kind: float
+    default: "0.0"
+    values: "0.0..200.0"
+    legacy: []
+    doc: >-
+      Optional GR8_MOE_UNION_CAP-calibrated M=16 verify ms used only by concurrent DSpine waterfill
+      (0.0 = inherit GR8_DSP_TABLE[16]). Interpolates M=9..16 from v8 to conc_v16 while leaving solo untouched.
+  GR8_S2_DSP_CONC_DMS:
+    scope: agree
+    kind: float
+    default: "0.0"
+    values: "0.0..30.0"
+    legacy: []
+    doc: >-
+      Optional explicit concurrent batched DSpine step latency in ms for kwaterfill_dsp (0.0 = tier-scaled draft_round).
+  GR8_S2_DSP_CONC_M48_MIN_S:
+    scope: agree
+    kind: int
+    default: "5"
+    values: "0..8"
+    legacy: []
+    doc: >-
+      Minimum active concurrent DSpine session count S that unlocks the MB=48 batched DSpine tier on GLM_MX=48 builds
+      (default 5: S=2..4 stay on the fast B32 graph ~6.2ms with bs=min(16,32/S), while S=5..8 unlock B48 with
+      bs=min(16,48/S); 0 = unlock B48 for all S>=2).

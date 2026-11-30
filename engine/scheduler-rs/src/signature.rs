@@ -82,6 +82,10 @@ pub struct SigInputs {
     pub reuse: bool,
     pub vis_on: bool,
     pub vis_id: *const c_char,
+    pub dsp: bool,
+    pub dsp_k: i32,
+    pub dsp_start: i32,
+    pub dsp_id: *const c_char,
 }
 
 fn text(p: *const c_char) -> String {
@@ -110,6 +114,7 @@ pub fn runtime_signature(i: &SigInputs) -> String {
         );
         s += &when(i.dfl, || format!(" dflash k {}", i.dfl_k));
         s += &when(i.dfl_reuse != 0, dflreuse);
+    s += &when(i.dsp, || format!(" dspine k {} start {} id {}", i.dsp_k, i.dsp_start, text(i.dsp_id)));
         s += &when(i.s2sess > 1, || format!(" sessions {} split {}", i.s2sess, i.gsplit));
         s += &knobs;
         // every rank must keep the same checkpoint entries: the mode, the store's blocks and whether they persist

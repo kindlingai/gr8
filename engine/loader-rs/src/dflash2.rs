@@ -113,7 +113,7 @@ impl St {
 }
 
 /// Rows [O][K] -> columns a..b of every row.
-fn cols(w: &[u16], k: usize, a: usize, b: usize) -> Vec<u16> {
+pub(crate) fn cols(w: &[u16], k: usize, a: usize, b: usize) -> Vec<u16> {
     w.chunks_exact(k).flat_map(|r| r[a..b].iter().copied()).collect()
 }
 
@@ -174,7 +174,7 @@ fn lane_order() -> [(usize, usize); 256] {
 }
 
 /// g6ref.mxfp8_record(mxfp8.quantize(w)): [O, K] BF16 -> [O/16][K/32][528]. Tiles of 16 rows run on all cores.
-fn mxfp8_record(w: &[u16], o: usize, k: usize) -> Result<Vec<u8>, String> {
+pub(crate) fn mxfp8_record(w: &[u16], o: usize, k: usize) -> Result<Vec<u8>, String> {
     let (t, g) = (o / 16, k / 32);
     let mut out = vec![0u8; t * g * 528];
     let lanes = lane_order();
@@ -207,7 +207,7 @@ fn mxfp8_record(w: &[u16], o: usize, k: usize) -> Result<Vec<u8>, String> {
 }
 
 /// g6ref.bf16_record(w): [O, K] BF16 -> [O/16][K/16][512], each value little-endian.
-fn bf16_record(w: &[u16], o: usize, k: usize) -> Result<Vec<u8>, String> {
+pub(crate) fn bf16_record(w: &[u16], o: usize, k: usize) -> Result<Vec<u8>, String> {
     let (t, s) = (o / 16, k / 16);
     let mut out = vec![0u8; t * s * 512];
     let lanes = lane_order();
@@ -296,7 +296,7 @@ where F: Fn(usize, &mut [u8]) -> Result<(), String> + Sync {
 }
 
 /// tools/convert/pack.PackWriter: tensors on 4096-byte boundaries, a sha256 each, the manifest written last.
-struct Pack {
+pub(crate) struct Pack {
     path: String,
     f: std::io::BufWriter<File>,
     off: u64,
@@ -305,7 +305,7 @@ struct Pack {
 }
 
 impl Pack {
-    fn new(path: String, rank: usize) -> Result<Pack, String> {
+    pub(crate) fn new(path: String, rank: usize) -> Result<Pack, String> {
         let f = File::create(&path).map_err(|e| format!("{path}: {e}"))?;
         Ok(Pack { path, f: std::io::BufWriter::with_capacity(8 << 20, f), off: 0, rank, entries: Vec::new() })
     }
@@ -317,7 +317,7 @@ impl Pack {
         Ok(())
     }
 
-    fn put(&mut self, name: &str, data: &[u8], dtype: &str, shape: &[usize], info: Vec<(&str, Json)>) -> Result<(), String> {
+    pub(crate) fn put(&mut self, name: &str, data: &[u8], dtype: &str, shape: &[usize], info: Vec<(&str, Json)>) -> Result<(), String> {
         self.pad()?;
         let mut h = Sha256::new();
         h.update(data);
@@ -334,13 +334,13 @@ impl Pack {
         Ok(())
     }
 
-    fn put_bf16(&mut self, name: &str, (w, shape): (Vec<u16>, Vec<usize>)) -> Result<(), String> {
+    pub(crate) fn put_bf16(&mut self, name: &str, (w, shape): (Vec<u16>, Vec<usize>)) -> Result<(), String> {
         let b: Vec<u8> = w.iter().flat_map(|v| v.to_le_bytes()).collect();
         self.put(name, &b, "bf16", &shape, vec![])
     }
 
     /// Writes the padding, syncs the pack, and writes <stem>.manifest.json. Returns the manifest.
-    fn close(mut self, meta: BTreeMap<String, Json>) -> Result<Json, String> {
+    pub(crate) fn close(mut self, meta: BTreeMap<String, Json>) -> Result<Json, String> {
         self.pad()?;
         let f = self.f.into_inner().map_err(|e| format!("{}: {e}", self.path))?;
         f.set_len(self.off).and_then(|_| f.sync_all()).map_err(|e| format!("{}: {e}", self.path))?;

@@ -26,7 +26,7 @@ __device__ __forceinline__ void k1_shared_fc2(const K1Args& A, int os, u32* smem
     const int OTU = KSH / A.s_ns2;
     __half* y = A.s_direct ? K1_OUT(A) : A.ypart + static_cast<size_t>(A.ysh) * HID;
     const int bf = A.s_direct && A.out_bf16;
-    const u32 mask = A.M >= 32 ? 0xffffffffu : (1u << A.M) - 1u;
+    const uint64_t mask = A.M >= 64 ? ~0ull : ((1ull << A.M) - 1ull);
     const int ntot = g6mx::tiles(A.M);
     for (int t0 = 0; t0 < ntot; t0 += A.s_ntp)
     {

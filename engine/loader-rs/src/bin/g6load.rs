@@ -26,6 +26,7 @@
 //!       manifest (sha256 fields zero).
 
 use g6load::dflash2;
+use g6load::dspine;
 use g6load::fetch::{self, Choice};
 use g6load::layout::Layout;
 use std::collections::BTreeMap;
@@ -82,7 +83,7 @@ fn ink2_plan(args: &[String]) -> Result<i32, String> {
 
 fn run() -> Result<i32, String> {
     let argv: Vec<String> = std::env::args().skip(1).collect();
-    let cmd = argv.first().ok_or("usage: g6load fetch-plan|verify|compact|dflash2|ink2-plan (see the source) --slices DIR --tp N --rank R (--manifest F | --widths K,..)")?;
+    let cmd = argv.first().ok_or("usage: g6load fetch-plan|verify|compact|dflash2|dspine|ink2-plan (see the source) --slices DIR --tp N --rank R (--manifest F | --widths K,..)")?;
     if cmd == "ink2-plan" {
         return ink2_plan(&argv[1..]);
     }
@@ -104,6 +105,12 @@ fn run() -> Result<i32, String> {
         dflash2::main_ex(need("--src")?, need("--out")?, nr, opt.get("--ranks").copied(),
                          opt.get("--bf16").copied().unwrap_or(""),
                          opt.get("--int4").copied().unwrap_or(""), i4cb)?;
+        return Ok(0);
+    }
+    if cmd == "dspine" {
+        let nr = opt.get("--nr").map_or(Ok(4), |_| num("--nr"))?;
+        dspine::main(need("--src")?, need("--out")?, nr, opt.get("--ranks").copied(),
+                     opt.get("--bf16").copied().unwrap_or(""))?;
         return Ok(0);
     }
     let choice = match (opt.get("--manifest"), opt.get("--widths")) {

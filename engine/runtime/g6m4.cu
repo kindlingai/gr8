@@ -109,6 +109,7 @@
 #include "prefill.cuh"
 #include "flash_prefill.cuh"
 #include "dflash.cuh"
+#include "dspine.cuh"
 #include "prefix_reuse.h"
 #include "reuse_poison.cuh"
 #include "reuse_hdump.cuh"
@@ -193,6 +194,9 @@ int main(int argc, char** argv)
     V2Src& v2src = eo.v2src;
     const std::string &qp_man = eo.qp_man, &qp_file = eo.qp_file, &dfl_man = eo.dfl_man, &dfl_file = eo.dfl_file;
     const int &dfl_sel = eo.dfl_sel, &dfl_k = eo.dfl_k;
+    const std::string &dsp_man = eo.dsp_man, &dsp_file = eo.dsp_file;
+    const int &dsp_k = eo.dsp_k, &dsp_start = eo.dsp_start;
+    const bool &dsp = eo.dsp;
 #if G6_MODEL_FLASH
     const bool& spec_reset_per_request = eo.spec_reset_per_request;
 #endif
@@ -448,7 +452,7 @@ int main(int argc, char** argv)
     fpi.pf_sp = pf_sp();
     fpi.pool_owner_mode = flash_pool_owner_mode();
 #endif
-    fpi.dfl_ncoll = dfl::NC;
+    fpi.dfl_ncoll = dsp ? std::max(dfl::NC, dsp::NC_MAX) : dfl::NC;
 #if G6_MODEL_DS41
     fpi.head_payload = glue::head_bytes_tk(MX, nc, true);
     fpi.trunk_bytes = sizeof(ds_mhc::trunk_t);
@@ -999,6 +1003,10 @@ int main(int argc, char** argv)
 #endif
         boot("MTP draft built");
     }
+    const int dsp_conc_max = (dsp && s2mode && !G6_MODEL_FLASH && !G6_MODEL_DS41 && !knob::dsp_det_debug() && knob::s2_dsp_conc() >= 2)
+        ? std::min((int)knob::s2_dsp_conc(), dsp::SMAX) : 0;
+    const bool dsp_conc = dsp_conc_max >= 2;
+    const int dsp_conc_max_rows = dsp_conc ? (knob::s2_dsp_conc_max_rows() > 0 ? std::min<int>((int)knob::s2_dsp_conc_max_rows(), MX) : MX) : 0;
     Dfl DF;                             // --dflash
     g6::Pack dpack;
     g6::DevImage dimg;
@@ -1015,7 +1023,7 @@ int main(int argc, char** argv)
         DF.in = in_f; DF.out = out_f; DF.nc = nc;
         // GR8_DFL_PFCTX=0 (measurement): the drafter gets no prompt context from the prefill and starts at the last prompt token
         const bool pfctx = MP && knob::dfl_pfctx();
-        dfl_build(DF, m, dfind, meta, fabf.dev(), dmalloc<u64>(1), dfl_sel < 0 ? meta.sel : dfl_sel == 1, st, pfctx);
+        dfl_build(DF, m, dfind, meta, fabf.dev(), dmalloc<u64>(1), dfl_sel < 0 ? meta.sel : dfl_sel == 1, st, pfctx, dsp_conc ? MX : (dsp ? dsp::B : dfl::B));
         if (dfl_i4)
             dfl_head_i4(DF, D.d.dh_i4 ? D.d.dh_i4 : head_i4_records(m.head_t.lm_head, m.vn, dhead.ks, R, "GR8_DFL_HEAD_I4", st),
                         dhead.tpc, dhead.ks);
@@ -1029,6 +1037,93 @@ int main(int argc, char** argv)
         if (pfctx) { FP.dfl_tap = dfl_pf_tap_flash; FP2.dfl_tap = dfl_pf_tap_flash; }
 #endif
         boot("DFlash drafter built");
+    }
+    Dsp DSP;                            // --dspine (standalone or tandem with --dflash)
+    g6::Pack spack;
+    g6::DevImage simg;
+    DspIn* in_s = nullptr;
+    DspOut* out_s = nullptr;
+    DspBatchIn* bin_s = nullptr;
+    DspBatchOut* bout_s = nullptr;
+    u64* in_s_pre = nullptr;
+    std::string dsp_id;
+    if (dsp)
+    {
+        auto expand_rank = [&](std::string path) {
+            for (size_t pos = path.find("@R"); pos != std::string::npos; pos = path.find("@R", pos))
+                path.replace(pos, 2, std::to_string(R));
+            return path;
+        };
+        const std::string dsp_man_r = expand_rank(dsp_man);
+        const std::string dsp_file_r = expand_rank(dsp_file);
+        load_image(spack, simg, dsp_man_r, dsp_file_r, R, hash);
+        // E7: deterministic FNV-1a manifest hash for S2 runtime signature (pack identity)
+        {
+            uint64_t h = 14695981039346656037ull;
+            if (FILE* mf = fopen(dsp_man_r.c_str(), "rb"))
+            {
+                unsigned char buf[4096];
+                for (size_t n; (n = fread(buf, 1, sizeof buf, mf)) > 0;)
+                    for (size_t i = 0; i < n; ++i) h = (h ^ buf[i]) * 1099511628211ull;
+                fclose(mf);
+            }
+            char hex[20];
+            snprintf(hex, sizeof hex, "%016llx", (unsigned long long)h);
+            dsp_id = hex;
+        }
+        const Find sfind = image_find(spack, simg);
+        const DspMeta smeta = dsp_read_meta(sfind);
+        G6RT_CK(cudaHostAlloc((void**)&in_s, sizeof(DspIn), cudaHostAllocMapped));
+        G6RT_CK(cudaHostAlloc((void**)&out_s, sizeof(DspOut), cudaHostAllocMapped));
+        G6RT_CK(cudaHostAlloc((void**)&in_s_pre, sizeof(u64), cudaHostAllocMapped));
+        *in_s_pre = 0;
+        DSP.in = in_s; DSP.out = out_s; DSP.pre_in = in_s_pre; DSP.nc = nc;
+        if (dsp_conc)
+        {
+            G6RT_CK(cudaHostAlloc((void**)&bin_s, sizeof(DspBatchIn), cudaHostAllocMapped));
+            G6RT_CK(cudaHostAlloc((void**)&bout_s, sizeof(DspBatchOut), cudaHostAllocMapped));
+            DSP.b.in = bin_s; DSP.b.out = bout_s;
+        }
+        const bool pfctx = MP && knob::dfl_pfctx();
+        if (dfl)
+        {
+            for (int i = 0; i < dsp::NT; ++i)
+                if (smeta.tl[i] != DF.tlayer[i]) die("--dspine and --dflash target_layer_ids must match for tandem shared taps");
+        }
+        dsp_build(DSP, m, sfind, smeta, fabf.dev(), dmalloc<u64>(1), st, pfctx,
+                  dfl ? DF.feat : nullptr, dfl ? DF.pf_feat : nullptr,
+                  dsp_conc ? std::max(1, s2sess) : 1, dsp_conc_max);
+        if (!knob::dsp_refine()) { DSP.refine = false; if (R == 0) fprintf(stderr, "# rank 0: GR8_DSP_REFINE=0 (backbone-only mode)\n"); }
+        if (knob::dsp_full_lp() > 0.0) { DSP.full_lp = (float)knob::dsp_full_lp(); if (R == 0) fprintf(stderr, "# rank 0: GR8_DSP_FULL_LP=%.3f (exact full-vocab tail lse lp calibration)\n", DSP.full_lp); }
+        if (knob::dsp_lp_temp() > 0.0 && knob::dsp_lp_temp() != 1.0) { DSP.lp_temp = (float)knob::dsp_lp_temp(); if (R == 0) fprintf(stderr, "# rank 0: GR8_DSP_LP_TEMP=%.3f (k_ref_walk lp_val temperature calibration)\n", DSP.lp_temp); }
+        if (knob::dsp_disagree_pen() > 1.0) { DSP.disagree_pen = (float)knob::dsp_disagree_pen(); if (R == 0) fprintf(stderr, "# rank 0: GR8_DSP_DISAGREE_PEN=%.3f (k_ref_walk LWR/backbone override miss-odds penalty)\n", DSP.disagree_pen); }
+        if (knob::dsp_bb_blend() > 0.0) { DSP.bb_blend = (float)knob::dsp_bb_blend(); if (R == 0) fprintf(stderr, "# rank 0: GR8_DSP_BB_BLEND=%.3f (k_ref_walk refined/full-vocab backbone logprob geometric blend)\n", DSP.bb_blend); }
+        if (knob::dsp_ent_w() > 0.0) { DSP.ent_w = (float)knob::dsp_ent_w(); if (R == 0) fprintf(stderr, "# rank 0: GR8_DSP_ENT_W=%.3f (k_ref_walk top-16 Shannon entropy odds penalty)\n", DSP.ent_w); }
+        if (knob::dsp_markov_w() > 0.0) { DSP.markov_w = (float)knob::dsp_markov_w(); if (R == 0) fprintf(stderr, "# rank 0: GR8_DSP_MARKOV_W=%.3f (k_ref_walk autoregressive prev-miss Markov carry-over)\n", DSP.markov_w); }
+        DSP.fuse_wait = knob::dsp_fuse_wait();
+        if (DSP.fuse_wait && R == 0) fprintf(stderr, "# rank 0: GR8_DSP_FUSE_WAIT=1 (fused peer-tail wait in DSpine cluster kernels)\n");
+        DSP.dp_gamma = (float)knob::dsp_dp_gamma();
+        if (knob::dsp_dp_temp() > 0.0) { DSP.dp_temp = (float)knob::dsp_dp_temp(); if (R == 0) fprintf(stderr, "# rank 0: GR8_DSP_DP_TEMP=%.3f GR8_DSP_DP_GAMMA=%.3f (Bellman DP optimal chain walk)\n", DSP.dp_temp, DSP.dp_gamma); }
+        if (knob::dsp_head2())
+            dsp_head2(DSP, D.d.dh2.codes, D.d.dh2.scales, st);
+        if (!DSP.head2_on && knob::dsp_head_i4())
+        {
+            const int hks = knob::dsp_head_ks() > 0 ? (int)knob::dsp_head_ks() : dhead.ks;
+            const uint8_t* hrec = (D.d.dh_i4 && hks == dhead.ks)
+                ? D.d.dh_i4
+                : head_i4_records(m.head_t.lm_head, m.vn, hks, R, "GR8_DSP_HEAD_I4", st);
+            dsp_head_i4(DSP, hrec, dhead.tpc, hks);
+        }
+        if (knob::dsp_body_i4() != 0)
+            dsp_body_i4(DSP, st, (int)knob::dsp_body_i4());
+        // E4: explicit MoE union-cap bypass flag ONLY when DSpine is active and NOT in det_debug mode
+        m.dspine_uncap = !knob::dsp_det_debug();
+        if (!dfl)
+        {
+            dsp_attach(m, DSP);
+            if (pfctx) { P.dfl_tap = dsp_pf_tap_launch; P2.dfl_tap = dsp_pf_tap_launch; }
+        }
+        boot("DSpine drafter built");
     }
     // S2: below R on the CP binding. Session views on the pool, main and draft; today's graphs below
     // are captured with s2on off (the S = 1 path), the S2 graphs later by s2/native.cuh with s2on on.
@@ -1309,8 +1404,19 @@ int main(int argc, char** argv)
             die("GR8_DS_ENGRAM=1 needs GR8_DEC_SPLIT=0 or >= " + std::to_string(eng_last) + " (the last Engram layer's index): the fetch forks and joins inside graph A");
     }
 #endif
-    cudaGraphExec_t exec2[NBK][MX + 1] = {};
-    cudaGraphExec_t exec_nocp[NBK][MX + 1] = {}, exec2_nocp[NBK][MX + 1] = {};   // GR8_CP_R2: non-CP solo graphs for buckets in (R2, R]
+    int gsplit2 = 0;
+    const bool dsp_l75_pre = dsp && graph && gsplit && !G6_MODEL_FLASH && !G6_MODEL_DS41 && knob::dsp_l75_pre();
+    if (dsp_l75_pre)
+    {
+        int max_tl = -1;
+        for (int s = 0; s < dsp::NT; ++s)
+            for (int i = 0; i < m.nl; ++i)
+                if (m.layers[i].l == DSP.tlayer[s] && i > max_tl) max_tl = i;
+        if (max_tl >= gsplit && max_tl + 1 < m.nl) gsplit2 = max_tl + 1;
+        if (R == 0) fprintf(stderr, "# rank 0: GR8_DSP_L75_PRE=1 (solo target 3-way split at layer %d/%d; async DSpine context pre-pass)\n", gsplit2, m.nl);
+    }
+    cudaGraphExec_t exec2[NBK][MX + 1] = {}, exec3[NBK][MX + 1] = {};
+    cudaGraphExec_t exec_nocp[NBK][MX + 1] = {}, exec2_nocp[NBK][MX + 1] = {}, exec3_nocp[NBK][MX + 1] = {};   // GR8_CP_R2: non-CP solo graphs for buckets in (R2, R]
 #if G6_MODEL_DS41
     const bool ds_moe_decode_graph = s2mode && ds_moe_decode_topk != ds_moe_main_topk;
     cudaGraphExec_t exec_dec[NBK][MX + 1] = {};
@@ -1349,6 +1455,7 @@ int main(int argc, char** argv)
 #endif
         G6RT_CK(cudaGraphLaunch(exec[k][M], st));
         if (gsplit) G6RT_CK(cudaGraphLaunch(exec2[k][M], st));
+        if (gsplit2) G6RT_CK(cudaGraphLaunch(exec3[k][M], st));
 #if G6_MODEL_DS41
         replayed(&exec[k][M], M);
 #endif
@@ -1375,27 +1482,46 @@ int main(int argc, char** argv)
 #if G6_MODEL_DS41
         ds41_attn_set_gv_rows_max(32);   // the decode / verify steps: the attention + idx wq_b GEMV up to 32 rows (8 again before the draft graphs)
 #endif
+        int solo_max_m = MX;
+#if !G6_MODEL_FLASH && !G6_MODEL_DS41
+        if (s2mode)
+        {
+            // S2 solo_main/solo_draft only ever execute S=1 widths (S>=2 uses NativeDispatch::capture_all graphs).
+            solo_max_m = std::max({plan.chunk, mtp + 1, dfl ? dfl_k + 1 : 0, dsp ? dsp_k + 1 : 0,
+                                   ngram.t ? ngram.kmax + 1 : 0, kstop.kmax + 1});
+            for (int l : spec.levels) solo_max_m = std::max(solo_max_m, l + 1);
+            solo_max_m = std::min(solo_max_m, MX);
+        }
+#endif
         for (int k = 0; k < m.nbk; ++k)
         {
             m.cur = k;
             for (int M : row_counts)
-                if (gsplit)
+                if (M <= solo_max_m)
                 {
-                    capture([&] { launch_step(m, M, 0, st, 0, gsplit, residual_copy); }, &exec[k][M], "split part A ", M);
-                    capture([&] { launch_step(m, M, 0, st, 1, gsplit, residual_copy); }, &exec2[k][M], "split part B ", M);
+                    if (gsplit)
+                    {
+                        capture([&] { launch_step(m, M, 0, st, 0, gsplit, residual_copy, gsplit2); }, &exec[k][M], "split part A ", M);
+                        capture([&] { launch_step(m, M, 0, st, 1, gsplit, residual_copy, gsplit2); }, &exec2[k][M], "split part B ", M);
+                        if (gsplit2) capture([&] { launch_step(m, M, 0, st, 2, gsplit, residual_copy, gsplit2); }, &exec3[k][M], "split part C ", M);
+                    }
+                    else capture([&] { launch_step(m, M, 0, st, -1, 0, residual_copy); }, &exec[k][M], "", M);
                 }
-                else capture([&] { launch_step(m, M, 0, st, -1, 0, residual_copy); }, &exec[k][M], "", M);
 #if defined(G6_CP) && G6_CP
             if (cp_dual_bucket(m, k))
             {
                 m.cp.force_nocp = true;
                 for (int M : row_counts)
+                    if (M <= solo_max_m)
+                    {
                     if (gsplit)
                     {
-                        capture([&] { launch_step(m, M, 0, st, 0, gsplit, residual_copy); }, &exec_nocp[k][M], "nocp split part A ", M);
-                        capture([&] { launch_step(m, M, 0, st, 1, gsplit, residual_copy); }, &exec2_nocp[k][M], "nocp split part B ", M);
+                        capture([&] { launch_step(m, M, 0, st, 0, gsplit, residual_copy, gsplit2); }, &exec_nocp[k][M], "nocp split part A ", M);
+                        capture([&] { launch_step(m, M, 0, st, 1, gsplit, residual_copy, gsplit2); }, &exec2_nocp[k][M], "nocp split part B ", M);
+                        if (gsplit2) capture([&] { launch_step(m, M, 0, st, 2, gsplit, residual_copy, gsplit2); }, &exec3_nocp[k][M], "nocp split part C ", M);
                     }
                     else capture([&] { launch_step(m, M, 0, st, -1, 0, residual_copy); }, &exec_nocp[k][M], "nocp ", M);
+                    }
                 m.cp.force_nocp = false;
             }
 #endif
@@ -1443,7 +1569,7 @@ int main(int argc, char** argv)
         for (int k = 0; mtp && k < D.d.nbk; ++k)
         {
             D.d.cur = m.cur = k;
-            for (int M : draft_rows) capture([&] { launch_draft_step(D, M, 0, false, st); }, &exec_d[k][0][M], "first draft ", M);
+            for (int M : draft_rows) if (M <= solo_max_m) capture([&] { launch_draft_step(D, M, 0, false, st); }, &exec_d[k][0][M], "first draft ", M);
             if (mtp > 1) capture([&] { launch_draft_step(D, 1, 0, true, st); }, &exec_d[k][1][1], "chain draft ", 1);
         }
     }
@@ -1454,6 +1580,38 @@ int main(int argc, char** argv)
         capture([&] { dfl_step(DF, st, false); }, &exec_f[0], "dflash context ", dfl::B);
         capture([&] { dfl_step(DF, st, true); }, &exec_f[1], "dflash draft ", dfl::B);
         if (DF.pf_feat) capture([&] { dfl_fill_step(DF, st); }, &exec_f[2], "dflash fill ", dfl::B);
+    }
+    cudaGraphExec_t exec_s[3] = {};     // --dspine: [0] context only, [1] whole draft step, [2] fill step
+    cudaGraphExec_t exec_sb[2][2] = {}; // GR8_S2_DSP_CONC: [tier: 0=B32, 1=B48][0=ctx, 1=draft]
+    cudaGraphExec_t exec_s_pre = nullptr, exec_s_post[2] = {};
+    cudaStream_t st_dsp_pre = nullptr;
+    cudaEvent_t ev_l75 = nullptr, ev_dsp_pre = nullptr;
+    if (graph && dsp)
+    {
+        capture([&] { dsp_step(DSP, st, false); }, &exec_s[0], "dspine context ", dsp::B);
+        capture([&] { dsp_step(DSP, st, true); }, &exec_s[1], "dspine draft ", dsp::B);
+        if (DSP.pf_feat) capture([&] { dsp_fill_step(DSP, st); }, &exec_s[2], "dspine fill ", DSP.fill_b);
+        if (dsp_conc)
+        {
+            capture([&] { dsp_batch_step(DSP, st, false, 32); }, &exec_sb[0][0], "dspine batch ctx32 ", 32);
+            capture([&] { dsp_batch_step(DSP, st, true, 32); }, &exec_sb[0][1], "dspine batch draft32 ", 32);
+            if (dsp::MB > 32)
+            {
+                capture([&] { dsp_batch_step(DSP, st, false, dsp::MB); }, &exec_sb[1][0], "dspine batch ctx48 ", dsp::MB);
+                capture([&] { dsp_batch_step(DSP, st, true, dsp::MB); }, &exec_sb[1][1], "dspine batch draft48 ", dsp::MB);
+            }
+        }
+        if (gsplit2)
+        {
+            capture([&] { dsp_pre_step(DSP, st); }, &exec_s_pre, "dspine L75-pre ", dsp::B);
+            capture([&] { dsp_post_step(DSP, st, false); }, &exec_s_post[0], "dspine L75-post-ctx ", dsp::B);
+            capture([&] { dsp_post_step(DSP, st, true); }, &exec_s_post[1], "dspine L75-post-draft ", dsp::B);
+            int lo = 0, hi = 0;
+            G6RT_CK(cudaDeviceGetStreamPriorityRange(&lo, &hi));
+            G6RT_CK(cudaStreamCreateWithPriority(&st_dsp_pre, cudaStreamNonBlocking, hi));
+            G6RT_CK(cudaEventCreateWithFlags(&ev_l75, cudaEventDisableTiming));
+            G6RT_CK(cudaEventCreateWithFlags(&ev_dsp_pre, cudaEventDisableTiming));
+        }
     }
     cudaStream_t st_par[2] = {};        // GR8_DRAFT_PAR: the drafter's streams, [0] context only, [1] drafting
     if (draft_par)
@@ -1498,10 +1656,11 @@ int main(int argc, char** argv)
         g6s2::BootstrapConfig bc;
         auto& sc = bc.scheduler;
         sc.epoch = s2epoch; sc.pool_rows = cap / 64 * 64;
-        sc.max_rows = std::min(MX, std::max({s2sess * (shared_depth + 1), plan.chunk, dfl ? dfl_k + 1 : 0}));   // a round of every session, a prompt chunk, a DFlash2 round
+        sc.max_rows = std::min(MX, std::max({s2sess * (shared_depth + 1), plan.chunk, dfl ? dfl_k + 1 : 0, dsp ? dsp_k + 1 : 0, dsp_conc ? dsp_conc_max_rows : 0}));   // a round of every session, a prompt chunk, a DFlash2/DSpine round
         sc.max_sessions = s2sess; sc.mtp = mtp; sc.prefill_rows = MP; sc.two_lanes = two;
         if (shared_waterfill && ngram.t) sc.guard_tokens = 2 * shared_depth;
         if (dfl) sc.guard_tokens = 2 * dfl::K;     // a DFlash2 verify writes up to 7 rows past the last token
+        if (dsp) sc.guard_tokens = std::max<uint32_t>(sc.guard_tokens, (uint32_t)(2 * dsp_k));  // DSpine B=16 verify writes up to dsp_k rows past the last token
         // the prefill/decode interleave, as the GLM block reads it: while sessions decode, prefill quanta of at most
         // GR8_S2_DECODE_PF rows on one lane and GR8_S2_DECODE_ROUNDS decode rounds per quantum (scheduler.h Config).
         // Unset, a long prompt runs its quanta with one decode round between them, so the other sessions wait it out
@@ -2459,11 +2618,13 @@ int main(int argc, char** argv)
         // one step bounds: a round (every session's mtp + 1 rows), a prompt chunk (sessions.h: chunk <= max_rows) and a
         // DFlash2 verify (dfl_k + 1 rows)
         sc.max_rows = std::min<uint32_t>(MX, std::max<uint32_t>({(uint32_t)s2sess * (uint32_t)(shared_depth + 1), (uint32_t)plan.chunk,
-                                                                  dfl ? (uint32_t)(dfl_k + 1) : 0u}));
+                                                                  dfl ? (uint32_t)(dfl_k + 1) : 0u, dsp ? (uint32_t)(dsp_k + 1) : 0u,
+                                                                  dsp_conc ? (uint32_t)dsp_conc_max_rows : 0u}));
         sc.max_sessions = (uint32_t)s2sess;
         sc.mtp = (uint32_t)mtp;
         if (shared_waterfill && ngram.t) sc.guard_tokens = 2 * shared_depth;
         if (dfl) sc.guard_tokens = 2 * dfl::K;     // a DFlash2 verify writes up to 7 rows past the last token, as the offline loop's cap rule
+        if (dsp) sc.guard_tokens = std::max<uint32_t>(sc.guard_tokens, (uint32_t)(2 * dsp_k));  // DSpine B=16 verify + first-form draft headroom
         sc.prefill_rows = (uint32_t)MP;
         sc.two_lanes = two;
         // GR8_S2_DECODE_PF=<rows>: while a session decodes, prefill quanta of at most this many rows (scheduler.h
@@ -2738,10 +2899,24 @@ int main(int argc, char** argv)
         static_assert(s2::DFL_WIN == dfl::WIN && s2::DFL_RING == dfl::RING, "s2_batch.h DFL_WIN / DFL_RING follow dfl::WIN / RING");
         int dfl_owner = -1;
         int dfl_from = 0;                // the first window position the owner's prefill taps (GR8_DFL_REUSE: past a hit's rows)
+        __half* dfl_dec_ring = nullptr;  // DSPINE_LAZY_DFL=1: 512-row GPU tap ring (~31.5 MB) for lazy DFlash2 catch-up
+        int dfl_ring_slot = -1, dfl_ring_lo = 0, dfl_ring_hi = 0;
+        __half* mtp_x_ring = nullptr;
+        bool dsp_replay_armed = false;
         uint64_t dfl_req = UINT64_MAX;
         std::array<uint32_t, g6s2::MAX_SESSIONS> slot_prompt{};
         std::array<bool, g6s2::MAX_SESSIONS> slot_whole{};   // GR8_DFL_REUSE: a hit holds every prompt row but the last (no prefill)
         u64 s2_dstep = 0;                // the drafter fabric's steps
+        bool dsp_pre_live = false;       // GR8_DSP_L75_PRE: async exec_s_pre in flight for just-run solo MAIN step
+        bool dsp_step_enqueued = true;   // whether current h.dsp step enqueued on fabf
+        auto dsp_pre_drain = [&]() {
+            if (!dsp_pre_live) return;
+            G6RT_CK(cudaEventSynchronize(ev_dsp_pre));
+            if (*fabf.dev().error) fprintf(stderr, "# rank %d: S2 DSpine L75-pre fabric error word %08x\n", R, *fabf.dev().error);
+            g6s2::require(!*fabf.dev().error, "S2 DSpine L75-pre fabric error");
+            g6s2::require(fabf.wait_proxy_idle(), "S2 DSpine L75-pre proxy drain error");
+            dsp_pre_live = false;
+        };
         cudaStream_t dfl_par_st = st;    // GR8_DRAFT_PAR: the stream of the drafter step in flight
         const bool dfl_tl = R == 0 && knob::s2_roundlog();
         std::chrono::steady_clock::time_point dfl_t0;
@@ -2755,6 +2930,30 @@ int main(int argc, char** argv)
                 qs_enqueue(si.step, si.M);
             },
             [&](int k, int M, bool use_cp) {
+                if (gsplit2)
+                {
+                    dsp_pre_drain();
+                    const bool nocp = !use_cp && cp_dual_bucket(m, k);
+                    cudaGraphExec_t g1 = nocp ? exec_nocp[k][M] : exec[k][M];
+                    cudaGraphExec_t g2 = nocp ? exec2_nocp[k][M] : exec2[k][M];
+                    cudaGraphExec_t g3 = nocp ? exec3_nocp[k][M] : exec3[k][M];
+                    g6s2::require(k >= 0 && k < m.nbk && M >= 1 && M <= MX && g1 && g2 && g3, "S=1 L75-split target graph not captured");
+                    G6RT_CK(cudaGraphLaunch(g1, st));
+                    G6RT_CK(cudaGraphLaunch(g2, st));
+                    G6RT_CK(cudaEventRecord(ev_l75, st));
+                    if (M <= dsp::B)
+                    {
+                        const u64 ps = ++s2_dstep;
+                        *in_s_pre = ps;
+                        dsp_enqueue(fabf, ps, {(uint32_t)dsp_payload(DSP, 0)});
+                        G6RT_CK(cudaStreamWaitEvent(st_dsp_pre, ev_l75, 0));
+                        G6RT_CK(cudaGraphLaunch(exec_s_pre, st_dsp_pre));
+                        G6RT_CK(cudaEventRecord(ev_dsp_pre, st_dsp_pre));
+                        dsp_pre_live = true;
+                    }
+                    G6RT_CK(cudaGraphLaunch(g3, st));
+                    return;
+                }
                 if (!use_cp && cp_dual_bucket(m, k))
                 {
                     g6s2::require(k >= 0 && k < m.nbk && M >= 1 && M <= MX && exec_nocp[k][M] && (!gsplit || exec2_nocp[k][M]),
@@ -2797,13 +2996,16 @@ int main(int argc, char** argv)
                             (unsigned long long)sl.req.id, sl.req.prompt_tokens, ctx, on ? "OWN=4 pair-owner" : "OWN=2", pf_qp_min(), P.qp_ctx,
                             (unsigned)sl.prefilled, (long long)g6s2::s2_wall_ms());
                 }
-                if (dfl && DF.pf_feat && sl.req.id != dfl_req)   // a request's first prefill quantum: as the offline loop per sequence
+                if ((dfl || dsp) && (dfl ? DF.pf_feat : DSP.pf_feat) && sl.req.id != dfl_req)   // a request's first prefill quantum
                 {
                     dfl_req = sl.req.id;
-                    DF.pf_hi = (int)sl.req.prompt_tokens - 1; DF.pf_lo = std::max(0, DF.pf_hi - dfl::WIN);
-                    if (DF.pf_hi > DF.pf_lo) G6RT_CK(cudaMemsetAsync(DF.pf_feat, 0, (size_t)(DF.pf_hi - DF.pf_lo) * dfl::NT * HID * 2, st));
-                    dfl_owner = (int)sl.prefilled <= DF.pf_lo || dfl_reuse ? (int)sl.key.slot : -1;
-                    dfl_from = std::max(DF.pf_lo, (int)sl.prefilled);
+                    const int pf_hi = (int)sl.req.prompt_tokens - 1, pf_lo = std::max(0, pf_hi - dfl::WIN);
+                    if (dfl) { DF.pf_hi = pf_hi; DF.pf_lo = pf_lo; }
+                    if (dsp) { DSP.pf_hi = pf_hi; DSP.pf_lo = pf_lo; }
+                    __half* pf_buf = dfl ? DF.pf_feat : DSP.pf_feat;
+                    if (pf_hi > pf_lo) G6RT_CK(cudaMemsetAsync(pf_buf, 0, (size_t)(pf_hi - pf_lo) * dfl::NT * HID * 2, st));
+                    dfl_owner = (int)sl.prefilled <= pf_lo || dfl_reuse ? (int)sl.key.slot : -1;
+                    dfl_from = std::max(pf_lo, (int)sl.prefilled);
                 }
             },
             [&]() { m.s2_pf_table = D.d.s2_pf_table = false; },
@@ -2937,9 +3139,9 @@ int main(int argc, char** argv)
             // GLM's module (ModuleOps) and pool policy (PoolOps): their hooks as members over references to the locals they
             // use. The locals outlive them and the service
 #define GLM_CAPTURES(X) X(R) X(m) X(D) X(DF) X(st) X(st_par) X(exec_f) X(fabf) X(in_f) X(out_f) X(plan) X(dfl_reuse) \
-    X(rtt) X(pool) X(kvt) X(kv_drained) X(kv_drain) X(bind_delay_rank) X(bind_delay_ms) X(dfl_owner) X(dfl_from) \
+    X(rtt) X(pool) X(kvt) X(kv_drained) X(kv_drain) X(bind_delay_rank) X(bind_delay_ms) X(dfl_owner) X(dfl_from) X(dfl_dec_ring) X(dfl_ring_slot) X(dfl_ring_lo) X(dfl_ring_hi) \
     X(slot_prompt) X(slot_whole) X(s2_dstep) X(dfl_par_st) X(dfl_tl) X(dfl_t0) X(rt_told) X(rt_log) X(rt_layers) \
-    X(rt_gen) X(nd) X(place) X(kv_chunk_pages) X(s2dir)
+    X(rt_gen) X(nd) X(place) X(kv_chunk_pages) X(s2dir) X(dsp) X(DSP) X(dsp_replay_armed) X(dsp_pre_drain)
             GLM_CAPTURES(G6S2_CAPTURE_TYPE)
             uint32_t big = 0;   // GR8_CP_R2_BIG, with GR8_CP_R2
 #define GLM_POOL_ONLY(X) X(cap) X(rt_runs) X(cp_R2) X(big)
@@ -3280,13 +3482,84 @@ int main(int argc, char** argv)
                                 (unsigned long long)r.segs, (unsigned long long)r.slots, (long long)g6s2::s2_wall_ms());
                 }
                 int on_bucket(bool draft, int ctx) { return nd.on_bucket(draft, ctx); }
-                void on_mode(int old, int next) { nd.on_mode(old, next); }
-                std::vector<int> on_launch(const g6s2::Launch& l) { return nd.on_launch(l); }
-                void on_prefill(const g6s2::Slot& s, const g6s2::Payload& p, uint32_t first, uint32_t rows) { nd.on_prefill(s, p, first, rows); }
+                void on_mode(int old, int next) { dsp_pre_drain(); nd.on_mode(old, next); }
+                std::vector<int> on_launch(const g6s2::Launch& l) {
+                    if (l.step.kind == s2::Step::MAIN) dsp_pre_drain();
+                    if (dsp && l.step.kind == s2::Step::MAIN && l.step.M() > 1)
+                    {
+                        uint64_t h = 14695981039346656037ull;
+                        auto mix = [&](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
+                        mix((uint64_t)l.step.M());
+                        for (const auto& r : l.step.r) { mix((uint64_t)(uint32_t)r.tok); mix((uint64_t)(uint32_t)r.pos); }
+                        g6s2::require(dsp_agree_check(DSP, fabf, ++s2_dstep, h, st),
+                                      "S2 DSpine cross-rank draft/K agreement check failed before target verify");
+                    }
+                    auto out = nd.on_launch(l);
+                    if (dsp_replay_armed && l.step.kind == s2::Step::DRAFT && D.d.s2 && D.d.s2->replay_on)
+                    {
+                        G6RT_CK(cudaMemsetAsync(D.d.s2->replay_on, 0, sizeof(int), st));
+                        dsp_replay_armed = false;
+                    }
+                    return out;
+                }
+                void on_prefill(const g6s2::Slot& s, const g6s2::Payload& p, uint32_t first, uint32_t rows) { dsp_pre_drain(); nd.on_prefill(s, p, first, rows); }
                 g6rt::LpRow on_logprob(int row, bool target, int k) { return nd.on_logprob(row, target, k); }
                 float on_draft_lp(int row) { return nd.on_draft_lp(row); }
                 bool on_dfl_ok(int q) { return dfl_owner == q || slot_prompt[q] == 1 || slot_whole[q]; }
-                int on_dfl_start(int q) {    // the offline loop's fill steps: Dfl::pf_feat -> the ring
+                int on_dfl_start(int q) {    // the offline loop's fill steps: Dfl::pf_feat -> the ring (or lazy mid-decode catch-up)
+                    dsp_pre_drain();
+                    if (dfl_dec_ring && dfl_ring_slot == q && dfl_ring_hi > dfl_ring_lo)
+                    {
+                        const auto t0 = std::chrono::steady_clock::now();
+                        const size_t row_bytes = (size_t)dfl::NT * HID * sizeof(__half);
+                        int wake_lo = dfl_ring_lo;
+                        if (dfl_owner == q && DF.pf_hi > DF.pf_lo && dfl_ring_lo <= DF.pf_hi)
+                        {
+                            const int dec_len = dfl_ring_hi - DF.pf_hi;
+                            const int pf_budget = std::max(0, 512 - dec_len);
+                            const int pf_start = std::max(dfl_from, DF.pf_hi - pf_budget);
+                            if (pf_start < DF.pf_hi)
+                            {
+                                wake_lo = pf_start;
+                                for (int c0 = pf_start; c0 < DF.pf_hi; c0 += dfl::B)
+                                {
+                                    DflIn di;
+                                    memset(&di, 0, sizeof di);
+                                    di.step = ++s2_dstep;
+                                    di.ctx_rows = std::min(dfl::B, DF.pf_hi - c0); di.ctx_pos0 = c0; di.q0 = c0 + di.ctx_rows; di.lo = DF.pf_lo;
+                                    *in_f = di;
+                                    dfl_enqueue(fabf, di.step, dfl_fill_sizes(), true);
+                                    G6RT_CK(cudaGraphLaunch(exec_f[2], st));
+                                    G6RT_CK(cudaStreamSynchronize(st));
+                                    g6s2::require(!*fabf.dev().error, "S2 DFlash2 fabric error (lazy prompt context)");
+                                    g6s2::require(fabf.wait_proxy_idle(), "S2 DFlash2 proxy drain error (lazy prompt context)");
+                                }
+                            }
+                        }
+                        for (int c0 = dfl_ring_lo; c0 < dfl_ring_hi; c0 += dfl::B)
+                        {
+                            const int cnt = std::min(dfl::B, dfl_ring_hi - c0);
+                            const int p0 = c0 & 511;
+                            const int first = std::min(cnt, 512 - p0);
+                            G6RT_CK(cudaMemcpyAsync(DF.feat, dfl_dec_ring + (size_t)p0 * dfl::NT * HID, (size_t)first * row_bytes, cudaMemcpyDeviceToDevice, st));
+                            if (first < cnt)
+                                G6RT_CK(cudaMemcpyAsync(DF.feat + (size_t)first * dfl::NT * HID, dfl_dec_ring, (size_t)(cnt - first) * row_bytes, cudaMemcpyDeviceToDevice, st));
+                            DflIn di;
+                            memset(&di, 0, sizeof di);
+                            di.step = ++s2_dstep;
+                            di.ctx_rows = cnt; di.ctx_pos0 = c0; di.q0 = c0 + cnt; di.lo = wake_lo; di.query = 0;
+                            *in_f = di;
+                            dfl_enqueue(fabf, di.step, dfl_sizes(DF, false), false);
+                            G6RT_CK(cudaGraphLaunch(exec_f[0], st));
+                            G6RT_CK(cudaStreamSynchronize(st));
+                            g6s2::require(!*fabf.dev().error, "S2 DFlash2 fabric error (lazy decode replay)");
+                            g6s2::require(fabf.wait_proxy_idle(), "S2 DFlash2 proxy drain error (lazy decode replay)");
+                        }
+                        g6s2::s2_tl().cut();
+                        if (R == 0) fprintf(stderr, "# s2 dflash lazy-wake slot %d replay %d..%d: %.1f ms\n", q, wake_lo, dfl_ring_hi - 1,
+                                            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+                        return wake_lo;
+                    }
                     if (dfl_owner != q || DF.pf_hi <= DF.pf_lo) return (int)slot_prompt[q] - 1;
                     const auto t0 = std::chrono::steady_clock::now();
                     for (int c0 = dfl_from; c0 < DF.pf_hi; c0 += dfl::B)
@@ -3300,6 +3573,7 @@ int main(int argc, char** argv)
                         G6RT_CK(cudaGraphLaunch(exec_f[2], st));
                         G6RT_CK(cudaStreamSynchronize(st));
                         g6s2::require(!*fabf.dev().error, "S2 DFlash2 fabric error (prompt context)");
+                        if (dsp) g6s2::require(fabf.wait_proxy_idle(), "S2 DFlash2 proxy drain error (prompt context)");
                     }
                     g6s2::s2_tl().cut();
                     if (R == 0) fprintf(stderr, "# s2 dflash slot %d prompt context %d..%d: %.1f ms\n", q, dfl_from, DF.pf_hi - 1,
@@ -3314,17 +3588,36 @@ int main(int argc, char** argv)
                     g6s2::S2Timeline& tl = g6s2::s2_tl();
                     if (r.phase != 2)
                     {
+                        dsp_pre_drain();
                         if (r.phase) tl.par_enter(); else tl.enter();
+                        int f_row0 = 0, rem_rows = r.rows, cur_pos0 = r.pos0;
+                        while (rem_rows > dfl::B)
+                        {
+                            DflIn c0;
+                            memset(&c0, 0, sizeof c0);
+                            c0.step = ++s2_dstep;
+                            c0.ctx_rows = dfl::B; c0.ctx_pos0 = cur_pos0; c0.q0 = cur_pos0 + dfl::B; c0.lo = r.lo;
+                            c0.tok0 = r.tok0; c0.query = 0; c0.feat_row0 = f_row0;
+                            *in_f = c0;
+                            dfl_enqueue(fabf, c0.step, dfl_sizes(DF, false), false);
+                            G6RT_CK(cudaGraphLaunch(exec_f[0], st));
+                            G6RT_CK(cudaStreamSynchronize(st));
+                            g6s2::require(!*fabf.dev().error, "S2 DFlash2 fabric error (tandem chunk)");
+                            g6s2::require(fabf.wait_proxy_idle(), "S2 DFlash2 proxy drain error (tandem chunk)");
+                            f_row0 += dfl::B; cur_pos0 += dfl::B; rem_rows -= dfl::B;
+                        }
                         DflIn di;
                         memset(&di, 0, sizeof di);
                         di.step = ++s2_dstep;
-                        di.ctx_rows = r.rows; di.ctx_pos0 = r.pos0; di.q0 = r.pos0 + r.rows; di.lo = r.lo; di.tok0 = r.tok0; di.query = r.query;
+                        di.ctx_rows = rem_rows; di.ctx_pos0 = cur_pos0; di.q0 = cur_pos0 + rem_rows; di.lo = r.lo;
+                        di.tok0 = r.tok0; di.query = r.query; di.feat_row0 = f_row0;
                         const float dtemp = plan.rs ? 0.f : smp.inv_temp;   // rejection sampling: greedy drafts, as dflash_sequence
                         for (int i = 0; i < dfl::B; ++i) di.srow[i] = glue::SampleRow{dtemp, smp.seed, 0u, di.q0 + i, 0, smp.top_p};
                         *in_f = di;
                         dfl_enqueue(fabf, di.step, dfl_sizes(DF, di.query), false);
                         ds = r.phase ? st_par[di.query ? 1 : 0] : st;
-                        if (dfl_tl) dfl_t0 = std::chrono::steady_clock::now();
+                        static const bool dsp_dfl_tlog0 = knob::dsp_timelog();
+                        if (dfl_tl || (dsp_dfl_tlog0 && R == 0)) dfl_t0 = std::chrono::steady_clock::now();
                         if (r.phase) tl.par_pre(ds); else tl.pre(ds);
                         G6RT_CK(cudaGraphLaunch(exec_f[di.query ? 1 : 0], ds));
                         if (r.phase) tl.par_post(ds); else tl.post(ds);
@@ -3334,10 +3627,13 @@ int main(int argc, char** argv)
                     G6RT_CK(cudaStreamSynchronize(ds));
                     if (r.phase) tl.par_done(r.query ? g6s2::S2Timeline::DQUERY_PAR : g6s2::S2Timeline::DCTX_PAR, r.rows);
                     else tl.done(r.query ? g6s2::S2Timeline::DQUERY : g6s2::S2Timeline::DCTX, r.rows, R);
-                    if (dfl_tl)   // GR8_S2_ROUNDLOG: the drafter step's launch to its wait (GR8_DRAFT_PAR: the first form and chain within)
-                        fprintf(stderr, "# s2_dfl step %llu query %d par %d ms %.3f\n", (unsigned long long)s2_dstep, (int)r.query, r.phase ? 1 : 0,
+                    static const bool dsp_dfl_tlog1 = knob::dsp_timelog();
+                    if (dfl_tl || (dsp_dfl_tlog1 && R == 0))   // GR8_S2_ROUNDLOG / DSPINE_TIMELOG
+                        fprintf(stderr, "# s2_dfl step %llu query %d rows %d par %d ms %.3f\n", (unsigned long long)s2_dstep, (int)r.query, r.rows, r.phase ? 1 : 0,
                                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - dfl_t0).count());
+                    if (*fabf.dev().error) fprintf(stderr, "# rank %d: S2 DFlash2 fabric error word %08x step %llu query %d rows %d\n", R, *fabf.dev().error, (unsigned long long)s2_dstep, (int)r.query, r.rows);
                     g6s2::require(!*fabf.dev().error, "S2 DFlash2 fabric error");
+                    if (dsp) g6s2::require(fabf.wait_proxy_idle(), "S2 DFlash2 proxy drain error");
                     s2::DflDrafts o;
                     for (int i = 0; i < dfl::B; ++i) { o.tok[i] = out_f->tok[i]; o.lp[i] = out_f->lp[i]; }
                     return o;
@@ -3440,6 +3736,8 @@ int main(int argc, char** argv)
             o.draft_lp = g6s2::mod::draft_lp<G, &G::on_draft_lp>;
             nd.grammar(o);
             if (shared_waterfill) { h.ngram = ngram; h.kstop = kstop; }
+            if (dfl || dsp)
+            {
             if (dfl)
             {
                 h.dfl_kv = dfl_k; h.dfl_spec = spec;
@@ -3519,6 +3817,301 @@ int main(int argc, char** argv)
                 o.dfl_start = g6s2::mod::dfl_start<G, &G::on_dfl_start>;
                 o.dfl = g6s2::mod::dfl<G, &G::on_dfl>;
             }
+            if (dsp)
+            {
+                s2::DspCfg dc{};
+                dc.on = true;
+                dc.kv = dsp_k;
+                dc.adaptive = !knob::dsp_det_debug();
+                dc.start_cand = dsp_start;
+                dc.fast_cal = knob::dsp_fast_cal();
+                dc.cont_p = knob::dsp_cont_p();
+                dc.promote_warm = (int)knob::dsp_promote_warm();
+                dc.bucket_decay = knob::dsp_bucket_decay();
+                dc.det_debug = knob::dsp_det_debug();
+                dc.mtp_handoff = knob::dsp_mtp_handoff();
+                dc.pld = (int)knob::dsp_pld();
+                dc.mtp_probe = (int)knob::dsp_mtp_probe();
+                dc.pld_min_ctx = (int)knob::dsp_pld_min_ctx();
+                dc.fix_dfl_sync = (int)knob::dsp_fix_dfl_sync();
+                dc.dsel_ctx = knob::dsp_dsel_ctx();
+                dc.pld_val = (int)knob::dsp_pld_val();
+                dc.fc_dec = knob::dsp_fc_dec();
+                dc.fc_prior = knob::dsp_fc_prior();
+                dc.conc_max = dsp_conc_max;
+                dc.conc_mb = dsp_conc ? std::min<int>(dsp::MB, dsp_conc_max_rows) : 0;
+                dc.conc_slope = knob::s2_dsp_conc_slope();
+                dc.conc_v16 = knob::s2_dsp_conc_v16();
+                dc.conc_dms = knob::s2_dsp_conc_dms();
+                dc.conc_m48_min_s = (int)knob::s2_dsp_conc_m48_min_s();
+                dc.direct_lp = knob::dsp_direct_lp();
+                dc.pos_slope = knob::dsp_pos_slope();
+                // Inherit calibrated verify cost table for rows 1..8 from DSel table (rows 9..16 continue slope)
+                const double* vt = (dfl && dsel_model) ? h.dsel.tab.v : h.dfl_spec.table;
+                if (vt[1] > 0.0 && vt[8] > 0.0)
+                {
+                    for (int r = 1; r <= 8; ++r) dc.table[r] = vt[r];
+                    const double slope = (vt[8] - vt[6]) * 0.5;
+                    for (int r = 9; r <= 16; ++r) dc.table[r] = vt[8] + slope * (r - 8);
+                }
+                else
+                {
+                    static const double def_v[17] = {0.0, 43.0, 52.4, 60.4, 68.4, 76.1, 83.7, 91.1, 97.4, 103.7, 110.0, 116.3, 122.6, 128.9, 135.2, 141.5, 147.8};
+                    for (int r = 1; r <= 16; ++r) dc.table[r] = def_v[r];
+                }
+                for (int r = 1; r <= 16; ++r) dc.table_long[r] = dc.table[r];
+                dc.draft_round = (dfl && dsel_model && h.dsel.tab.d > 0.0) ? (h.dsel.tab.d + 1.5) : 9.5;
+                if (const auto& dm = knob::dsp_draft_ms(); dm) dc.draft_round = *dm;
+                if (const auto& tb = knob::dsp_table(); tb)
+                {
+                    if (tb->size() != 16 || std::any_of(tb->begin(), tb->end(), [](double x) { return !(x > 0.0) || !std::isfinite(x); }))
+                        die("GR8_DSP_TABLE: want exactly 16 comma-separated finite positive verify times in ms");
+                    for (int r = 1; r <= 16; ++r) dc.table[r] = dc.table_long[r] = (*tb)[r - 1];
+                }
+                if (const auto& tbl = knob::dsp_table_long(); tbl)
+                {
+                    if (tbl->size() != 16 || std::any_of(tbl->begin(), tbl->end(), [](double x) { return !(x > 0.0) || !std::isfinite(x); }))
+                        die("GR8_DSP_TABLE_LONG: want exactly 16 comma-separated finite positive verify times in ms");
+                    for (int r = 1; r <= 16; ++r) dc.table_long[r] = (*tbl)[r - 1];
+                }
+                dc.lazy_dfl = dfl && knob::dsp_lazy_dfl() && !dc.det_debug;
+                if (dc.lazy_dfl && !dfl_dec_ring)
+                {
+                    dfl_dec_ring = dmalloc<__half>((size_t)512 * dfl::NT * HID);
+                    if (R == 0) fprintf(stderr, "# s2 dspine lazy DFlash2 enabled (512-row tap ring: %.1f MiB)\n",
+                                        512.0 * dfl::NT * HID * 2.0 / (1024.0 * 1024.0));
+                }
+                dc.lazy_mtp = (mtp > 0) && knob::dsp_lazy_mtp() && !dc.det_debug;
+                if (dc.lazy_mtp && !mtp_x_ring)
+                {
+                    mtp_x_ring = dmalloc<__half>((size_t)1024 * HID);
+                    if (D.d.s2 && !D.d.s2->replay_x)
+                    {
+                        D.d.s2->replay_x = dmalloc<__half>((size_t)dsp::B * HID);
+                        D.d.s2->replay_on = dmalloc<int>(1);
+                        G6RT_CK(cudaMemsetAsync(D.d.s2->replay_on, 0, sizeof(int), st));
+                    }
+                    if (R == 0) fprintf(stderr, "# s2 dspine lazy MTP enabled (1024-row dedicated replay ring: %.1f MiB; zero m.x writes)\n",
+                                        1024.0 * HID * 2.0 / (1024.0 * 1024.0));
+                }
+                dc.probe_extra = (dfl && dsel_model) ? h.dsel.tab.p : 0.0;
+                dc.age_r = (dfl && dsel_model) ? h.dsel.tab.r : 0.0;
+                if (dfl && !h.dsel.on && !dc.det_debug)
+                {
+                    h.dsel.on = true;
+                    if (R == 0) fprintf(stderr, "# s2 dspine tandem: enabling DSel3 arbitration between MTP, DFlash2, and DSpine\n");
+                }
+                h.dsp_cfg = dc;
+                h.dsp_ok = [&](int q) { return dsp_conc || dfl_owner == q || slot_prompt[q] == 1 || slot_whole[q]; };
+                h.dsp_start = [&](int q) -> int {
+                    dsp_pre_drain();
+                    dfl_ring_slot = -1; dfl_ring_lo = 0; dfl_ring_hi = 0;
+                    if (dfl_owner != q || DSP.pf_hi <= DSP.pf_lo) return (int)slot_prompt[q] - 1;
+                    const auto t0 = std::chrono::steady_clock::now();
+                    for (int c0 = dfl_from; c0 < DSP.pf_hi; c0 += DSP.fill_b)
+                    {
+                        DspIn di;
+                        memset(&di, 0, sizeof di);
+                        di.step = ++s2_dstep;
+                        di.ctx_rows = std::min(DSP.fill_b, DSP.pf_hi - c0); di.ctx_pos0 = c0; di.q0 = c0 + di.ctx_rows; di.lo = DSP.pf_lo; di.ring = dsp_conc ? q : 0;
+                        *in_s = di;
+                        dsp_enqueue(fabf, di.step, dsp_fill_sizes(DSP.fill_b));
+                        G6RT_CK(cudaGraphLaunch(exec_s[2], st));
+                        G6RT_CK(cudaStreamSynchronize(st));
+                        g6s2::require(!*fabf.dev().error, "S2 DSpine fabric error (prompt context)");
+                        g6s2::require(fabf.wait_proxy_idle(), "S2 DSpine proxy drain error (prompt context)");
+                    }
+                    g6s2::s2_tl().cut();
+                    if (R == 0) fprintf(stderr, "# s2 dspine slot %d prompt context %d..%d: %.1f ms\n", q, dfl_from, DSP.pf_hi - 1,
+                                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+                    return dfl_from;
+                };
+                h.dsp = [&](const s2::DflReq& r, const g6s2::Sampling& smp) -> s2::DspDrafts {
+                    cudaStream_t& ds = dfl_par_st;
+                    static const bool dsp_tlog0 = knob::dsp_timelog();
+                    if (r.phase == 3 || r.phase == 4)
+                    {
+                        if (mtp_x_ring && r.rows > 0)
+                        {
+                            const size_t row_bytes = (size_t)HID * sizeof(__half);
+                            const int p0 = r.pos0 & 1023;
+                            const int first = std::min(r.rows, 1024 - p0);
+                            if (r.phase == 3)
+                            {
+                                // E8: copy into dedicated D.d.s2->replay_x buffer; NEVER overwrite target m.x!
+                                g6s2::require(D.d.s2 && D.d.s2->replay_x && D.d.s2->replay_on && r.rows <= dsp::B,
+                                              "S2 DSpine lazy MTP replay buffer uninitialized or overflow");
+                                G6RT_CK(cudaMemcpyAsync(D.d.s2->replay_x, mtp_x_ring + (size_t)p0 * HID, (size_t)first * row_bytes, cudaMemcpyDeviceToDevice, st));
+                                if (first < r.rows)
+                                    G6RT_CK(cudaMemcpyAsync(D.d.s2->replay_x + (size_t)first * HID, mtp_x_ring, (size_t)(r.rows - first) * row_bytes, cudaMemcpyDeviceToDevice, st));
+                                static const int one = 1;
+                                G6RT_CK(cudaMemcpyAsync(D.d.s2->replay_on, &one, sizeof(int), cudaMemcpyHostToDevice, st));
+                                dsp_replay_armed = true;
+                            }
+                            else
+                            {
+                                G6RT_CK(cudaMemcpyAsync(mtp_x_ring + (size_t)p0 * HID, m.x, (size_t)first * row_bytes, cudaMemcpyDeviceToDevice, st));
+                                if (first < r.rows)
+                                    G6RT_CK(cudaMemcpyAsync(mtp_x_ring, m.x + (size_t)first * HID, (size_t)(r.rows - first) * row_bytes, cudaMemcpyDeviceToDevice, st));
+                            }
+                        }
+                        return s2::DspDrafts{};
+                    }
+                    if (r.phase != 2)
+                    {
+                        const bool use_pre = gsplit2 && dsp_pre_live;
+                        DspIn di;
+                        memset(&di, 0, sizeof di);
+                        di.ctx_rows = r.rows; di.ctx_pos0 = r.pos0; di.q0 = r.pos0 + r.rows; di.lo = r.lo; di.tok0 = r.tok0; di.query = r.query; di.ring = dsp_conc ? r.sess : 0;
+                        const float dtemp = plan.rs ? 0.f : smp.inv_temp;
+                        for (int i = 0; i < dsp::B; ++i) di.srow[i] = glue::SampleRow{dtemp, smp.seed, 0u, di.q0 + i, 0, smp.top_p};
+                        ds = r.phase ? st_par[di.query ? 1 : 0] : st;
+                        if (dfl_tl || (dsp_tlog0 && R == 0)) dfl_t0 = std::chrono::steady_clock::now();
+                        if (use_pre)
+                        {
+                            G6RT_CK(cudaStreamWaitEvent(ds, ev_dsp_pre, 0));
+                            g6s2::require(!*fabf.dev().error, "S2 DSpine L75-pre fabric error");
+                            g6s2::require(fabf.wait_proxy_idle(), "S2 DSpine L75-pre proxy drain error");
+                            dsp_pre_live = false;
+                            if (di.query)
+                            {
+                                di.step = ++s2_dstep;
+                                *in_s = di;
+                                dsp_enqueue_skip0(fabf, di.step, dsp_sizes(DSP, true));
+                                dsp_step_enqueued = true;
+                            }
+                            else
+                            {
+                                di.step = s2_dstep;
+                                *in_s = di;
+                                dsp_step_enqueued = false;
+                            }
+                        }
+                        else
+                        {
+                            di.step = ++s2_dstep;
+                            *in_s = di;
+                            dsp_enqueue(fabf, di.step, dsp_sizes(DSP, di.query));
+                            dsp_step_enqueued = true;
+                        }
+                        if (dfl_dec_ring && r.rows > 0)
+                        {
+                            if (r.sess != dfl_ring_slot || r.pos0 != dfl_ring_hi)
+                            {
+                                dfl_ring_slot = r.sess;
+                                dfl_ring_lo = r.pos0;
+                                dfl_ring_hi = r.pos0;
+                            }
+                            const size_t row_bytes = (size_t)dfl::NT * HID * sizeof(__half);
+                            const int p0 = r.pos0 & 511;
+                            const int first = std::min(r.rows, 512 - p0);
+                            G6RT_CK(cudaMemcpyAsync(dfl_dec_ring + (size_t)p0 * dfl::NT * HID, DF.feat, (size_t)first * row_bytes, cudaMemcpyDeviceToDevice, ds));
+                            if (first < r.rows)
+                                G6RT_CK(cudaMemcpyAsync(dfl_dec_ring, DF.feat + (size_t)first * dfl::NT * HID, (size_t)(r.rows - first) * row_bytes, cudaMemcpyDeviceToDevice, ds));
+                            dfl_ring_hi = r.pos0 + r.rows;
+                            dfl_ring_lo = std::max(dfl_ring_lo, dfl_ring_hi - 512);
+                        }
+                        if (mtp_x_ring && r.rows > 0)
+                        {
+                            const size_t row_bytes = (size_t)HID * sizeof(__half);
+                            const int p0 = r.pos0 & 1023;
+                            const int first = std::min(r.rows, 1024 - p0);
+                            G6RT_CK(cudaMemcpyAsync(mtp_x_ring + (size_t)p0 * HID, m.x, (size_t)first * row_bytes, cudaMemcpyDeviceToDevice, ds));
+                            if (first < r.rows)
+                                G6RT_CK(cudaMemcpyAsync(mtp_x_ring, m.x + (size_t)first * HID, (size_t)(r.rows - first) * row_bytes, cudaMemcpyDeviceToDevice, ds));
+                        }
+                        G6RT_CK(cudaGraphLaunch(use_pre ? exec_s_post[di.query ? 1 : 0] : exec_s[di.query ? 1 : 0], ds));
+                        if (r.phase == 1) return s2::DspDrafts{};
+                    }
+                    G6RT_CK(cudaStreamSynchronize(ds));
+                    if (dfl_tl || (dsp_tlog0 && R == 0))
+                        fprintf(stderr, "# s2_dsp step %llu query %d rows %d par %d ms %.3f\n", (unsigned long long)s2_dstep, (int)r.query, r.rows, r.phase ? 1 : 0,
+                                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - dfl_t0).count());
+                    if (dsp_step_enqueued)
+                    {
+                        if (*fabf.dev().error) fprintf(stderr, "# rank %d: S2 DSpine fabric error word %08x step %llu query %d rows %d\n", R, *fabf.dev().error, (unsigned long long)s2_dstep, (int)r.query, r.rows);
+                        g6s2::require(!*fabf.dev().error, "S2 DSpine fabric error");
+                        g6s2::require(fabf.wait_proxy_idle(), "S2 DSpine proxy drain error");
+                    }
+                    s2::DspDrafts o;
+                    for (int i = 0; i < dsp::B; ++i) { o.tok[i] = out_s->tok[i]; o.lp[i] = out_s->lp[i]; }
+                    return o;
+                };
+                int dsp_batch_last_mb = 32;
+                if (dsp_conc)
+                {
+                    if (R == 0) fprintf(stderr, "# s2 concurrent DSpine on (GR8_S2_DSP_CONC=%d): %d rings, dual-tier B32+B%d m48_min_s=%d max_rows=%d slope=%.2f v16=%.1f dms=%.1f (S=2..%d)\n",
+                                        dsp_conc_max, DSP.nrings, dsp::MB, dc.conc_m48_min_s, dsp_conc_max_rows, dc.conc_slope, dc.conc_v16, dc.conc_dms, dsp_conc_max);
+                    h.dsp_batch = [&](const s2::DspBatchReq& r, const g6s2::Sampling* smps) -> s2::DspBatchDrafts {
+                        cudaStream_t& ds = dfl_par_st;
+                        const bool dsp_tlog0 = knob::dsp_timelog();
+                        if (r.phase != 2)
+                        {
+                            dsp_pre_drain();
+                            DspBatchIn bi;
+                            memset(&bi, 0, sizeof bi);
+                            bi.step = ++s2_dstep;
+                            bi.S = r.count;
+                            bi.bs = r.bs;
+                            bi.query = r.query ? 1 : 0;
+                            for (int i = 0; i < r.count && i < dsp::SMAX; ++i)
+                            {
+                                bi.ctx_rows[i] = r.rows[i];
+                                bi.src_row0[i] = r.src_row0[i];
+                                bi.ctx_pos0[i] = r.pos0[i];
+                                bi.q0[i] = r.pos0[i] + r.rows[i];
+                                bi.lo[i] = r.lo[i];
+                                bi.tok0[i] = r.tok0[i];
+                                bi.ring[i] = r.sess[i];
+                                const g6s2::Sampling& smp = smps[i];
+                                const float dtemp = plan.rs ? 0.f : smp.inv_temp;
+                                for (int loc = 0; loc < r.bs && i * r.bs + loc < dsp::MB; ++loc)
+                                    bi.srow[i * r.bs + loc] = glue::SampleRow{dtemp, smp.seed, 0u, bi.q0[i] + loc, 0, smp.top_p};
+                            }
+                            int sum_ctx = 0;
+                            for (int i = 0; i < r.count && i < dsp::SMAX; ++i) sum_ctx += r.rows[i];
+                            const bool use_big = (dsp::MB > 32) && ((r.query && r.count * r.bs > 32) || sum_ctx > 32);
+                            const int mb_eff = use_big ? dsp::MB : 32;
+                            const int tier = use_big ? 1 : 0;
+                            dsp_batch_last_mb = mb_eff;
+                            *bin_s = bi;
+                            ds = r.phase ? st_par[r.query ? 1 : 0] : st;
+                            if (dfl_tl || (dsp_tlog0 && R == 0)) dfl_t0 = std::chrono::steady_clock::now();
+                            dsp_enqueue(fabf, bi.step, dsp_batch_sizes(DSP, r.query, mb_eff));
+                            if (exec_sb[tier][r.query ? 1 : 0]) G6RT_CK(cudaGraphLaunch(exec_sb[tier][r.query ? 1 : 0], ds));
+                            else dsp_batch_step(DSP, ds, r.query, mb_eff);
+                            if (r.phase == 1) return s2::DspBatchDrafts{};
+                        }
+                        G6RT_CK(cudaStreamSynchronize(ds));
+                        if (dfl_tl || (dsp_tlog0 && R == 0))
+                            fprintf(stderr, "# s2_dsp_batch step %llu S %d bs %d mb %d query %d par %d ms %.3f\n",
+                                    (unsigned long long)s2_dstep, r.count, r.bs, dsp_batch_last_mb, (int)r.query, r.phase ? 1 : 0,
+                                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - dfl_t0).count());
+                        if (*fabf.dev().error)
+                            fprintf(stderr, "# rank %d: S2 concurrent DSpine fabric error word %08x step %llu S %d bs %d query %d\n",
+                                    R, *fabf.dev().error, (unsigned long long)s2_dstep, r.count, r.bs, (int)r.query);
+                        g6s2::require(!*fabf.dev().error, "S2 concurrent DSpine fabric error");
+                        g6s2::require(fabf.wait_proxy_idle(), "S2 concurrent DSpine proxy drain error");
+                        s2::DspBatchDrafts o{};
+                        if (r.query)
+                        {
+                            for (int i = 0; i < r.count && i < s2::DSP_BATCH_MAX; ++i)
+                                for (int j = 0; j < r.bs && j < s2::DSP_B; ++j)
+                                {
+                                    o.tok[i * s2::DSP_B + j] = bout_s->tok[i * dsp::B + j];
+                                    o.lp[i * s2::DSP_B + j] = bout_s->lp[i * dsp::B + j];
+                                }
+                        }
+                        return o;
+                    };
+                }
+
+                if (R == 0) fprintf(stderr, "# s2 dspine B=%d %s on: kv=%d start_cand=%d det_debug=%d lazy_dfl=%d lazy_mtp=%d mtp_handoff=%.4f mtp_probe=%d pld=%d pld_val=%d pld_min_ctx=%d fix_dfl=%d dsel_ctx=%d fuse_w=%d l75_pre=%d direct_lp=%.2f pos_slope=%.3f fast_cal=%.2f(d=%.2f,p=%.2f) ent=%.2f mkv=%.2f lp_temp=%.2f head2=%d id=%s draft_ms=%.1f table=[v1=%.1f v8=%.1f v16=%.1f] long=[v1=%.1f v8=%.1f v16=%.1f]\n",
+                                    dsp::B, dfl ? "(tandem w/ DFlash2+MTP)" : "(standalone w/ MTP)",
+                                    dc.kv, dc.start_cand, (int)dc.det_debug, (int)dc.lazy_dfl, (int)dc.lazy_mtp, dc.mtp_handoff, dc.mtp_probe, dc.pld, dc.pld_val, dc.pld_min_ctx, dc.fix_dfl_sync, (int)dc.dsel_ctx, (int)DSP.fuse_wait, (int)(gsplit2 > 0), dc.direct_lp, dc.pos_slope, dc.fast_cal, dc.fc_dec, dc.fc_prior, DSP.ent_w, DSP.markov_w, DSP.lp_temp, (int)DSP.head2_on, dsp_id.c_str(), dc.draft_round, dc.table[1], dc.table[8], dc.table[16],
+                                    dc.table_long[1], dc.table_long[8], dc.table_long[16]);
+            }
+            }
             else if (kstop.mode || kstop.b.mode || kstop.log)
             {   // MTP only (TP=6 / TP=3): the confidence stops of round_all (KStop::solo, KStopB) and their log (s2/service.h)
                 h.kstop = kstop;
@@ -3556,6 +4149,7 @@ int main(int argc, char** argv)
             sig.draft_par = draft_par; sig.qs_mode = qs_mode; sig.iq_split = iq_split; sig.mtp_split = mtp_split;
             sig.dhead_on = dhead.on; sig.dhead_tpc = dhead.tpc; sig.dhead_ks = dhead.ks; sig.mtp_last = mtp_last; sig.dhead2 = dhead2;
             sig.dfl_i4 = dfl_i4; sig.dfl_body_i4 = dfl_body_i4_on; sig.dfl_alpha = dfl_alpha;
+            sig.dsp = dsp; sig.dsp_k = dsp_k; sig.dsp_start = dsp_start; sig.dsp_id = dsp_id;
             sig.dsel_model = dsel_model; sig.dsel_tab = dsel_tab.str(); sig.kstopb = s2::kstopb_sig(kstop.b);
             sig.cp_step = cp_step; sig.cp_seg = sc.cp_seg; sig.ctx_sp = g6_attn_ctx_sp(); sig.posidx = g6_attn_posidx();
             sig.steer_shared = steering_boot.loaded && steering_boot.scope == steering::Scope::Shared;
@@ -3575,7 +4169,7 @@ int main(int argc, char** argv)
             // the head publishes ready.s2 (Service::run): the all-rank barrier, with no receive timeout, replaces the skew limit
             // the batched graphs carry no DFlash2 taps (their rows outnumber Dfl::feat's 8); the solo graphs keep them
             auto* const tap = m.dfl_tap;
-            m.dfl_tap = nullptr;
+            if (!dsp_conc) m.dfl_tap = nullptr;
             // the weights are final once the graphs exist: seal them before the barrier, which absorbs the time it takes
             try
             {
@@ -4161,7 +4755,7 @@ int main(int argc, char** argv)
         if (spec.on) fprintf(stderr, "%s\n", spec.summary().c_str());
         if (nc && mtp) fprintf(stderr, "# rank %d: top_p misses %u (target) %u (draft)\n", R, topp_misses(m), topp_misses(D.d));
         if (mtp) { fabd.wait_proxy_idle(); fabd.stop_proxy(); }
-        if (dfl) { fabf.wait_proxy_idle(); fabf.stop_proxy(); }
+        if (dfl || dsp) { fabf.wait_proxy_idle(); fabf.stop_proxy(); }
     }
     if (nc && !mtp) fprintf(stderr, "# rank %d: top_p misses %u\n", R, topp_misses(m));
 #if G6_MODEL_FLASH

@@ -121,7 +121,7 @@ inline void check_headroom(int rank, int capacity, bool log)
 constexpr int NBK = 9;              // decode context buckets (graph form), at most: 7 doublings, the cap, an R off them
 constexpr int MX = G6_MX, QA = geom::QA, KVA = geom::KVA, IDXQ = geom::IDX_HEADS * geom::IDX_DIM, IDXK = geom::IDX_DIM, IDXW = geom::IDX_HEADS;
 static_assert(MX <= 48, "k_head_merge: one warp, one row per lane, rows in chunks of 32 (glue.cuh head_merge)");
-constexpr int ATT_QT = MX > 8 ? 32 : 16;    // decode attention query tile (CP decode needs rows <= tile; attn allows <= 64); 16 = today's
+constexpr int ATT_QT = MX > 16 ? MX : 16;   // decode attention query tile (CP decode needs rows <= tile; attn allows <= 64); 16 = today's
 
 struct TensorRef
 {
@@ -453,6 +453,7 @@ struct Model
 #ifdef DEC_S2
     S2Model* s2 = nullptr;            // s2_init; s2on: steps go through the S2 hooks (layer_for, attention, step in / out)
     bool s2on = false;
+    bool dspine_uncap = false;
     int s2_pool_slots = 1;            // set before build: > 1 = the layers' own attention bindings hold the S2 pool
     int s2_run_pages = 0;             // build: the MOST pages one session's run can hold (the capacity argument; each view's table)
     int s2_pool_pages = 0;            // set before build: pages of the pool (0 = s2_pool_slots x s2_run_pages); >= s2_run_pages
@@ -2047,8 +2048,9 @@ inline void route_ovl_init(Model& m)
 
 constexpr int RLOG = 4 + SMAX;           // RoutePlan head: n_slots (slots, an expert can take several), pad_[3], slot_expert[SMAX]
 #ifdef DEC_S2
-inline const unsigned* s2_last_rows(Model& m, cudaStream_t st);
+inline const unsigned long long* s2_last_rows(Model& m, cudaStream_t st);
 inline bool s2_dh2_prepare_compact(Model& m, int M, const __half** x_out, const int** map_out, int* rows_out, cudaStream_t st);
+inline const int* s2_ns_dev(const Model& m);
 #endif
 // GR8_MTP_LASTROW=1 (default 0; needs --mtp; every rank, read at boot before any capture): the MTP draft step routes only
 // the last row of each session (the step's last row on today's path; on the S2 path each session's last row, from S2In,
@@ -2077,18 +2079,22 @@ inline void launch_mlp_block(Model& m, int i, int M, cudaStream_t st)
     if (ovl) bind::k1_ovl_fork(b.k1, m.ovl, st);      // GR8_ROUTE_OVL: the shared expert reads only x2, not the plan
     if (y.moe)
     {
-        unsigned keep = 0u;                    // GR8_MTP_LASTROW: the rows that take routed experts (0 = all)
-        const unsigned* keep_dev = nullptr;
+        unsigned long long keep = 0ull;        // GR8_MTP_LASTROW: the rows that take routed experts (0 = all)
+        const unsigned long long* keep_dev = nullptr;
         if (m.route_last)
         {
 #ifdef DEC_S2
             if (m.s2on) keep_dev = s2_last_rows(m, st);
             else
 #endif
-            keep = 1u << (M - 1);
+            keep = 1ull << (M - 1);
         }
-        if (!moe_rtr_fin_opt::launch_router_plan(m.mrfo, b.router, y.router_bias, M, m.logits, m.plan, keep, keep_dev, st) &&
-            !moe_union_cap::launch_router_plan(b.router, y.router_bias, M, m.logits, m.plan, keep, keep_dev, st))
+        const int* s2_ns = nullptr;
+#ifdef DEC_S2
+        if (m.s2on && m.dspine_uncap) s2_ns = s2_ns_dev(m);
+#endif
+        if (!moe_rtr_fin_opt::launch_router_plan(m.mrfo, b.router, y.router_bias, M, m.logits, m.plan, keep, keep_dev, st, -1, -1, s2_ns) &&
+            !moe_union_cap::launch_router_plan(b.router, y.router_bias, M, m.logits, m.plan, keep, keep_dev, st, s2_ns))
         {
             bind::launch(b.router, st);
             glue::k_router_plan<<<1, glue::NEXP, 0, st>>>(m.logits, y.router_bias, M, m.plan, keep, keep_dev);
@@ -2547,7 +2553,7 @@ inline unsigned topp_misses(const Model& m)
 // DEC_GSPLIT (GR8_DEC_SPLIT=ls): part 0 = step_in, embed, layers [0, ls); part 1 = layers [ls, nl), head, step_out; the two
 // parts are captured as two graphs and launched back to back on one stream (part -1 = the whole step, as before)
 inline void launch_step(Model& m, int M, int context, cudaStream_t st, int part = -1, int ls = 0,
-                        const std::function<void(int,int)>& residual_copy = {})
+                        const std::function<void(int,int)>& residual_copy = {}, int ls2 = 0)
 {
 #if G6_MODEL_FLASH
     if(m.resid4) { launch_step_flash(m,M,context,st,part,ls,residual_copy); return; }
@@ -2556,11 +2562,11 @@ inline void launch_step(Model& m, int M, int context, cudaStream_t st, int part 
     if(m.ds41) { launch_step_ds41(m,M,context,st,part,ls,residual_copy); return; }
 #endif
     EvProf& ep = ev_prof();
-    if (part != 1) ep.n = 0;
+    if (part == -1 || part == 0) ep.n = 0;
     ep.rec = ep.every > 0;
     if (ep.rec || knob::dec_prof()) g6_attn_mark = attn_mark;
     l2pf::arm();                      // GR8_L2PF: the windows below may fork; joined at the end of this part
-    if (part != 1)
+    if (part == -1 || part == 0)
     {
         dmark(DP_OTHER, st);
         launch_step_in(m, st);
@@ -2568,7 +2574,8 @@ inline void launch_step(Model& m, int M, int context, cudaStream_t st, int part 
         if (residual_copy) residual_copy(0, M);
         dmark(DP_STEP, st);
     }
-    const int l0 = part == 1 ? ls : 0, l1 = part == 0 ? ls : m.nl;
+    const int l0 = part == 2 ? ls2 : (part == 1 ? ls : 0);
+    const int l1 = part == 0 ? ls : (part == 1 && ls2 > 0 ? ls2 : m.nl);
     for (int i = l0; i < l1; ++i)
     {
         launch_attn_block(m, i, M, context, st);
@@ -2579,7 +2586,7 @@ inline void launch_step(Model& m, int M, int context, cudaStream_t st, int part 
         if (residual_copy) residual_copy(2 * i + 2, M);
         if (m.dfl_tap) m.dfl_tap(m, i, M, st);
     }
-    if (part != 0)
+    if (part == -1 || (part == 1 && ls2 == 0) || part == 2)
     {
         launch_head_local(m, M, st);
         launch_head_merge(m, M, st);

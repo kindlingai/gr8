@@ -106,6 +106,7 @@ struct S2Model
     std::vector<std::unique_ptr<G6AttnBinding>> views;       // shallow views of a pool binding (never released / reset)
     std::map<std::tuple<int, int, int>, std::unique_ptr<bind::Layer>> L;              // (layer, M, cls)
     __half *hcat = nullptr, *hprev_b = nullptr;              // draft model: [MX][HID], [S2N][HID]
+    __half *replay_x = nullptr; int *replay_on = nullptr;    // E8: dedicated lazy-MTP replay buffer (never writes m.x)
 #if G6_MODEL_FLASH
     float *hcatn = nullptr, *hprevn_b = nullptr;             // Flash draft model: the FP32 hidden rows, [MX][HID], [S2N][HID]
 #endif
@@ -115,7 +116,7 @@ struct S2Model
     int rt_window = 0;
     // the main model's tail entries of the run with this list (logical page -> page, -1 none), or null: all -1
     std::function<const std::vector<int>*(const std::vector<int>& list)> rt_tail;
-    unsigned* last_rows = nullptr;                           // draft model, GR8_MTP_LASTROW: bit r = row r is its session's last
+    unsigned long long* last_rows = nullptr;                 // draft model, GR8_MTP_LASTROW: bit r = row r is its session's last
     __half* dh2_x = nullptr;                                 // draft model, GR8_MTP_LASTROW + GR8_DRAFT_HEAD2 (M > MXM): [S2N][HID]
     int* dh2_map = nullptr;                                  // [MX]: compacted slot [0, ns) for terminal rows, -1 otherwise
 };
@@ -298,7 +299,7 @@ inline void s2_init(Model& m, int nslots, cudaStream_t st)
     s->cat = dmalloc<__half>((size_t)MX * heads * 256);
     s->hcat = dmalloc<__half>((size_t)MX * HID);
     s->hprev_b = dmalloc<__half>((size_t)S2N * HID);
-    s->last_rows = dmalloc<unsigned>(1);
+    s->last_rows = dmalloc<unsigned long long>(1);
     s->dh2_x = dmalloc<__half>((size_t)S2N * HID);
     s->dh2_map = dmalloc<int>(MX);
 #if G6_MODEL_FLASH
@@ -1087,6 +1088,8 @@ struct S2Hid
     const T* hprev_b;
     const T* main_x;
     int chain;
+    const T* replay_x;
+    const int* replay_on;
 };
 template <class T>
 __global__ void __launch_bounds__(256) k_s2_draft_hid(S2Hid<T> a)
@@ -1099,7 +1102,8 @@ __global__ void __launch_bounds__(256) k_s2_draft_hid(S2Hid<T> a)
     int j = 0;
     while (j < sh.ns && b >= sh.row0[j] + sh.rows[j]) ++j;
     if (j >= sh.ns) return;
-    const T* src = a.chain ? a.hprev_b + (size_t)sh.sess[j] * HID : a.main_x + (size_t)(sh.src0[j] + b - sh.row0[j]) * HID;
+    const T* base_x = (a.replay_on && *a.replay_on) ? a.replay_x : a.main_x;
+    const T* src = a.chain ? a.hprev_b + (size_t)sh.sess[j] * HID : base_x + (size_t)(sh.src0[j] + b - sh.row0[j]) * HID;
     const uint4* s4 = reinterpret_cast<const uint4*>(src);
     uint4* d4 = reinterpret_cast<uint4*>(a.hcat + (size_t)b * HID);
     for (int i = t; i < HID * (int)sizeof(T) / 16; i += 256) d4[i] = s4[i];
@@ -1107,7 +1111,7 @@ __global__ void __launch_bounds__(256) k_s2_draft_hid(S2Hid<T> a)
 inline const __half* s2_draft_hid(Draft& D, bool chain, cudaStream_t st)
 {
     S2Model& s = *D.d.s2;
-    k_s2_draft_hid<<<MX, 256, 0, st>>>(S2Hid<__half>{reinterpret_cast<const uint32_t*>(s.in), s.hcat, s.hprev_b, D.main_x, chain ? 1 : 0});
+    k_s2_draft_hid<<<MX, 256, 0, st>>>(S2Hid<__half>{reinterpret_cast<const uint32_t*>(s.in), s.hcat, s.hprev_b, D.main_x, chain ? 1 : 0, s.replay_x, s.replay_on});
     return s.hcat;
 }
 #if G6_MODEL_FLASH
@@ -1115,7 +1119,7 @@ inline const __half* s2_draft_hid(Draft& D, bool chain, cudaStream_t st)
 inline const float* s2_draft_hidn(Draft& D, bool chain, cudaStream_t st)
 {
     S2Model& s = *D.d.s2;
-    k_s2_draft_hid<<<MX, 256, 0, st>>>(S2Hid<float>{reinterpret_cast<const uint32_t*>(s.in), s.hcatn, s.hprevn_b, D.main_xn, chain ? 1 : 0});
+    k_s2_draft_hid<<<MX, 256, 0, st>>>(S2Hid<float>{reinterpret_cast<const uint32_t*>(s.in), s.hcatn, s.hprevn_b, D.main_xn, chain ? 1 : 0, nullptr, nullptr});
     return s.hcatn;
 }
 #endif
@@ -1152,20 +1156,25 @@ inline void s2_draft_keep(Draft& D, cudaStream_t st)
 }
 // GR8_MTP_LASTROW (rank.cuh launch_mlp_block): the rows of the step that are their session's last (S2In, device), as the
 // router plan's keep mask. grid 1, block 32
-__global__ void __launch_bounds__(32) k_s2_last_rows(const uint32_t* in, unsigned* out)
+__global__ void __launch_bounds__(32) k_s2_last_rows(const uint32_t* in, unsigned long long* out)
 {
     if (threadIdx.x) return;
     const int ns = (int)__ldcv(in + offsetof(S2In, ns) / 4);
-    unsigned b = 0u;
+    unsigned long long b = 0ull;
     for (int j = 0; j < ns && j < S2N; ++j)
-        b |= 1u << ((int)__ldcv(in + offsetof(S2In, row0) / 4 + j) + (int)__ldcv(in + offsetof(S2In, rows) / 4 + j) - 1);
+        b |= 1ull << ((int)__ldcv(in + offsetof(S2In, row0) / 4 + j) + (int)__ldcv(in + offsetof(S2In, rows) / 4 + j) - 1);
     *out = b;
 }
-inline const unsigned* s2_last_rows(Model& m, cudaStream_t st)
+inline const unsigned long long* s2_last_rows(Model& m, cudaStream_t st)
 {
     S2Model& s = *m.s2;
     k_s2_last_rows<<<1, 32, 0, st>>>(reinterpret_cast<const uint32_t*>(s.in), s.last_rows);
     return s.last_rows;
+}
+inline const int* s2_ns_dev(const Model& m)
+{
+    static_assert(offsetof(g6rt::S2In, ns) == 0, "S2In::ns must stay at offset 0 for s2_ns_dev");
+    return m.s2 ? reinterpret_cast<const int*>(m.s2->in) : nullptr;
 }
 
 // GR8_MTP_LASTROW + GR8_DRAFT_HEAD2 (M > head2::MXM): compact each session's terminal row into dh2_x[0..ns-1]

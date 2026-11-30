@@ -158,6 +158,21 @@ impl Kind for crate::planner::DflReq {
 impl Kind for crate::planner::DflDrafts {
     const K: u64 = 6;
 }
+impl Kind for crate::dsp_spec::DspDrafts {
+    const K: u64 = 6;
+}
+impl Kind for crate::dsp_spec::CDspCfg {
+    const K: u64 = 6;
+}
+impl Kind for crate::dsp_spec::CDspStats {
+    const K: u64 = 6;
+}
+impl Kind for crate::dsp_spec::DspBatchReq {
+    const K: u64 = 6;
+}
+impl Kind for crate::dsp_spec::DspBatchDrafts {
+    const K: u64 = 6;
+}
 impl Kind for crate::planner_ffi::CSpecLen {
     const K: u64 = 6;
 }
@@ -541,6 +556,11 @@ pub fn digest() -> u64 {
     );
     layout!(h, crate::planner::DflReq { sess, rows, pos0, tok0, lo, query, phase });
     layout!(h, crate::planner::DflDrafts { tok, lp });
+    layout!(h, crate::dsp_spec::DspDrafts { tok, lp });
+    layout!(h, crate::dsp_spec::CDspCfg { on, kv, adaptive, n_levels, levels, table, draft_round, probe_extra, age_r, start_cand, table_long, lazy_dfl, lazy_mtp, fast_cal, cont_p, promote_warm, bucket_decay, det_debug, mtp_handoff, pld, mtp_probe, pld_min_ctx, fix_dfl_sync, direct_lp, pos_slope, dsel_ctx, pld_val, fc_dec, fc_prior, conc_max, conc_mb, conc_slope, conc_v16, conc_dms, conc_m48_min_s });
+    layout!(h, crate::dsp_spec::DspBatchReq { count, bs, query, phase, sess, src_row0, rows, pos0, tok0, lo });
+    layout!(h, crate::dsp_spec::DspBatchDrafts { tok, lp });
+    layout!(h, crate::dsp_spec::CDspStats { dsp_rounds, dsp_drafted, dsp_tokens, cand, pld_rounds, pld_tokens });
     layout!(
         h,
         crate::planner_ffi::CSpecLen {
@@ -1029,7 +1049,11 @@ pub fn digest() -> u64 {
             idx_pipe_qr,
             reuse,
             vis_on,
-            vis_id
+            vis_id,
+            dsp,
+            dsp_k,
+            dsp_start,
+            dsp_id
         }
     );
     layout!(
@@ -1160,6 +1184,11 @@ pub fn digest() -> u64 {
             dfl_file,
             dfl_sel,
             dfl_k,
+            dsp_man,
+            dsp_file,
+            dsp_k,
+            dsp_start,
+            dsp,
             spec_reset_per_request,
             spec_fixed,
             plan,

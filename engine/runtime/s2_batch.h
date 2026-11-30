@@ -158,6 +158,29 @@ constexpr int DFL_WIN = 2048, DFL_RING = 4096;   // = dfl::WIN, dfl::RING: the d
 // that launch and return its drafts
 struct DflReq { int sess, rows, pos0, tok0, lo; bool query; int phase = 0; };
 struct DflDrafts { int tok[DFL_B]; float lp[DFL_B]; };
+constexpr int DSP_B = 16;
+constexpr int DSP_BATCH_MAX = 8;
+struct DspDrafts { int tok[DSP_B]; float lp[DSP_B]; };
+struct DspBatchReq
+{
+    int count = 0;
+    int bs = DSP_B;
+    bool query = false;
+    int phase = 0;
+    int sess[DSP_BATCH_MAX]{};
+    int src_row0[DSP_BATCH_MAX]{};
+    int rows[DSP_BATCH_MAX]{};
+    int pos0[DSP_BATCH_MAX]{};
+    int tok0[DSP_BATCH_MAX]{};
+    int lo[DSP_BATCH_MAX]{};
+};
+struct DspBatchDrafts
+{
+    int tok[DSP_BATCH_MAX * DSP_B]{};
+    float lp[DSP_BATCH_MAX * DSP_B]{};
+};
+using DspCfg = g6s2_dsp_cfg;
+using DspStats = g6s2_dsp_stats;
 
 // run(step) -> the sampled token of every row of the step (step.M() ids), for MAIN, DRAFT and CHAIN steps
 // round(sess, round, base, a, K): per-session round line (mtp_sequence prints "round N base B accepted a of K")
@@ -670,6 +693,29 @@ public:
     {
         g6s2_batch_dfl_verify_cap(b(), cap);
     }
+    void dspine_hooks(std::function<DspDrafts(const DflReq&)> dsp, std::function<int(int)> dsp_start)
+    {
+        g_->dsp = std::move(dsp); g_->dsp_start = std::move(dsp_start);
+        g6s2_batch_dspine_hooks(b(), g_.get(), t_dsp, t_dsp_start, bool(g_->dsp), bool(g_->dsp_start));
+    }
+    void dspine_batch_hook(std::function<DspBatchDrafts(const DspBatchReq&)> dsp_batch)
+    {
+        g_->dsp_batch = std::move(dsp_batch);
+        g6s2_batch_dspine_batch_hook(b(), g_.get(), t_dsp_batch, bool(g_->dsp_batch));
+    }
+    void dspine(const DspCfg& cfg) { g6s2_batch_dspine(b(), &cfg); }
+    std::array<double, 3> dsel_rates3() const
+    {
+        double rm = 0, rd = 0, rs = 0;
+        g6s2_batch_dsel_rates3(get(), &rm, &rd, &rs);
+        return {rm, rd, rs};
+    }
+    DspStats dsp_stats(int q) const
+    {
+        DspStats o{};
+        g6s2_batch_dsp_stats(get(), q, &o);
+        return o;
+    }
     void dsel(const DSel& d)
     {
         const Api api_(this, "dsel", d);
@@ -701,6 +747,7 @@ public:
         g6s2_batch_kstop(b(), &c);
     }
     void dfl_reuse(const DflReuse& r) { const Api api_(this, "dfl_reuse", r); reuse_ = r; g6s2_batch_dfl_reuse(b(), r.mode, r.min); }
+    void set_solo_engine(bool on) { g6s2_batch_set_solo_engine(b(), on); }
     void ngram(const NgramSrc& n)
     {
         const Api api_(this, "ngram", n, n.t ? n.t->digest : 0ull);
@@ -750,6 +797,9 @@ private:
     {
         explicit Glue(Hooks hk) : h(std::move(hk)) {}
         Hooks h;
+        std::function<DspDrafts(const DflReq&)> dsp;
+        std::function<int(int)> dsp_start;
+        std::function<DspBatchDrafts(const DspBatchReq&)> dsp_batch;
         Step step;                    // the step the run hook sees, refilled each time
         std::exception_ptr err;       // the exception a hook threw, rethrown when the planner returns
         bool busy = false;            // in a hook
@@ -852,6 +902,37 @@ private:
     {
         Glue& g = *static_cast<Glue*>(c);
         return g.guard([&] { *lo = g.h.dfl_start(q); });
+    }
+    static int32_t t_dsp(void* c, const g6s2_dfl_req* r, g6s2_dsp_drafts* out) noexcept
+    {
+        Glue& g = *static_cast<Glue*>(c);
+        return g.guard([&] {
+            const DspDrafts o = g.dsp(DflReq{r->sess, r->rows, r->pos0, r->tok0, r->lo, r->query, r->phase});
+            std::copy(o.tok, o.tok + DSP_B, out->tok);
+            std::copy(o.lp, o.lp + DSP_B, out->lp);
+        });
+    }
+    static int32_t t_dsp_start(void* c, int32_t q, int32_t* lo) noexcept
+    {
+        Glue& g = *static_cast<Glue*>(c);
+        return g.guard([&] { *lo = g.dsp_start(q); });
+    }
+    static int32_t t_dsp_batch(void* c, const g6s2_dsp_batch_req* r, g6s2_dsp_batch_drafts* out) noexcept
+    {
+        Glue& g = *static_cast<Glue*>(c);
+        return g.guard([&] {
+            DspBatchReq req;
+            req.count = r->count; req.bs = r->bs; req.query = r->query; req.phase = r->phase;
+            for (int i = 0; i < DSP_BATCH_MAX; ++i)
+            {
+                req.sess[i] = r->sess[i]; req.src_row0[i] = r->src_row0[i]; req.rows[i] = r->rows[i];
+                req.pos0[i] = r->pos0[i]; req.tok0[i] = r->tok0[i]; req.lo[i] = r->lo[i];
+            }
+            const DspBatchDrafts o = g.dsp_batch(req);
+            static_assert(sizeof(o.tok) == sizeof(out->tok) && sizeof(o.lp) == sizeof(out->lp), "DspBatchDrafts size");
+            std::memcpy(out->tok, o.tok, sizeof(out->tok));
+            std::memcpy(out->lp, o.lp, sizeof(out->lp));
+        });
     }
     static int32_t t_lp(void* c, int32_t row, float* out) noexcept
     {

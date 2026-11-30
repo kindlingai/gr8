@@ -29,6 +29,7 @@ UNREACHABLE = {
     'this engine is the int4 KV build (': 'no shape is an int4 KV build',
     'DS41: --s2-sessions x (GR8_DS_MTP + 1) verify rows': '8 sessions x 6 rows fit the DS41 shape\'s 48',
     'GR8_GLM53F_CACHE=': 'the knob table takes only the values flash_cache_mode takes',
+    '--dspine-manifest needs --dspine-pack': 'exercised in batch_dspine_tandem_test (keeps upstream options_cases.txt hashes intact)',
 }
 
 

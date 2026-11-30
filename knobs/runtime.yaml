@@ -62,6 +62,29 @@ knobs:
       1 = g6m4 prints every fabric's config (one line each, every field) where it would create it, then exits with code
       4 before the first: no file, fabric, network or GPU work. The fabrics the built model completes show what the options set.
       Compares the fabric bring-up of two builds (docs/HOST-CORE.md, R6c).
+  GR8_FABRIC_LEGACY_RAIL:
+    scope: agree
+    kind: flag
+    default: "0"
+    doc: >-
+      Use pre-#582 (p + me) % 2 dual-rail mapping and numeric peer send order on non-striped fabrics
+  GR8_MAIN_STRIPE_MIN:
+    scope: agree
+    kind: int
+    default: "0"
+    values: "0..16777216"
+    doc: >-
+      Opt-in dual-rail RDMA striping payload threshold in bytes for the main GLM decode fabric (0 = off;
+      requires --ips2 non-ring mesh; bit-exact byte-identical transfer split across both rails).
+  GR8_DSP_STRIPE_MIN:
+    scope: agree
+    kind: int
+    default: "0"
+    values: "0..16777216"
+    doc: >-
+      Opt-in dual-rail RDMA striping payload threshold in bytes for the DFlash2/DSpine drafter fabric (0 = off;
+      requires --ips2 non-ring mesh; bit-exact byte-identical transfer split across both rails).
+      (SHAPE=mesh A/B diagnostic toggle; 0-ULP bit-exact).
   GR8_FABRIC_POOL:
     scope: agree
     kind: int

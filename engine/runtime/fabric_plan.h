@@ -86,6 +86,7 @@ struct PlanKnobs
     bool ds_pf_l20_tail = false, ds_pf_rs = false, ds_mhc_row_shard = false, ds_mhc_fuse = false, ds_mhc_y_mxfp8 = false;
     bool ds_pf_direct = false, ds_subdump = false, ds_stripe = false, ds_xtrace = false;
     int64_t ds_stripe_min = 0, ds_pf_v2_stripe_min = 0;
+    int64_t main_stripe_min = 0, dsp_stripe_min = 0;
 };
 
 inline PlanKnobs plan_knobs()
@@ -110,6 +111,7 @@ inline PlanKnobs plan_knobs()
     k.ds_mhc_fuse = knob::ds_mhc_fuse(); k.ds_mhc_y_mxfp8 = knob::ds_mhc_y_mxfp8();
     k.ds_pf_direct = knob::ds_pf_direct(); k.ds_subdump = knob::ds_subdump().has_value(); k.ds_stripe = knob::ds_stripe();
     k.ds_xtrace = knob::ds_xtrace(); k.ds_stripe_min = knob::ds_stripe_min();
+    k.main_stripe_min = knob::main_stripe_min(); k.dsp_stripe_min = knob::dsp_stripe_min();
     return k;
 }
 
@@ -176,7 +178,7 @@ inline std::string plan(const EngineOptions& eo, const PlanInputs& in, FabricPla
     const PlanKnobs& k = in.k;
     const int MX = g6mx::MX, HID = geom::HID;
     const int NC = eo.NC, NX = eo.NX, MP = eo.MP, mtp = eo.mtp;
-    const bool s2mode = eo.s2mode, dfl = eo.dfl;
+    const bool s2mode = eo.s2mode, dfl = eo.dfl, dsp = eo.dsp;
     auto add = [&](FabKind kind, int port_off, const g6::FabricConfig& c, bool late = false) {
         PlannedFabric f;
         f.kind = kind; f.late = late; f.port_off = port_off; f.cfg = c;
@@ -287,6 +289,8 @@ inline std::string plan(const EngineOptions& eo, const PlanInputs& in, FabricPla
         if (p.rs_k) { mc.run3 = cm.run3; mc.slot_bytes3 = cm.slot_bytes3; mc.ncoll = ds41::rs::main_ncoll(NC, p.rs_k, p.rowshard); }
 #endif
         mc.sge2 = p.pf_direct;
+        if (k.main_stripe_min > 0 && mc.ips2.size() == mc.ips.size() && !mc.ring && mc.vcap.empty() && !mc.bulk_bytes)
+            mc.stripe_min = (size_t)k.main_stripe_min;
         add(FabKind::Main, 0, mc);
     }
     cfg.xtrace = 0;
@@ -435,11 +439,13 @@ inline std::string plan(const EngineOptions& eo, const PlanInputs& in, FabricPla
         add(FabKind::DSpark, 16, cd);
     }
 #endif
-    if (dfl) {                          // --dflash: the drafter's region, dfl::NC collectives, decode-sized slots
+    if (dfl || dsp) {                   // --dflash / --dspine: shared drafter region, max(dfl::NC, dsp::NC) collectives, decode-sized slots
         g6::FabricConfig cd = cfg;
         cd.ncoll = in.dfl_ncoll;
         cd.port = cfg.port + 40;
         cd.proxy_cpu = cfg.proxy_cpu > 6 ? cfg.proxy_cpu - 7 : -1;   // own core: not N-2 (fabp2) or N-6 (fabd)
+        if (k.dsp_stripe_min > 0 && cd.ips2.size() == cd.ips.size() && !cd.ring && cd.vcap.empty() && !cd.bulk_bytes)
+            cd.stripe_min = (size_t)k.dsp_stripe_min;
         add(FabKind::Dflash, 40, cd);
     }
 #if G6_NR == 4

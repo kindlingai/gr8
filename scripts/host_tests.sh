@@ -298,7 +298,14 @@ for t in pool_reuse_test pool_conc_replay_test driver_grow_test; do
     g++ -std=c++17 -O2 -Wall -I \"\$REPO/engine/runtime\" \"\$REPO/engine/runtime/s2/tests/$t.cpp\" \"\${KVLIB[@]}\" -o \"\$D/$t\"
     \"\$D/$t\"
   "
+
 done
+# DSpine B=16 tandem 3-candidate DSel, det_debug, start_cand encoding, and Rust/C++ ABI layout hash
+run_job batch_dspine_tandem_test '
+  g++ -std=c++17 -O2 -Wall -pthread -I "$REPO/engine/runtime" -I "$REPO/engine" -I "$REPO/engine/knobs-rs" \
+    "$REPO/engine/runtime/s2/tests/batch_dspine_tandem_test.cpp" -o "$D/batch_dspine_tandem_test" "${KVLIB[@]}"
+  "$D/batch_dspine_tandem_test"
+'
 run_job driver_facade_test '
   g++ -std=c++17 -O1 -g -fsanitize=address,undefined -Wall -Wextra -I "$REPO/engine/runtime" "$REPO/engine/runtime/s2/tests/driver_facade_test.cpp" -o "$D/driver_facade_test" "${KVLIB[@]}"
   "$D/driver_facade_test"
@@ -686,7 +693,7 @@ run_job test_ink2_geom '
 run_job test_ink2_dflash2_melded '
   g++ -std=c++17 -O1 -g -Wall -Wextra -fsanitize=address,undefined -DG6_MODEL_INK2=1 -I "$REPO/engine" -I "$REPO/engine/runtime" \
     "$REPO/engine/tests/test_ink2_dflash2_melded.cpp" -o "$D/test_ink2_dflash2_melded" "${KVLIB[@]}"
-  "$D/test_ink2_dflash2_melded"
+  "$D/test_ink2_dflash2_melded" 
 '
 # EL5 (#153) resizable KV pool chunk coordination (kv_chunks_plan.h) against kvman-rs RunPool
 run_job kv_chunks_plan_test '

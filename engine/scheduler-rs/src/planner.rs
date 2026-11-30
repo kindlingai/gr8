@@ -9,6 +9,7 @@
 //! source decide within that, and s2_batch.h's header describes each. The functions here keep the C++'s names, order
 //! of operations and floating-point expressions: every rank, and a replay of a round log, must decide the same.
 
+use crate::dsp_spec::{CDspCfg, CDspStats, DspBatchReq, DspDrafts, DspSpecLen, DspSt, PldIndex, CAND_DFL, CAND_DSP, CAND_MTP, DSP_B, DSP_BATCH_MAX, DSP_KX};
 use crate::ngram::NgramTable;
 use crate::spec_len::{dmax, dmin, SpecLen, KX};
 use std::time::Instant;
@@ -178,6 +179,24 @@ pub trait Engine {
     fn dfl_start(&self, q: i32) -> Res<i32>;
     fn has_lp(&self) -> bool;
     fn lp(&self, row: i32) -> Res<f32>;
+    fn has_dsp(&self) -> bool {
+        false
+    }
+    fn dsp(&self, _r: &DflReq) -> Res<DspDrafts> {
+        Err(Stop::Refused("s2: dspine hook not set".into()))
+    }
+    fn has_dsp_start(&self) -> bool {
+        false
+    }
+    fn dsp_start(&self, _q: i32) -> Res<i32> {
+        Ok(0)
+    }
+    fn has_dsp_batch(&self) -> bool {
+        false
+    }
+    fn dsp_batch(&self, _r: &crate::dsp_spec::DspBatchReq) -> Res<crate::dsp_spec::DspBatchDrafts> {
+        Err(Stop::Refused("s2: no dsp_batch hook".into()))
+    }
 }
 
 /// A session as admit() takes it (s2_batch.h Session, its insert rule flattened).
@@ -708,6 +727,7 @@ pub struct Batch<E: Engine> {
     dkv: i32,
     dfl_verify_cap: f64,
     par: bool,
+    solo_engine: bool,
     fresh_spec: bool,
     pub dsl: SpecLen,
     pub sel: DSel,
@@ -722,6 +742,45 @@ pub struct Batch<E: Engine> {
     pub round_no: i64,
     pub cur_round: i64,
     pub cur_active: i32,
+    pub dsp_on: bool,
+    pub dsp_kv: i32,
+    pub dsp_sl: DspSpecLen,
+    pub dsp_sel: DspSpecLen,
+    pub dsp_start_cand: i32,
+    pub dsp_lazy_dfl: bool,
+    pub dsp_lazy_mtp: bool,
+    pub dsp_fast_cal: f64,
+    pub dsp_cont_p: bool,
+    pub dsp_promote_warm: i32,
+    pub dsp_det_debug: bool,
+    pub dsp_mtp_handoff: f64,
+    pub dsp_pld: i32,
+    pub dsp_mtp_probe: i32,
+    pub dsp_pld_min_ctx: i32,
+    pub dsp_fix_dfl_sync: i32,
+    pub dsp_dsel_ctx: bool,
+    pub dsp_pld_val: i32,
+    pub dsp_fc_dec: f64,
+    pub dsp_fc_prior: f64,
+    pub dsp_conc_max: i32,
+    pub dsp_conc_mb: i32,
+    pub dsp_conc_dms: f64,
+    pub dsp_conc_m48_min_s: i32,
+    dsp_conc_mtp: bool,
+    dsp_conc_last_n: i32,
+    dsp_conc_since: i32,
+    dsp_conc_probe_n: i32,
+    dsp_conc_dsp_tok: f64,
+    dsp_conc_dsp_ms: f64,
+    dsp_conc_mtp_tok: f64,
+    dsp_conc_mtp_ms: f64,
+    pub dsp_probe_extra: f64,
+    pub dsp_age_r: f64,
+    pub dsp_sn: f64,
+    pub dsp_st_tok: f64,
+    pub dsp_sc: f64,
+    pub dsp_slots: Vec<DspSt>,
+    pub dsp_pld_idx: Vec<PldIndex>,
     pub st: Vec<St>,
     pub stats: Vec<Stats>,
     // one step buffer and one output buffer per step kind: a round has a main, a draft and chain steps live at once
@@ -753,6 +812,7 @@ impl<E: Engine> Batch<E> {
             dkv: DFL_B as i32 - 1,
             dfl_verify_cap: 0.0,
             par,
+            solo_engine: true,
             fresh_spec,
             dsl: SpecLen::default(),
             sel: DSel::default(),
@@ -767,6 +827,45 @@ impl<E: Engine> Batch<E> {
             round_no: 0,
             cur_round: -1,
             cur_active: 0,
+            dsp_on: false,
+            dsp_kv: DSP_KX as i32,
+            dsp_sl: DspSpecLen::default(),
+            dsp_sel: DspSpecLen::default(),
+            dsp_start_cand: 0,
+            dsp_lazy_dfl: false,
+            dsp_lazy_mtp: false,
+            dsp_fast_cal: 0.0,
+            dsp_cont_p: false,
+            dsp_promote_warm: 24,
+            dsp_det_debug: false,
+            dsp_mtp_handoff: 0.0,
+            dsp_pld: 0,
+            dsp_mtp_probe: 0,
+            dsp_pld_min_ctx: 0,
+            dsp_fix_dfl_sync: 0,
+            dsp_dsel_ctx: false,
+            dsp_pld_val: 0,
+            dsp_fc_dec: 0.0,
+            dsp_fc_prior: 0.0,
+            dsp_conc_max: 0,
+            dsp_conc_mb: 32,
+            dsp_conc_dms: 0.0,
+            dsp_conc_m48_min_s: 5,
+            dsp_conc_mtp: false,
+            dsp_conc_last_n: 0,
+            dsp_conc_since: 0,
+            dsp_conc_probe_n: 0,
+            dsp_conc_dsp_tok: 0.0,
+            dsp_conc_dsp_ms: 0.0,
+            dsp_conc_mtp_tok: 0.0,
+            dsp_conc_mtp_ms: 0.0,
+            dsp_probe_extra: 6.5,
+            dsp_age_r: 0.95,
+            dsp_sn: 0.0,
+            dsp_st_tok: 0.0,
+            dsp_sc: 0.0,
+            dsp_slots: vec![DspSt::default(); slots],
+            dsp_pld_idx: vec![PldIndex::default(); slots],
             st: vec![St::default(); slots],
             stats: vec![Stats::default(); slots],
             sm: StepBuf::default(),
@@ -785,6 +884,7 @@ impl<E: Engine> Batch<E> {
     pub fn set_mtp_sessions(&mut self, n: i32) {
         self.mtp_sessions = n;
     }
+    pub fn set_solo_engine(&mut self, on: bool) { self.solo_engine = on; }
     pub fn set_sess_drafts(&mut self, on: bool) {
         self.sess_drafts = on;
     }
@@ -825,6 +925,154 @@ impl<E: Engine> Batch<E> {
     }
     pub fn set_dfl_verify_cap(&mut self, cap: f64) {
         self.dfl_verify_cap = if cap.is_finite() && cap > 0.0 { cap.min(1.0) } else { 0.0 };
+    }
+    pub fn dspine(&mut self, cfg: &CDspCfg) {
+        self.dsp_on = cfg.on;
+        self.dsp_kv = cfg.kv.clamp(1, DSP_KX as i32);
+        let table_long = if cfg.table_long[1] > 0.0 { cfg.table_long } else { cfg.table };
+        let mut sl = DspSpecLen {
+            on: cfg.adaptive,
+            draft_round: cfg.draft_round,
+            table: cfg.table,
+            table_long,
+            ..DspSpecLen::default()
+        };
+        if cfg.n_levels > 0 {
+            let n = (cfg.n_levels as usize).min(cfg.levels.len());
+            sl.set_levels(&cfg.levels[..n]);
+        } else {
+            let lv: Vec<i32> = (1..=self.dsp_kv).collect();
+            sl.set_levels(&lv);
+        }
+        self.dsp_sl = sl;
+        self.dsp_sel = sl.fresh();
+        self.dsp_sel.on = true;
+        self.dsp_start_cand = cfg.start_cand;
+        self.dsp_lazy_dfl = cfg.lazy_dfl;
+        self.dsp_lazy_mtp = cfg.lazy_mtp;
+        self.dsp_fast_cal = if cfg.fast_cal.is_finite() && cfg.fast_cal > 0.0 { cfg.fast_cal } else { 0.0 };
+        self.dsp_cont_p = cfg.cont_p;
+        self.dsp_promote_warm = if cfg.promote_warm >= 1 { cfg.promote_warm } else { 24 };
+        if cfg.bucket_decay.is_finite() && cfg.bucket_decay >= 0.5 && cfg.bucket_decay <= 1.0 {
+            self.dsp_sl.bucket_decay = cfg.bucket_decay;
+            self.dsp_sel.bucket_decay = cfg.bucket_decay;
+        }
+        let dlp = if !cfg.det_debug && cfg.direct_lp.is_finite() && cfg.direct_lp > 0.0 {
+            cfg.direct_lp.clamp(0.01, 10.0)
+        } else {
+            0.0
+        };
+        self.dsp_sl.direct_lp = dlp;
+        self.dsp_sel.direct_lp = dlp;
+        let psl = if !cfg.det_debug && dlp > 0.0 && cfg.pos_slope.is_finite() && cfg.pos_slope != 0.0 {
+            cfg.pos_slope.clamp(-0.15, 0.15)
+        } else {
+            0.0
+        };
+        self.dsp_sl.pos_slope = psl;
+        self.dsp_sel.pos_slope = psl;
+        self.dsp_det_debug = cfg.det_debug;
+        self.dsp_mtp_handoff = if !self.dsp_det_debug && cfg.mtp_handoff.is_finite() && cfg.mtp_handoff > 0.0 {
+            cfg.mtp_handoff
+        } else {
+            0.0
+        };
+        self.dsp_pld = if !self.dsp_det_debug && cfg.pld > 0 { cfg.pld.clamp(6, 64) } else { 0 };
+        self.dsp_mtp_probe = if !self.dsp_det_debug && cfg.mtp_probe > 0 { cfg.mtp_probe.clamp(1, 256) } else { 0 };
+        self.dsp_pld_min_ctx = if !self.dsp_det_debug && cfg.pld_min_ctx > 0 { cfg.pld_min_ctx.clamp(1, 65536) } else { 0 };
+        self.dsp_fix_dfl_sync = if !self.dsp_det_debug && cfg.fix_dfl_sync > 0 { cfg.fix_dfl_sync.clamp(1, 65536) } else { 0 };
+        self.dsp_dsel_ctx = !self.dsp_det_debug && cfg.dsel_ctx;
+        self.dsp_pld_val = if !self.dsp_det_debug && cfg.pld_val > 0 { cfg.pld_val.clamp(6, 32) } else { 0 };
+        self.dsp_fc_dec = if !self.dsp_det_debug && cfg.fc_dec.is_finite() && cfg.fc_dec > 0.0 { cfg.fc_dec.clamp(0.10, 0.99) } else { 0.0 };
+        self.dsp_fc_prior = if !self.dsp_det_debug && cfg.fc_prior.is_finite() && cfg.fc_prior > 0.0 { cfg.fc_prior.clamp(0.05, 10.0) } else { 0.0 };
+        self.dsp_conc_max = if !self.dsp_det_debug && cfg.conc_max >= 2 { cfg.conc_max.clamp(2, DSP_BATCH_MAX as i32) } else { 0 };
+        self.dsp_conc_mb = if cfg.conc_mb >= 16 { cfg.conc_mb.min(self.max_rows) } else { 32.min(self.max_rows) };
+        self.dsp_conc_dms = if cfg.conc_dms.is_finite() && cfg.conc_dms > 0.0 { cfg.conc_dms } else { 0.0 };
+        self.dsp_conc_m48_min_s = cfg.conc_m48_min_s.clamp(0, DSP_BATCH_MAX as i32);
+        self.dsp_sl.conc_slope = if cfg.conc_slope.is_finite() && cfg.conc_slope > 0.0 { cfg.conc_slope } else { 0.65 };
+        self.dsp_sl.conc_v16 = if cfg.conc_v16.is_finite() && cfg.conc_v16 > 0.0 { cfg.conc_v16 } else { 0.0 };
+        if self.dsp_conc_max >= 2 {
+            for s in [&mut self.sm, &mut self.sd, &mut self.sc] {
+                s.sess.reserve(self.slots);
+                s.row0.reserve(self.slots);
+                s.rows.reserve(self.slots);
+                s.ctx.reserve(self.slots);
+                s.ev.reserve(self.slots);
+                s.r.reserve(self.max_rows as usize);
+            }
+            for t in [&mut self.tm, &mut self.td, &mut self.tc] {
+                t.reserve(self.max_rows as usize);
+            }
+        }
+        if self.dsp_det_debug {
+            self.dsp_sl.on = false;
+            self.dsp_sl.direct_lp = 0.0;
+            self.dsp_sel.direct_lp = 0.0;
+            self.dsp_sl.pos_slope = 0.0;
+            self.dsp_sel.pos_slope = 0.0;
+            self.dsp_fast_cal = 0.0;
+            self.dsp_cont_p = false;
+            self.fresh_spec = true;
+        }
+        self.dsp_probe_extra = cfg.probe_extra;
+        self.dsp_age_r = cfg.age_r;
+    }
+    fn dsp_pld_try(&mut self, qu: usize) -> Option<(i32, [i32; DSP_B])> {
+        if self.dsp_pld <= 0 || self.dsp_det_debug || !self.st[qu].ins_tokens.is_empty() {
+            return None;
+        }
+        let x = &self.st[qu];
+        if self.dsp_pld_min_ctx > 0 && x.n < self.dsp_pld_min_ctx {
+            return None;
+        }
+        let gen = (x.tokens.len() as i32 - x.n).max(0);
+        let rem = (x.n_gen - gen).max(0);
+        if rem < 5 {
+            return None;
+        }
+        let max_k = self.dsp_kv.min(rem - 1).min(DSP_KX as i32) as usize;
+        let p_min = self.dsp_pld as usize;
+        let g_min = (p_min * 2).max(32);
+        self.dsp_pld_idx[qu].lookup(&x.tokens, x.n as usize, p_min, g_min, max_k)
+    }
+    fn dsp_pld_val_try(&mut self, qu: usize) -> Option<(i32, [i32; DSP_B])> {
+        if self.dsp_pld_val <= 0 || self.dsp_det_debug || !self.st[qu].ins_tokens.is_empty() {
+            return None;
+        }
+        let x = &self.st[qu];
+        if self.dsp_pld_min_ctx > 0 && x.n < self.dsp_pld_min_ctx {
+            return None;
+        }
+        let gen = (x.tokens.len() as i32 - x.n).max(0);
+        let rem = (x.n_gen - gen).max(0);
+        if rem < 5 {
+            return None;
+        }
+        let max_k = self.dsp_kv.min(rem - 1).min(DSP_KX as i32) as usize;
+        let p_min = self.dsp_pld_val as usize;
+        let g_min = (p_min * 2).max(16);
+        let (pk, match_len, ptok) = self.dsp_pld_idx[qu].lookup_len(&x.tokens, x.n as usize, p_min, g_min, max_k)?;
+        let sd = &self.dsp_slots[qu].sd;
+        if ptok[1] != sd[1] {
+            return None;
+        }
+        let k_use = if pk >= 2 && ptok[2] == sd[2] {
+            pk
+        } else {
+            pk.min((match_len as i32).max(8))
+        };
+        Some((k_use, ptok))
+    }
+    pub fn dsp_stats(&self, q: i32) -> CDspStats {
+        let d = &self.dsp_slots[q as usize];
+        CDspStats {
+            dsp_rounds: d.dsp_rounds,
+            dsp_drafted: d.dsp_drafted,
+            dsp_tokens: d.dsp_tokens,
+            cand: d.cand,
+            pld_rounds: d.pld_rounds,
+            pld_tokens: d.pld_tokens,
+        }
     }
     pub fn dsel(&mut self, d: DSel) {
         self.sel = d;
@@ -1053,33 +1301,48 @@ impl<E: Engine> Batch<E> {
         let qu = q as usize;
         {
             let x = &self.st[qu];
-            if self.reuse.mode < 2 || !self.e.has_dfl() || !self.active(q) || x.dfl || x.force >= 0 {
+            let has_blk = self.e.has_dfl() || (self.dsp_on && self.e.has_dsp());
+            if self.reuse.mode < 2 || !has_blk || !self.active(q) || x.dfl || x.force >= 0 {
                 return;
             }
         }
-        for o in 0..self.slots as i32 {
-            if o != q && self.active(o) {
-                return;
-            }
+        let active_n = (0..self.slots as i32).filter(|&o| o != q && self.active(o)).count() + 1;
+        let solo_prom = active_n == 1;
+        if !solo_prom && !(self.dsp_on && self.dsp_conc_max >= 2 && self.e.has_dsp_batch() && active_n <= self.dsp_conc_max as usize && self.dsp_slots[qu].ring_ready) {
+            return;
         }
+        let min_warm = if self.dsp_on { self.dsp_promote_warm.max(1) } else { 1 };
         let x = &mut self.st[qu];
         x.dfl = true;
         x.mtp = true;
         x.lo = x.tokens.len() as i32 - 1;
-        x.warm = x.lo + self.reuse.min.max(1);
+        x.warm = x.lo + self.reuse.min.max(min_warm);
         x.pb = -1;
         x.since = 0;
         x.mn = 0;
         let (lo, warm) = (x.lo, x.warm);
-        if self.sel.on {
-            self.restart();
-        }
-        if self.ng.t.is_some() {
-            self.ng_fresh();
+        if solo_prom {
+            if self.sel.on {
+                self.restart();
+            }
+            if self.ng.t.is_some() {
+                self.ng_fresh();
+            }
         }
         let s = &mut self.stats[qu];
-        if s.acc.len() < DFL_B {
-            s.acc.resize(DFL_B, 0);
+        let want_acc = if self.dsp_on { DSP_B } else { DFL_B };
+        if s.acc.len() < want_acc {
+            s.acc.resize(want_acc, 0);
+        }
+        if self.dsp_on {
+            let keep_ring = !solo_prom && self.dsp_slots[qu].ring_ready;
+            let prev_lo = self.dsp_slots[qu].lo;
+            self.dsp_slots[qu].reset();
+            self.dsp_pld_idx[qu].clear();
+            self.dsp_slots[qu].cand = if keep_ring { CAND_DSP } else { CAND_MTP };
+            self.dsp_slots[qu].lo = if keep_ring { prev_lo } else { lo };
+            self.dsp_slots[qu].ring_ready = keep_ring;
+            self.dsp_slots[qu].dfl_synced = if keep_ring { false } else { !self.dsp_lazy_dfl };
         }
         s.promoted = lo;
         s.dfl_lo = lo;
@@ -1087,19 +1350,76 @@ impl<E: Engine> Batch<E> {
         self.ring.set(q, lo, lo, lo - 1);
     }
 
+    /// Replay any lazily-deferred MTP DRAFT rows for slot q from GPU mtp_x_ring (via dsp phase=3).
+    fn sync_mtp(&mut self, q: i32) -> Res<()> {
+        let qu = q as usize;
+        let from = self.dsp_slots[qu].mtp_defer_from;
+        let to = self.dsp_slots[qu].mtp_defer_to;
+        if from < 0 || to <= from || self.k <= 0 {
+            self.dsp_slots[qu].mtp_defer_from = -1;
+            self.dsp_slots[qu].mtp_defer_to = -1;
+            return Ok(());
+        }
+        let max_m = (self.max_rows as i32).min(16).max(1);
+        let (cur_round, cur_active) = (self.cur_round, self.cur_active);
+        let mut p0 = from;
+        while p0 < to {
+            let m = max_m.min(to - p0);
+            if self.e.has_dsp() {
+                let copy_req = DflReq { sess: q, rows: m, pos0: p0, tok0: 0, lo: 0, query: false, phase: 3 };
+                self.e.dsp(&copy_req)?;
+            }
+            self.sd.begin(DRAFT, cur_round, cur_active).event = ROUND;
+            {
+                let x = &self.st[qu];
+                self.sd.draft_rows(q, ROUND, p0, &x.tokens, (p0 + 1) as usize, m as usize);
+            }
+            self.sd.cls = row_class(self.sd.m());
+            self.check(&self.sd)?;
+            run_step(&self.e, &self.sd, &mut self.td)?;
+            p0 += m;
+            if p0 == to {
+                self.st[qu].d[1] = self.td[(m - 1) as usize];
+                let lp = self.dlp(qu, 1, m - 1)?;
+                self.st[qu].dlm[1] = lp;
+            }
+        }
+        self.dsp_slots[qu].mtp_defer_from = -1;
+        self.dsp_slots[qu].mtp_defer_to = -1;
+        Ok(())
+    }
+
     /// a second session is resident: every DFlash2 session goes to MTP (the K-1 chain steps), before the next round
     pub fn demote(&mut self) -> Res<()> {
         for q in 0..self.slots as i32 {
             let qu = q as usize;
             if self.st[qu].dfl && self.active(q) {
-                self.st[qu].dfl = false;
-                if !self.st[qu].mtp && self.st[qu].force < 0 {
-                    self.chain(&[q], &[ROUND], self.k, 1)?;
-                } else if self.st[qu].k < self.k && self.st[qu].force < 0 {
-                    let j0 = self.st[qu].k;
-                    self.chain(&[q], &[ROUND], self.k, j0)?;
+                if self.dsp_on && self.dsp_slots[qu].mtp_hole {
+                    self.st[qu].dfl = false;
+                    self.st[qu].k = 0;
+                    self.st[qu].mtp = false;
+                } else {
+                    if self.dsp_on && self.dsp_slots[qu].mtp_defer_from >= 0 {
+                        self.sync_mtp(q)?;
+                    }
+                    self.st[qu].dfl = false;
+                    if !self.st[qu].mtp && self.st[qu].force < 0 {
+                        self.chain(&[q], &[ROUND], self.k, 1)?;
+                    } else if self.st[qu].k < self.k && self.st[qu].force < 0 {
+                        let j0 = self.st[qu].k;
+                        self.chain(&[q], &[ROUND], self.k, j0)?;
+                    }
+                    self.st[qu].mtp = false;
                 }
-                self.st[qu].mtp = false;
+                if self.dsp_on {
+                    self.dsp_slots[qu].cand = CAND_MTP;
+                    self.dsp_slots[qu].spb = -1;
+                    self.dsp_slots[qu].pld_k = 0;
+                    self.dsp_slots[qu].pld_tier = 0;
+                    self.dsp_slots[qu].dsp_have = false;
+                    self.dsp_slots[qu].dsp_have_k = 0;
+                    self.dsp_pld_idx[qu].clear();
+                }
             }
         }
         Ok(())
@@ -1120,7 +1440,7 @@ impl<E: Engine> Batch<E> {
             return Ok(false);
         }
         // With a session cap a round past mtp_max_sess() drafts nothing, so it needs one row a session
-        let rows = if self.mtp_sessions > 0 || (self.waterfill && act.len() >= 2) { act.len() as i64 } else { act.len() as i64 * (self.k as i64 + 1) };
+        let rows = if self.mtp_sessions > 0 || ((self.waterfill || self.dsp_conc_max >= 2) && act.len() >= 2) { act.len() as i64 } else { act.len() as i64 * (self.k as i64 + 1) };
         if rows > self.max_rows as i64 {
             return Err(Stop::Refused(format!(
                 "s2: {} sessions need {} rows > max rows {}",
@@ -1148,11 +1468,35 @@ impl<E: Engine> Batch<E> {
             self.cur_active = 0;
             return Ok(true);
         }
-        if live.len() == 1 && self.st[live.v[0] as usize].dfl {
-            self.round_dfl(live.v[0])?;
+        if live.len() == 1 && self.st[live.v[0] as usize].dfl && self.solo_engine {
+            self.dsp_conc_dsel_reset(0);
+            if self.dsp_on {
+                self.round_dfl_tandem(live.v[0])?;
+            } else {
+                self.round_dfl(live.v[0])?;
+            }
         } else {
-            self.demote()?;
-            if self.ks.solo && live.len() > 1 && !self.waterfill {
+            let keep_dsp = self.dsp_on
+                && self.dsp_conc_max >= 2
+                && self.e.has_dsp_batch()
+                && live.len() >= 2
+                && live.len() <= self.dsp_conc_max as usize;
+            if !keep_dsp {
+                self.dsp_conc_dsel_reset(0);
+                self.demote()?;
+            } else {
+                for &q in live.as_slice() {
+                    // Solo lazy MTP skipped DRAFT rows for this slot; mark an MTP KV hole
+                    // before clearing solo-only replay state so MTP DRAFT never runs past draft_end.
+                    let ds = &mut self.dsp_slots[q as usize];
+                    if ds.mtp_defer_from >= 0 {
+                        ds.mtp_hole = true;
+                        ds.mtp_defer_from = -1;
+                        ds.mtp_defer_to = -1;
+                    }
+                }
+            }
+            if self.ks.solo && live.len() > 1 && !self.waterfill && !keep_dsp {
                 self.complete(live.as_slice())?;
             }
             self.round_all(live.as_slice())?;
@@ -1160,6 +1504,207 @@ impl<E: Engine> Batch<E> {
         self.cur_round = -1;
         self.cur_active = 0;
         Ok(true)
+    }
+
+    fn dsp_conc_dsel_reset(&mut self, n_act: i32) {
+        self.dsp_conc_mtp = false;
+        self.dsp_conc_last_n = n_act;
+        self.dsp_conc_since = 0;
+        self.dsp_conc_probe_n = 0;
+        self.dsp_conc_dsp_tok = 0.0;
+        self.dsp_conc_dsp_ms = 0.0;
+        self.dsp_conc_mtp_tok = 0.0;
+        self.dsp_conc_mtp_ms = 0.0;
+    }
+
+    fn dsp_conc_prob(&self, qu: usize, j: usize, lp: f32) -> f64 {
+        let mr = if self.dsp_fast_cal > 0.0 {
+            let ds = &self.dsp_slots[qu];
+            let (prior, lo, hi) = if self.dsp_sl.direct_lp > 0.0 { (1.0, 0.22, 4.25) } else { (4.0, 0.65, 1.80) };
+            let raw = ((ds.cal_miss_got + prior) / (ds.cal_miss_pred + prior)).clamp(lo, hi);
+            1.0 + self.dsp_fast_cal * (raw - 1.0)
+        } else {
+            1.0
+        };
+        self.dsp_sl.cond_cal(j, lp, mr, self.dsp_cont_p).clamp(0.01, 0.999)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn shared_pool_dsp(
+        &self,
+        act: &[i32],
+        conc_dsp: bool,
+        tok: &mut [[i32; DSP_B]; MAX_SLOTS],
+        prob: &mut [[f64; DSP_B]; MAX_SLOTS],
+        avail: &mut [i32; MAX_SLOTS],
+        ng_used: &mut [[bool; DSP_B]; MAX_SLOTS],
+        dsp_used: &mut [bool; MAX_SLOTS],
+    ) -> i32 {
+        let mut n_dsp = 0i32;
+        let max_extra = (self.max_rows - act.len() as i32).max(0) as usize;
+        for &q in act {
+            let qu = q as usize;
+            let x = &self.st[qu];
+            let ds = &self.dsp_slots[qu];
+            if conc_dsp && !self.dsp_conc_mtp && x.dfl && ds.dsp_have && ds.dsp_have_k > 0 {
+                let cap = ds.dsp_have_k.min(self.dsp_kv).clamp(0, DSP_KX as i32) as usize;
+                let cap = cap.min(max_extra);
+                for j in 1..=cap {
+                    tok[qu][j] = ds.sd[j];
+                    prob[qu][j] = self.dsp_conc_prob(qu, j, ds.sl[j]);
+                    ng_used[qu][j] = false;
+                }
+                avail[qu] = cap as i32;
+                dsp_used[qu] = true;
+                n_dsp += 1;
+                continue;
+            }
+            let mtp = if self.dsp_on && ds.mtp_hole { 0 } else { x.k.min(self.k).clamp(0, 7) as usize };
+            let cap = if self.ng.t.is_some() { self.ng.kmax.max(mtp as i32).min(7) as usize } else { mtp };
+            let cap = cap.min(max_extra);
+            let mut ctx = [0; crate::ngram::NMAX + DFL_B];
+            let start = x.tokens.len().saturating_sub(crate::ngram::NMAX);
+            let mut len = x.tokens.len() - start;
+            ctx[..len].copy_from_slice(&x.tokens[start..]);
+            let mut same = true;
+            for j in 1..=cap {
+                let mp = if same && j <= mtp { Some((x.d[j], self.shared_prob(qu, j, self.wf_lp[qu][j]))) } else { None };
+                let np = self.ng.t.as_ref().and_then(|t| {
+                    if j > self.ng.kmax as usize { return None; }
+                    t.next(&ctx[..len]).map(|(v, p)| (v, t.conf(p).clamp(0.0, 1.0)))
+                });
+                let (v, p, ng) = match (mp, np) {
+                    (Some((mv, mp_p)), Some((nv, np_p))) => {
+                        if nv == mv { (mv, mp_p.max(np_p), false) }
+                        else if np_p > mp_p { same = false; (nv, np_p, true) }
+                        else { (mv, mp_p, false) }
+                    }
+                    (Some((mv, mp_p)), None) => (mv, mp_p, false),
+                    (None, Some((nv, np_p))) => { same = false; (nv, np_p, true) }
+                    (None, None) => break,
+                };
+                tok[qu][j] = v;
+                prob[qu][j] = p;
+                ng_used[qu][j] = ng;
+                avail[qu] = j as i32;
+                ctx[len] = v;
+                len += 1;
+            }
+        }
+        n_dsp
+    }
+
+    fn kwaterfill_dsp(
+        &self,
+        act: &[i32],
+        prob: &[[f64; DSP_B]; MAX_SLOTS],
+        avail: &[i32; MAX_SLOTS],
+        max_ctx: i32,
+        conc_dsp_n: i32,
+        out: &mut [i32; MAX_SLOTS],
+    ) -> f64 {
+        let mut kq = [0; MAX_SLOTS];
+        let mut reach = [1.0; MAX_SLOTS];
+        let mut expected = [0.0; 65];
+        let mut m = act.len() as i32;
+        let mut e = m as f64;
+        let lo = if conc_dsp_n > 0 { 0 } else { self.ks.b.kmin.clamp(0, self.k).min((self.max_rows / m - 1).max(0)) };
+        for &q in act {
+            let q = q as usize;
+            for j in 1..=lo.min(avail[q]) as usize {
+                reach[q] *= prob[q][j];
+                e += reach[q];
+                kq[q] += 1;
+                m += 1;
+            }
+        }
+        let dsp_draft_ms = if conc_dsp_n > 0 {
+            if self.dsp_conc_dms > 0.0 { self.dsp_conc_dms } else { self.dsp_sl.draft_round * 1.10 }
+        } else {
+            0.0
+        };
+        let need_mtp_tail = conc_dsp_n < act.len() as i32;
+        let mut best = -1.0;
+        loop {
+            expected[m as usize] = e;
+            let ms = if conc_dsp_n > 0 {
+                let vms = self.dsp_sl.verify_ms_ctx_wide(m, max_ctx);
+                let mtp_ms = if need_mtp_tail {
+                    let depth = act.iter().map(|&q| kq[q as usize].min(self.k)).max().unwrap_or(0).max(1);
+                    self.draft_chain_ms(act, depth)
+                } else {
+                    0.0
+                };
+                vms + dsp_draft_ms + mtp_ms
+            } else {
+                let depth = act.iter().map(|&q| kq[q as usize].min(self.k)).max().unwrap_or(0).max(1);
+                self.shared_verify_ms(m) + self.draft_chain_ms(act, depth)
+            };
+            let rate = expected[m as usize] / ms;
+            if best < 0.0 || rate > best * (1.0 + self.wf_margin) {
+                best = rate;
+                *out = kq;
+            }
+            if m >= self.max_rows { break; }
+            let mut pick = None;
+            let mut gain = -1.0;
+            for &q in act {
+                let q = q as usize;
+                if kq[q] < avail[q] {
+                    let v = reach[q] * prob[q][kq[q] as usize + 1];
+                    if v > gain { gain = v; pick = Some(q); }
+                }
+            }
+            let Some(q) = pick else { break };
+            kq[q] += 1;
+            reach[q] = gain;
+            e += gain;
+            m += 1;
+        }
+        best
+    }
+
+    fn dsp_conc_observe(&mut self, n_act: i32, round_toks: i32, round_ms: f64, used_dsp: bool, allow_mtp: bool) {
+        let f = 0.90;
+        if used_dsp {
+            self.dsp_conc_dsp_tok = self.dsp_conc_dsp_tok * f + round_toks as f64;
+            self.dsp_conc_dsp_ms = self.dsp_conc_dsp_ms * f + round_ms;
+        } else {
+            self.dsp_conc_mtp_tok = self.dsp_conc_mtp_tok * f + round_toks as f64;
+            self.dsp_conc_mtp_ms = self.dsp_conc_mtp_ms * f + round_ms;
+        }
+        self.dsp_conc_since += 1;
+        if self.dsp_conc_probe_n > 0 {
+            self.dsp_conc_probe_n -= 1;
+            if self.dsp_conc_probe_n == 0 && self.dsp_conc_dsp_ms > 0.0 && self.dsp_conc_mtp_ms > 0.0 {
+                let rd = self.dsp_conc_dsp_tok / self.dsp_conc_dsp_ms;
+                let rm = self.dsp_conc_mtp_tok / self.dsp_conc_mtp_ms;
+                self.dsp_conc_mtp = rm > rd * 1.03;
+                self.dsp_conc_since = 0;
+            }
+            return;
+        }
+        if !self.dsp_conc_mtp {
+            // MTP (k<=2) accepts <=2 drafts/sess + costs >= draft_round. Only probe MTP if no slot skipped MTP DRAFT (no KV hole).
+            if allow_mtp && self.dsp_conc_since >= 12 && self.k > 0 {
+                let mean_tok_per_sess = (round_toks as f64) / (n_act.max(1) as f64);
+                let avg_dsp_tok_per_round = if self.dsp_conc_dsp_ms > 0.0 {
+                    (self.dsp_conc_dsp_tok / self.dsp_conc_dsp_ms) * round_ms / (n_act.max(1) as f64)
+                } else {
+                    3.0
+                };
+                if mean_tok_per_sess < 2.8 && avg_dsp_tok_per_round < 2.9 {
+                    self.dsp_conc_mtp = true;
+                    self.dsp_conc_probe_n = 4;
+                    self.dsp_conc_since = 0;
+                }
+            }
+        } else if self.dsp_conc_since >= 24 {
+            // Re-probe DSpine periodically while on MTP
+            self.dsp_conc_mtp = false;
+            self.dsp_conc_probe_n = 4;
+            self.dsp_conc_since = 0;
+        }
     }
 
     fn round_all(&mut self, act: &[i32]) -> Res<()> {
@@ -1173,7 +1718,16 @@ impl<E: Engine> Batch<E> {
             }
         }
         let mut base = [0i32; MAX_SLOTS];
-        let wf = self.waterfill && act.len() >= 2;
+        let max_ctx_act = act.iter().map(|&q| self.st[q as usize].base()).max().unwrap_or(0);
+        let conc_dsp = self.dsp_on
+            && self.dsp_conc_max >= 2
+            && self.e.has_dsp_batch()
+            && act.len() >= 2
+            && act.len() <= self.dsp_conc_max as usize;
+        if conc_dsp && act.len() as i32 != self.dsp_conc_last_n {
+            self.dsp_conc_dsel_reset(act.len() as i32);
+        }
+        let wf = (self.waterfill || conc_dsp) && act.len() >= 2;
         let mtp_on = self.k > 0 && (wf || act.len() as i64 <= self.mtp_max_sess() as i64);
         let mut k = if mtp_on { self.k } else { 0 };
         if mtp_on && self.sess_drafts {
@@ -1190,14 +1744,29 @@ impl<E: Engine> Batch<E> {
         let xr = mtp_on && self.ks.b.mode != 0 && self.ks.b.explore != 0 && cur_round % self.ks.b.explore as i64 == 0;
         let solo = mtp_on && self.ksolo(act.len());
         let mut pe = 0.0;
-        let mut pool = [[0i32; DFL_B]; MAX_SLOTS];
-        let mut prob = [[0.0f64; DFL_B]; MAX_SLOTS];
+        let mut pool = [[0i32; DSP_B]; MAX_SLOTS];
+        let mut prob = [[0.0f64; DSP_B]; MAX_SLOTS];
         let mut avail = [0i32; MAX_SLOTS];
-        let mut ng_used = [[false; DFL_B]; MAX_SLOTS];
+        let mut ng_used = [[false; DSP_B]; MAX_SLOTS];
+        let mut dsp_used = [false; MAX_SLOTS];
+        let mut conc_dsp_n = 0i32;
         if wf {
-            self.shared_pool(act, &mut pool, &mut prob, &mut avail, &mut ng_used);
-            // Waterfill supersedes KStopB's threshold/explore choices: all widths are captured.
-            self.kwaterfill(act, &prob, &avail, &mut kq);
+            if conc_dsp {
+                conc_dsp_n = self.shared_pool_dsp(act, true, &mut pool, &mut prob, &mut avail, &mut ng_used, &mut dsp_used);
+                self.kwaterfill_dsp(act, &prob, &avail, max_ctx_act, conc_dsp_n, &mut kq);
+            } else {
+                let mut pool8 = [[0i32; DFL_B]; MAX_SLOTS];
+                let mut prob8 = [[0.0f64; DFL_B]; MAX_SLOTS];
+                let mut ng8 = [[false; DFL_B]; MAX_SLOTS];
+                self.shared_pool(act, &mut pool8, &mut prob8, &mut avail, &mut ng8);
+                self.kwaterfill(act, &prob8, &avail, &mut kq);
+                for &q in act {
+                    let qu = q as usize;
+                    pool[qu][..DFL_B].copy_from_slice(&pool8[qu]);
+                    prob[qu][..DFL_B].copy_from_slice(&prob8[qu]);
+                    ng_used[qu][..DFL_B].copy_from_slice(&ng8[qu]);
+                }
+            }
         } else if solo {
             kq[act[0] as usize] = self.kverify(act[0], &mut pe);
         } else if mtp_on && self.ks.b.mode != 0 {
@@ -1227,10 +1796,15 @@ impl<E: Engine> Batch<E> {
         }
         let mut on = Slots::new();
         let mut acc = [0i32; MAX_SLOTS];
+        let mut src_row0 = [0i32; MAX_SLOTS];
+        let mut bonus_tok = [0i32; MAX_SLOTS];
+        let mut round_toks = 0i32;
+        let m_verify = self.sm.m();
         for i in 0..self.sm.sess.len() {
             let q = self.sm.sess[i];
             let qu = q as usize;
             let r0 = self.sm.row0[i] as usize;
+            src_row0[qu] = self.sm.row0[i];
             let kv = kq[qu];
             let mut a = 0;
             {
@@ -1241,14 +1815,36 @@ impl<E: Engine> Batch<E> {
                 }
             }
             aq[qu] = a;
+            round_toks += a + 1;
+            bonus_tok[qu] = self.tm[r0 + a as usize];
             let (c, kept) = commit(&mut self.st[qu], &mut self.stats[qu], &self.tm[r0..r0 + (a + 1) as usize]);
-            self.sl[qu].observe(kv, a, None, 0.0);
+            if dsp_used[qu] {
+                let sl = self.dsp_slots[qu].sl;
+                let miss_pred: f64 = (1..=(a + 1).min(kv) as usize)
+                    .map(|j| 1.0 - self.dsp_conc_prob(qu, j, sl[j]))
+                    .sum();
+                let miss_got = if a < kv { 1.0 } else { 0.0 };
+                if self.dsp_sl.on {
+                    self.dsp_sl.observe(kv, a, Some(&sl), 0.0);
+                }
+                let ds = &mut self.dsp_slots[qu];
+                ds.cal_miss_got = ds.cal_miss_got * 0.90 + miss_got;
+                ds.cal_miss_pred = ds.cal_miss_pred * 0.90 + miss_pred;
+                ds.dsp_rounds += 1;
+                ds.dsp_drafted += kv as i64;
+                ds.dsp_tokens += (a + 1) as i64;
+            } else {
+                self.sl[qu].observe(kv, a, None, 0.0);
+            }
             if self.e.has_round() {
                 self.e.round(q, self.stats[qu].rounds, base[qu], a, kv)?;
             }
             let s = &mut self.stats[qu];
             s.rounds += 1;
             s.tokens += (a + 1) as i64;
+            if a as usize >= s.acc.len() {
+                s.acc.resize(a as usize + 1, 0);
+            }
             s.acc[a as usize] += 1;
             s.drafted += kv as i64;
             if wf && ng_used[qu][1..=kv as usize].iter().any(|&v| v) {
@@ -1275,19 +1871,117 @@ impl<E: Engine> Batch<E> {
         if self.ks.log {
             self.klog(act, k, xr, &kq, &aq, &nd, &base); // the drafts' lp before the draft step replaces them
         }
+        if conc_dsp {
+            let used_dsp = conc_dsp_n > 0;
+            let obs_dms = if self.dsp_conc_dms > 0.0 { self.dsp_conc_dms } else { self.dsp_sl.draft_round * 1.10 };
+            let rms = self.dsp_sl.verify_ms_ctx_wide(m_verify, max_ctx_act)
+                + if used_dsp { obs_dms } else { self.draft_chain_ms(act, self.k.max(1)) };
+            let was_mtp = self.dsp_conc_mtp;
+            let any_hole = on.as_slice().iter().any(|&q| self.dsp_slots[q as usize].mtp_hole);
+            let allow_mtp_sw = !any_hole && !used_dsp;
+            self.dsp_conc_observe(act.len() as i32, round_toks, rms, used_dsp, allow_mtp_sw);
+            if !was_mtp && self.dsp_conc_mtp {
+                // Switching from Concurrent DSpine to MTP: zero k so MTP primes cleanly next round
+                for &q in on.as_slice() {
+                    self.st[q as usize].k = 0;
+                }
+            }
+        }
+        // Batched Concurrent DSpine drafting (1 single M <= 32 forward pass for all surviving DSpine sessions)
+        let mut dsp_on = Slots::new();
+        let mut mtp_on_list = Slots::new();
+        if conc_dsp {
+            for &q in on.as_slice() {
+                let qu = q as usize;
+                if self.st[qu].dfl {
+                    dsp_on.push(q);
+                    if self.dsp_conc_mtp && !self.dsp_slots[qu].mtp_hole {
+                        mtp_on_list.push(q);
+                    }
+                } else if !self.dsp_slots[qu].mtp_hole {
+                    mtp_on_list.push(q);
+                }
+            }
+            if !dsp_on.is_empty() {
+                let cnt = dsp_on.len() as i32;
+                let eff_mb = if self.dsp_conc_mb > 32 && self.dsp_conc_m48_min_s > 0 && cnt < self.dsp_conc_m48_min_s {
+                    32
+                } else {
+                    self.dsp_conc_mb
+                };
+                let bs = (eff_mb / cnt).min(DSP_B as i32);
+                let do_q = !self.dsp_conc_mtp;
+                let mut req = DspBatchReq { count: cnt, bs, query: do_q, phase: 0, ..DspBatchReq::default() };
+                for (j, &q) in dsp_on.as_slice().iter().enumerate() {
+                    let qu = q as usize;
+                    req.sess[j] = q;
+                    req.src_row0[j] = src_row0[qu];
+                    req.rows[j] = acc[qu] + 1;
+                    req.pos0[j] = base[qu];
+                    req.tok0[j] = bonus_tok[qu];
+                    req.lo[j] = self.dsp_slots[qu].lo;
+                }
+                let out = self.e.dsp_batch(&req)?;
+                for (j, &q) in dsp_on.as_slice().iter().enumerate() {
+                    let qu = q as usize;
+                    let ds = &mut self.dsp_slots[qu];
+                    if do_q {
+                        let bsu = bs as usize;
+                        ds.sd[1..bsu].copy_from_slice(&out.tok[j][1..bsu]);
+                        ds.sl[1..bsu].copy_from_slice(&out.lp[j][1..bsu]);
+                        ds.dsp_have = true;
+                        ds.dsp_have_k = bs - 1;
+                        ds.cand = CAND_DSP;
+                        self.st[qu].mtp = false;
+                        self.st[qu].warm = 0;
+                    } else {
+                        ds.dsp_have = false;
+                        ds.dsp_have_k = 0;
+                    }
+                }
+            }
+        } else {
+            for &q in on.as_slice() {
+                if !(self.dsp_on && self.dsp_slots[q as usize].mtp_hole) {
+                    mtp_on_list.push(q);
+                }
+            }
+        }
+        // Any active DSpine session whose MTP DRAFT is skipped on this concurrent round records an MTP KV hole
+        // so later transitions (conc -> solo, demote, forced) never invoke MTP DRAFT past PrefixReuse::draft_end.
+        if conc_dsp && !self.dsp_conc_mtp && self.k > 0 {
+            for &q in self.sm.sess.iter() {
+                let qu = q as usize;
+                if !self.st[qu].done && self.st[qu].dfl {
+                    self.dsp_slots[qu].mtp_hole = true;
+                    self.st[qu].k = 0;
+                }
+            }
+        }
         let t1 = if self.ks.log { Some(Instant::now()) } else { None };
         let mut dm = 0;
-        let ndraft = self.sm.sess.iter().filter(|&&q| !self.st[q as usize].done).count() as i64;
+        let skip_mtp_all = (conc_dsp && !self.dsp_conc_mtp && mtp_on_list.is_empty())
+            || (self.dsp_on && self.sm.sess.iter().all(|&q| self.st[q as usize].done || self.dsp_slots[q as usize].mtp_hole));
+        let ndraft = if skip_mtp_all {
+            0
+        } else {
+            self.sm.sess.iter().filter(|&&q| {
+                let qu = q as usize;
+                !self.st[qu].done
+                    && !(self.dsp_on && self.dsp_slots[qu].mtp_hole)
+                    && (!conc_dsp || self.dsp_conc_mtp || !self.st[qu].dfl)
+            }).count() as i64
+        };
         let mms = self.mtp_max_sess() as i64;
-        let draft_on = self.k > 0 && ndraft > 0 && (wf || (ndraft <= mms && on.len() as i64 <= mms));
+        let draft_on = !skip_mtp_all && self.k > 0 && ndraft > 0 && (wf || (ndraft <= mms && mtp_on_list.len() as i64 <= mms));
         if draft_on {
-            // first-form draft: one step, rows a+1 of each survivor
+            // first-form draft: one step, rows a+1 of each MTP survivor
             self.sd.begin(DRAFT, cur_round, cur_active).event = self.sm.event;
             for i in 0..self.sm.sess.len() {
                 let q = self.sm.sess[i];
                 let qu = q as usize;
                 let x = &self.st[qu];
-                if x.done {
+                if x.done || (self.dsp_on && self.dsp_slots[qu].mtp_hole) || (conc_dsp && !self.dsp_conc_mtp && x.dfl) {
                     continue;
                 }
                 let b1 = (base[qu] + 1) as usize;
@@ -1308,32 +2002,32 @@ impl<E: Engine> Batch<E> {
                 }
             }
         }
-        if draft_on {
+        if draft_on && !mtp_on_list.is_empty() {
             // the chain carries each survivor's own round class
             let mut evs = [0i32; MAX_SLOTS];
-            for (j, &q) in on.as_slice().iter().enumerate() {
+            for (j, &q) in mtp_on_list.as_slice().iter().enumerate() {
                 evs[j] = match self.sm.sess.iter().position(|&s| s == q) {
                     Some(i) => self.sm.ev[i],
                     None => self.sm.event,
                 };
             }
             let t2 = if self.ks.log { Some(Instant::now()) } else { None };
-            let kc = if solo && on.len() == 1 { 0 }
-                else if wf { self.shared_chain_depth(on.as_slice()) }
-                else { self.choose(on.as_slice()) };
-            if solo && on.len() == 1 {
-                self.kchain(on.v[0], evs[0])?;
+            let kc = if solo && mtp_on_list.len() == 1 { 0 }
+                else if wf { self.shared_chain_depth(mtp_on_list.as_slice()) }
+                else { self.choose(mtp_on_list.as_slice()) };
+            if solo && mtp_on_list.len() == 1 {
+                self.kchain(mtp_on_list.v[0], evs[0])?;
             } else {
-                self.chain(on.as_slice(), &evs[..on.len()], kc, 1)?;
+                self.chain(mtp_on_list.as_slice(), &evs[..mtp_on_list.len()], kc, 1)?;
             }
             if let (Some(t0), Some(t1), Some(t2)) = (t0, t1, t2) {
                 let t3 = Instant::now();
                 ms[1] = (t2 - t1).as_secs_f64() * 1e3;
                 ms[2] = (t3 - t2).as_secs_f64() * 1e3;
-                let nch = if on.is_empty() {
+                let nch = if mtp_on_list.is_empty() {
                     0
                 } else {
-                    (if solo && on.len() == 1 { self.st[on.v[0] as usize].k } else { kc }) - 1
+                    (if solo && mtp_on_list.len() == 1 { self.st[mtp_on_list.v[0] as usize].k } else { kc }) - 1
                 };
                 let mut l = String::new();
                 cfmt!(
@@ -1345,14 +2039,16 @@ impl<E: Engine> Batch<E> {
                     dm,
                     ms[2],
                     nch,
-                    on.len() as i32,
+                    mtp_on_list.len() as i32,
                     (t3 - t0).as_secs_f64() * 1e3
                 );
                 stderr_line(&l);
             }
         } else {
             for &q in on.as_slice() {
-                self.st[q as usize].k = 0;
+                if !conc_dsp || self.dsp_conc_mtp || !self.st[q as usize].dfl {
+                    self.st[q as usize].k = 0;
+                }
             }
         }
         Ok(())
@@ -1622,7 +2318,7 @@ impl<E: Engine> Batch<E> {
             dr[..DFL_B].copy_from_slice(&nd);
             k = nk;
         }
-        assert!((k as usize) < dr.len(), "s2: a round of more than 15 drafts");
+        k = k.clamp(0, (dr.len() - 1) as i32);
         let ev = if self.st[qu].rounds == 0 { DECODE1 } else { ROUND };
         self.sm.begin(MAIN, cur_round, cur_active).event = ev;
         {
@@ -2039,6 +2735,9 @@ impl<E: Engine> Batch<E> {
             }
         }
         let lo = self.st[qu].lo;
+        if self.dsp_on {
+            self.dsp_slots[qu].lo = lo;
+        }
         self.ring.set(q, lo, n - 1, n - 2);
         let x = &mut self.st[qu];
         if self.reuse.min != 0 && x.lo > 0 && n - x.lo < self.reuse.min {
@@ -2066,7 +2765,7 @@ impl<E: Engine> Batch<E> {
         if self.sel.model != 0 {
             // the round as drafted (x.k) and verified (k), at the table's cost: each rank's clock differs
             let f = self.sel.m.pos_decay;
-            let cost = self.mtp_cost(k, x.k);
+            let cost = self.mtp_cost_ctx(k, x.k, x.base());
             let s = &mut self.sel;
             s.rn = s.rn * f + 1.0;
             s.rc = s.rc * f + cost;
@@ -2110,9 +2809,15 @@ impl<E: Engine> Batch<E> {
         if b < n && b == have {
             return; // every committed position matched so far: wait for more
         }
-        self.sel.d.observe((b + 1).min(n), b, Some(&x.pl), 0.0);
+        let pl = x.pl;
+        self.sel.d.observe((b + 1).min(n), b, Some(&pl), 0.0);
         let dkv = self.dkv;
-        self.dfl_obs(b.min(dkv) + 1, dkv); // as a round verifying K drafts would have
+        let k_opt = if self.dsp_on && self.dsl.on {
+            self.dsl.choose(Some(&pl), dkv, dkv, None)
+        } else {
+            dkv
+        };
+        self.dfl_obs(b.min(k_opt) + 1, k_opt); // as a round verifying k_opt drafts would have
         self.st[qu].pb = -1;
     }
 
@@ -2147,7 +2852,17 @@ impl<E: Engine> Batch<E> {
     }
 
     /// DSel::model: an MTP round's tokens per ms under the confidence stop (s2_batch.h mtp_rate)
+    fn mtp_ctx_extra(&self, k: i32, ctx: i32) -> f64 {
+        if self.dsp_dsel_ctx && self.dsp_on && self.dsp_sl.on && ctx > 2048 {
+            (self.dsp_sl.verify_ms_ctx(k + 1, ctx) - self.dsp_sl.verify_ms_ctx(k + 1, 0)).max(0.0)
+        } else {
+            0.0
+        }
+    }
     fn mtp_rate(&self) -> f64 {
+        self.mtp_rate_ctx(0)
+    }
+    fn mtp_rate_ctx(&self, ctx: i32) -> f64 {
         let t = &self.sel.tab;
         let w = self.sel.prior;
         let mut g0 = t.g;
@@ -2161,14 +2876,15 @@ impl<E: Engine> Batch<E> {
         }
         let k0 = if t.k > 0.0 { t.k } else { self.k as f64 };
         let n0 = if t.n > 0.0 { t.n } else { dmax(self.k as f64, k0) };
-        let c0 = t.verify(k0 + 1.0) + t.m + t.e * (n0 - 1.0);
+        let c0 = t.verify(k0 + 1.0) + self.mtp_ctx_extra(k0.round() as i32, ctx) + t.m + t.e * (n0 - 1.0);
         let g = (self.sel.ag + w * g0) / (self.sel.an + w);
         let c = (self.sel.rc + w * c0) / (self.sel.rn + w);
-        (1.0 + self.sel.m.rate(1) * (1.0 + g)) / (c + t.p / self.sel.probe as f64)
+        let pr = if self.dsp_dsel_ctx && self.dsp_mtp_probe > 0 { self.dsp_mtp_probe } else { self.sel.probe };
+        (1.0 + self.sel.m.rate(1) * (1.0 + g)) / (c + t.p / pr as f64)
     }
-    fn mtp_cost(&self, k: i32, nd: i32) -> f64 {
+    fn mtp_cost_ctx(&self, k: i32, nd: i32, ctx: i32) -> f64 {
         let t = &self.sel.tab;
-        t.verify((k + 1) as f64) + t.m + t.e * (nd - 1).max(0) as f64
+        t.verify((k + 1) as f64) + self.mtp_ctx_extra(k, ctx) + t.m + t.e * (nd - 1).max(0) as f64
     }
     /// DSel::model: the table's costs in the drafter choice's estimates
     fn price(&mut self) {
@@ -2191,6 +2907,12 @@ impl<E: Engine> Batch<E> {
         s.dn = 0.0;
         s.dt = 0.0;
         s.dc = 0.0;
+        if self.dsp_on {
+            self.dsp_sel = self.dsp_sel.fresh();
+            self.dsp_sn = 0.0;
+            self.dsp_st_tok = 0.0;
+            self.dsp_sc = 0.0;
+        }
     }
     /// each request starts from the seeds, with dsl's verify table
     fn ng_fresh(&mut self) {
@@ -2298,22 +3020,55 @@ impl<E: Engine> Batch<E> {
         x.dfl = p.dflash;
         x.armed = p.ins_after >= 0;
         let dfl = x.dfl;
-        if dfl && self.sel.on {
+        let conc_admit = dfl && self.dsp_on && self.dsp_conc_max >= 2
+            && (0..self.slots as i32).any(|o| o != q && self.active(o));
+        if dfl && !conc_admit && self.sel.on {
             self.restart(); // the drafter choice learns each request afresh
         }
-        if dfl && self.ng.t.is_some() {
+        if dfl && !conc_admit && self.ng.t.is_some() {
             self.ng_fresh();
         }
-        if dfl && !(self.e.has_dfl() && self.e.has_dfl_start()) {
-            return Err(Stop::Refused("s2: DFlash2 session without drafter hooks".into()));
+        self.dsp_slots[qu].reset();
+        self.dsp_pld_idx[qu].clear();
+        let has_dfl_pair = self.e.has_dfl() && self.e.has_dfl_start();
+        let has_dsp_pair = self.dsp_on && self.e.has_dsp() && self.e.has_dsp_start();
+        if dfl && !(has_dfl_pair || has_dsp_pair) {
+            return Err(Stop::Refused("s2: DFlash2/DSpine session without drafter hooks".into()));
         }
-        let na = self.k.max(if dfl || self.waterfill { DFL_B as i32 - 1 } else { 0 }) as usize + 1;
+        if dfl && !conc_admit && self.fresh_spec && self.dsp_on {
+            self.dsp_sl = self.dsp_sl.fresh();
+        }
+        let max_blk = if dfl && self.dsp_on { DSP_KX as i32 } else if dfl || self.waterfill { DFL_B as i32 - 1 } else { 0 };
+        let na = self.k.max(max_blk) as usize + 1;
         self.stats[qu].acc.resize(na, 0);
         self.st[qu].dl = [f32::NAN; DFL_B];
-        let lo = if dfl { self.e.dfl_start(q)? } else { 0 };
-        self.st[qu].lo = lo;
-        if dfl && self.reuse.mode != 0 {
+        let defer_dfl = conc_admit || (dfl && self.dsp_on && self.dsp_lazy_dfl && has_dfl_pair && has_dsp_pair && self.dsp_start_cand == CAND_DSP);
+        let lo_dfl = if dfl && has_dfl_pair && !defer_dfl { self.e.dfl_start(q)? } else { 0 };
+        let lo_dsp = if dfl && has_dsp_pair { self.e.dsp_start(q)? } else { 0 };
+        self.st[qu].lo = if has_dfl_pair && !defer_dfl { lo_dfl } else { lo_dsp };
+        self.dsp_slots[qu].lo = lo_dsp;
+        self.dsp_slots[qu].ring_ready = dfl && has_dsp_pair;
+        self.dsp_slots[qu].dfl_synced = !defer_dfl;
+        if dfl && !conc_admit && self.reuse.mode != 0 {
             self.reuse_start(q);
+        }
+        if dfl && self.dsp_on {
+            // start_cand encoding (matches CDspCfg doc): 0=auto (DSP if DSpine-only, DFL if tandem), 1=DFL, 2=DSP, 3=MTP
+            let init_cand = if conc_admit {
+                CAND_DSP
+            } else if self.st[qu].mtp {
+                CAND_MTP
+            } else if !has_dfl_pair {
+                CAND_DSP
+            } else if self.dsp_start_cand == 2 {
+                CAND_DSP
+            } else if self.dsp_start_cand == 3 && self.k > 0 {
+                CAND_MTP
+            } else {
+                CAND_DFL
+            };
+            self.dsp_slots[qu].cand = init_cand;
+            self.st[qu].mtp = init_cand == CAND_MTP;
         }
         Ok(())
     }
@@ -2368,16 +3123,41 @@ impl<E: Engine> Batch<E> {
             let x = &self.st[qu];
             let query = s == ps - 1 && x.force < 0 && x.warm == 0;
             if x.dfl {
-                let r = DflReq {
-                    sess: q,
-                    rows: m,
-                    pos0,
-                    tok0: if query { self.tm[(m - 1) as usize] } else { 0 },
-                    lo: x.lo,
-                    query,
-                    phase: 0,
-                };
-                self.drafts(q, &r)?;
+                let tok0 = if query { self.tm[(m - 1) as usize] } else { 0 };
+                let x_lo = x.lo;
+                if !self.dsp_on {
+                    let r = DflReq { sess: q, rows: m, pos0, tok0, lo: x_lo, query, phase: 0 };
+                    self.drafts(q, &r)?;
+                } else {
+                    let cand = self.dsp_slots[qu].cand;
+                    if self.e.has_dfl() && self.dsp_slots[qu].dfl_synced {
+                        let r = DflReq { sess: q, rows: m, pos0, tok0, lo: x_lo, query: query && cand == CAND_DFL, phase: 0 };
+                        self.drafts(q, &r)?;
+                    }
+                    if self.e.has_dsp() {
+                        let mut pld_fired = false;
+                        if query && cand == CAND_DSP {
+                            if let Some((pk, ptok)) = self.dsp_pld_try(qu) {
+                                let ds = &mut self.dsp_slots[qu];
+                                ds.pld_k = pk;
+                                ds.pld_tier = 1;
+                                ds.sd[1..=pk as usize].copy_from_slice(&ptok[1..=pk as usize]);
+                                pld_fired = true;
+                            }
+                        }
+                        let slo = self.dsp_slots[qu].lo;
+                        let r = DflReq { sess: q, rows: m, pos0, tok0, lo: slo, query: query && cand == CAND_DSP && !pld_fired, phase: 0 };
+                        self.dsp_drafts(q, &r)?;
+                        if query && cand == CAND_DSP && !pld_fired {
+                            if let Some((pk, ptok)) = self.dsp_pld_val_try(qu) {
+                                let ds = &mut self.dsp_slots[qu];
+                                ds.pld_k = pk;
+                                ds.pld_tier = 2;
+                                ds.sd[1..=pk as usize].copy_from_slice(&ptok[1..=pk as usize]);
+                            }
+                        }
+                    }
+                }
             }
         }
         Ok(true)
@@ -2387,6 +3167,9 @@ impl<E: Engine> Batch<E> {
     /// runs, unless the session drafts with DFlash2. The emit may finish the session
     fn forced(&mut self, q: i32) -> Res<()> {
         let qu = q as usize;
+        if self.dsp_on && !self.dsp_slots[qu].mtp_hole && self.dsp_slots[qu].mtp_defer_from >= 0 {
+            self.sync_mtp(q)?;
+        }
         let (cur_round, cur_active) = (self.cur_round, self.cur_active);
         let (from, end, ev, chunk) = {
             let x = &mut self.st[qu];
@@ -2420,8 +3203,8 @@ impl<E: Engine> Batch<E> {
                     return Ok(());
                 }
             }
-            if self.k > 0 {
-                // K = 0 (DS41): no draft head, no draft step
+            if self.k > 0 && !(self.dsp_on && self.dsp_slots[qu].mtp_hole) {
+                // K = 0 (DS41) or mtp_hole: no draft head, no draft step
                 self.sd.begin(DRAFT, cur_round, cur_active).event = ev;
                 self.sd.cls = row_class(m);
                 let x = &self.st[qu];
@@ -2434,16 +3217,23 @@ impl<E: Engine> Batch<E> {
                 self.st[qu].dlm[1] = lp;
             }
             if self.st[qu].dfl {
-                let r = DflReq {
-                    sess: q,
-                    rows: m,
-                    pos0: p0,
-                    tok0: if last { self.tm[mu - 1] } else { 0 },
-                    lo: self.st[qu].lo,
-                    query: last,
-                    phase: 0,
-                };
-                self.drafts(q, &r)?;
+                let tok0 = if last { self.tm[mu - 1] } else { 0 };
+                let x_lo = self.st[qu].lo;
+                if !self.dsp_on {
+                    let r = DflReq { sess: q, rows: m, pos0: p0, tok0, lo: x_lo, query: last, phase: 0 };
+                    self.drafts(q, &r)?;
+                } else {
+                    let cand = self.dsp_slots[qu].cand;
+                    if self.e.has_dfl() && self.dsp_slots[qu].dfl_synced {
+                        let r = DflReq { sess: q, rows: m, pos0: p0, tok0, lo: x_lo, query: last && cand == CAND_DFL, phase: 0 };
+                        self.drafts(q, &r)?;
+                    }
+                    if self.e.has_dsp() {
+                        let slo = self.dsp_slots[qu].lo;
+                        let r = DflReq { sess: q, rows: m, pos0: p0, tok0, lo: slo, query: last && cand == CAND_DSP, phase: 0 };
+                        self.dsp_drafts(q, &r)?;
+                    }
+                }
             }
             p0 += chunk;
         }
@@ -2454,11 +3244,727 @@ impl<E: Engine> Batch<E> {
         }
         Ok(())
     }
+
+    /// 3-candidate tokens/ms comparison: (MTP, DFlash2, DSpine). Disabled candidates return -1.0.
+    pub fn dsel_rates3(&self) -> (f64, f64, f64) {
+        self.dsel_rates3_ctx(0)
+    }
+    fn dsel_rates3_ctx(&self, ctx: i32) -> (f64, f64, f64) {
+        let (mut rm, mut rd) = self.dsel_rates();
+        if self.dsp_dsel_ctx && self.sel.model != 0 {
+            rm = self.mtp_rate_ctx(ctx);
+        }
+        if self.k == 0 || (self.dsp_lazy_mtp && self.sel.m.rounds == 0) {
+            rm = -1.0;
+        }
+        // Empirical-Bayes prior (2.5 pseudo-rounds at 4.4 tok / 80 ms = 0.055 tok/ms) for 3-candidate
+        // empirical tok/ms mode (GR8_S2_DSEL_MODEL=1 + r>0): prevents a single lucky probe (dn=1) or
+        // brief early dip from evicting a high-acceptance drafter while letting real regime shifts switch cleanly.
+        const EB_TOK: f64 = 11.0;
+        const EB_MS: f64 = 200.0;
+        let eb_dfl = if self.dsp_mtp_handoff > 0.0 { (1.0 - self.sel.d.rounds as f64 / 4.0).clamp(0.0, 1.0) } else { 1.0 };
+        let eb_dsp = if self.dsp_mtp_handoff > 0.0 { (1.0 - self.dsp_sel.rounds as f64 / 4.0).clamp(0.0, 1.0) } else { 1.0 };
+        if !self.e.has_dfl() {
+            rd = -1.0;
+        } else if self.sel.model != 0 && self.sel.tab.r > 0.0 && self.sel.dc > 0.0 {
+            rd = (self.sel.dt + eb_dfl * EB_TOK) / (self.sel.dc + eb_dfl * EB_MS);
+        }
+        let rs = if !self.dsp_on || !self.e.has_dsp() {
+            -1.0
+        } else if self.dsp_age_r > 0.0 && self.dsp_sc > 0.0 {
+            (self.dsp_st_tok + eb_dsp * EB_TOK) / (self.dsp_sc + eb_dsp * EB_MS)
+        } else if self.dsp_sl.on {
+            self.dsp_sel.best_rate(self.dsp_kv)
+        } else {
+            self.dsp_sel.ratio(self.dsp_kv, None, None)
+        };
+        (rm, rd, rs)
+    }
+
+    fn dsp_drafts(&mut self, q: i32, r: &DflReq) -> Res<()> {
+        let o = self.e.dsp(r)?;
+        if !r.query || r.phase == 1 {
+            return Ok(());
+        }
+        let d = &mut self.dsp_slots[q as usize];
+        d.sd[1..DSP_B].copy_from_slice(&o.tok[1..DSP_B]);
+        d.sl[1..DSP_B].copy_from_slice(&o.lp[1..DSP_B]);
+        d.dsp_have = true;
+        d.dsp_have_k = DSP_KX as i32;
+        Ok(())
+    }
+
+    fn dsp_obs_ctx(&mut self, c: i32, k: i32, ctx: i32) {
+        if self.dsp_age_r <= 0.0 {
+            return;
+        }
+        let f = self.dsp_sel.pos_decay;
+        let cost = self.dsp_sl.verify_ms_ctx(k + 1, ctx) + self.dsp_sl.draft_round;
+        self.dsp_sn = self.dsp_sn * f + 1.0;
+        self.dsp_st_tok = self.dsp_st_tok * f + c as f64;
+        self.dsp_sc = self.dsp_sc * f + cost;
+    }
+
+    fn dsp_obs_ctx_pld(&mut self, c: i32, k: i32, ctx: i32) {
+        if self.dsp_age_r <= 0.0 {
+            return;
+        }
+        let f = self.dsp_sel.pos_decay;
+        let cost = self.dsp_sl.verify_ms_ctx(k + 1, ctx) + 0.4;
+        self.dsp_sn = self.dsp_sn * f + 1.0;
+        self.dsp_st_tok = self.dsp_st_tok * f + c as f64;
+        self.dsp_sc = self.dsp_sc * f + cost;
+    }
+
+    /// Score a pending DSpine probe (spd[1..=dsp_kv] at spb + j) once a mismatch or all drafts are committed.
+    fn dsp_probe_score(&mut self, qu: usize) {
+        let spb = self.dsp_slots[qu].spb;
+        if spb < 0 {
+            return;
+        }
+        let have = self.st[qu].tokens.len() as i32 - 1 - spb;
+        let n = self.dsp_kv.clamp(1, DSP_KX as i32);
+        let mut b = 0;
+        while b < n && b < have && self.dsp_slots[qu].spd[(b + 1) as usize] == self.st[qu].tokens[(spb + b + 1) as usize] {
+            b += 1;
+        }
+        if b < n && b == have {
+            return;
+        }
+        let spl = self.dsp_slots[qu].spl;
+        self.dsp_sel.observe((b + 1).min(n), b, Some(&spl), 0.0);
+        if self.dsp_sl.on {
+            self.dsp_sl.observe((b + 1).min(n), b, Some(&spl), 0.0);
+        }
+        let k_opt = if self.dsp_sl.on {
+            self.dsp_sl.choose_ctx(Some(&spl), n, spb, None)
+        } else {
+            n
+        };
+        self.dsp_obs_ctx(b.min(k_opt) + 1, k_opt, spb);
+        self.dsp_slots[qu].spb = -1;
+    }
+
+    fn score3(&mut self, q: i32, cand: i32, k: i32, a: i32, pe: f64, ctx: i32) {
+        let qu = q as usize;
+        let ml_on = self.ks.mode != 0;
+        if cand == CAND_DSP {
+            let sl = self.dsp_slots[qu].sl;
+            self.dsp_sel.observe(k, a, Some(&sl), 0.0);
+            self.dsp_obs_ctx(a + 1, k, ctx);
+            let skip_lazy_m = self.dsp_lazy_mtp && self.dsp_mtp_handoff > 0.0 && !self.dsp_slots[qu].mtp_tried;
+            if self.k > 0 && self.dsp_slots[qu].mtp_defer_from < 0 && !self.dsp_slots[qu].mtp_hole && !skip_lazy_m {
+                let d1_ok = (self.st[qu].d[1] == self.tm[0]) as i32;
+                let mut dlm_buf = [f32::NAN; 16];
+                let dlm_len = self.st[qu].dlm.len().min(16);
+                dlm_buf[..dlm_len].copy_from_slice(&self.st[qu].dlm[..dlm_len]);
+                let ml = if ml_on { Some(&dlm_buf[..dlm_len]) } else { None };
+                self.sel.m.observe(1, d1_ok, ml, 0.0);
+            }
+            if self.sel.model != 0 && self.sel.tab.r > 0.0 {
+                self.sel.dn *= self.sel.tab.r;
+                self.sel.dt *= self.sel.tab.r;
+                self.sel.dc *= self.sel.tab.r;
+            }
+            self.probe_score(qu);
+            return;
+        }
+        if cand == CAND_DFL {
+            let dl = self.st[qu].dl;
+            self.sel.d.observe(k, a, Some(&dl), 0.0);
+            if self.k > 0 {
+                let d1_ok = (self.st[qu].d[1] == self.tm[0]) as i32;
+                let mut dlm_buf = [f32::NAN; 16];
+                let dlm_len = self.st[qu].dlm.len().min(16);
+                dlm_buf[..dlm_len].copy_from_slice(&self.st[qu].dlm[..dlm_len]);
+                let ml = if ml_on { Some(&dlm_buf[..dlm_len]) } else { None };
+                self.sel.m.observe(1, d1_ok, ml, 0.0);
+            }
+            self.dfl_obs(a + 1, k);
+            if self.dsp_age_r > 0.0 {
+                self.dsp_sn *= self.dsp_age_r;
+                self.dsp_st_tok *= self.dsp_age_r;
+                self.dsp_sc *= self.dsp_age_r;
+            }
+            self.dsp_probe_score(qu);
+            return;
+        }
+        // CAND_MTP
+        self.score(q, k, a, pe);
+        if self.dsp_age_r > 0.0 {
+            self.dsp_sn *= self.dsp_age_r;
+            self.dsp_st_tok *= self.dsp_age_r;
+            self.dsp_sc *= self.dsp_age_r;
+        }
+        self.dsp_probe_score(qu);
+    }
+
+    fn next_cand3(&self, qu: usize) -> i32 {
+        let cur = self.dsp_slots[qu].cand;
+        let warm_dwell = self.sel.dwell.min(6);
+        if self.st[qu].since < warm_dwell {
+            return cur;
+        }
+        let (mut rm, mut rd, rs) = self.dsel_rates3_ctx(self.st[qu].base());
+        if self.dsp_slots[qu].mtp_hole {
+            rm = -1.0;
+        }
+        if !self.dsp_slots[qu].dfl_synced
+            && self.dsp_fix_dfl_sync > 0
+            && (self.dsp_fix_dfl_sync == 1 || self.st[qu].n >= self.dsp_fix_dfl_sync)
+        {
+            rd = -1.0;
+        }
+        // DSel3 v6: zero-contention direct handoff to MTP on low-acceptance prompts when lazy_mtp=1.
+        // Fires at most once while MTP is unmeasured (sel.m.rounds == 0) after >= 14 DSpine rounds,
+        // so fast prompts pay zero MTP overhead and slow prompts switch cleanly without parallel contention.
+        let mtp_handoff_hit = if self.dsp_mtp_handoff >= 1.0 {
+            self.dsp_sel.rounds >= 24 && (self.dsp_sel.got_sum / (self.dsp_sel.rounds as f64)) < self.dsp_mtp_handoff
+        } else {
+            self.dsp_sel.rounds >= 14 && rs > 0.0 && rs < self.dsp_mtp_handoff
+        };
+        if self.dsp_mtp_handoff > 0.0
+            && self.dsp_lazy_mtp
+            && !self.dsp_slots[qu].mtp_hole
+            && cur == CAND_DSP
+            && self.k > 0
+            && !self.dsp_slots[qu].mtp_tried
+            && self.dsp_sel.rounds >= 14
+            && self.st[qu].since >= self.sel.dwell
+            && mtp_handoff_hit
+        {
+            let pending = if self.dsp_slots[qu].mtp_defer_from >= 0 {
+                (self.st[qu].base() - self.dsp_slots[qu].mtp_defer_from).max(0)
+            } else {
+                0
+            };
+            if pending <= 960 {
+                return CAND_MTP;
+            }
+        }
+        let rates = [rm, rd, rs];
+        let cur_r = rates[cur.clamp(0, 2) as usize];
+        let mut best_c = cur;
+        let mut best_r = cur_r;
+        for c in 0..3 {
+            if rates[c] > best_r {
+                best_r = rates[c];
+                best_c = c as i32;
+            }
+        }
+        let warm_pair = cur != CAND_MTP && best_c != CAND_MTP;
+        if !warm_pair && self.st[qu].since < self.sel.dwell {
+            return cur;
+        }
+        // Symmetric minimum empirical evidence (>= 1.5 effective samples) for warm DSpine <-> DFlash2 switches.
+        if cur == CAND_DSP && best_c == CAND_DFL && self.sel.model != 0 && self.sel.tab.r > 0.0 && self.sel.dn < 1.5 {
+            return cur;
+        }
+        if cur == CAND_DFL && best_c == CAND_DSP && self.dsp_age_r > 0.0 && self.dsp_sn < 1.5 {
+            return cur;
+        }
+        if self.dsp_mtp_handoff == 0.0 && self.dsp_lazy_mtp && cur == CAND_DSP && best_c == CAND_MTP && self.dsp_slots[qu].mtp_defer_from >= 0 {
+            let pending = (self.st[qu].base() - self.dsp_slots[qu].mtp_defer_from).max(0);
+            if pending >= 32 && cur_r >= 0.036 && best_r <= cur_r * 1.30 {
+                return cur;
+            }
+        }
+        let eff_margin = if warm_pair {
+            self.sel.margin.min(0.08)
+        } else {
+            self.sel.margin
+        };
+        if best_c != cur && (cur_r <= 0.0 || best_r > cur_r * (1.0 + eff_margin)) {
+            best_c
+        } else {
+            cur
+        }
+    }
+
+    /// 3-candidate tandem round for a solo session when DSpine is enabled (alone or in tandem with DFlash2 + MTP).
+    fn round_dfl_tandem(&mut self, q: i32) -> Res<()> {
+        let qu = q as usize;
+        let (cur_round, cur_active) = (self.cur_round, self.cur_active);
+        let base = self.st[qu].base();
+        let cand = self.dsp_slots[qu].cand;
+        let pld_k = self.dsp_slots[qu].pld_k;
+        let pld_tier = self.dsp_slots[qu].pld_tier;
+        self.dsp_slots[qu].pld_k = 0;
+        self.dsp_slots[qu].pld_tier = 0;
+        let m = cand == CAND_MTP;
+        let mut pe = 0.0;
+        let mut k = if pld_k > 0 {
+            pld_k.min(self.dsp_kv)
+        } else if cand == CAND_MTP {
+            if self.ks.mode != 0 {
+                self.kverify(q, &mut pe)
+            } else {
+                self.st[qu].k
+            }
+        } else if cand == CAND_DSP {
+            let kv_cap = if self.dsp_slots[qu].dsp_have_k > 0 { self.dsp_kv.min(self.dsp_slots[qu].dsp_have_k) } else { self.dsp_kv };
+            if self.dsp_sl.on {
+                let mr = if self.dsp_fast_cal > 0.0 {
+                    let ds = &self.dsp_slots[qu];
+                    let (def_prior, lo, hi) = if self.dsp_sl.direct_lp > 0.0 { (1.0, 0.22, 4.25) } else { (4.0, 0.65, 1.80) };
+                    let prior = if self.dsp_fc_prior > 0.0 { self.dsp_fc_prior } else { def_prior };
+                    let raw = ((ds.cal_miss_got + prior) / (ds.cal_miss_pred + prior)).clamp(lo, hi);
+                    1.0 + self.dsp_fast_cal * (raw - 1.0)
+                } else {
+                    1.0
+                };
+                self.dsp_sl.choose_ctx_cal(Some(&self.dsp_slots[qu].sl), kv_cap, base, mr, self.dsp_cont_p, Some(&mut pe))
+            } else {
+                kv_cap
+            }
+        } else if self.dsl.on {
+            self.dsl.choose(Some(&self.st[qu].dl), self.dkv, self.dkv, Some(&mut pe))
+        } else {
+            self.dkv
+        };
+
+        let mut dr = [0i32; 16];
+        {
+            let src: &[i32] = if pld_k > 0 || cand == CAND_DSP {
+                &self.dsp_slots[qu].sd
+            } else if cand == CAND_MTP {
+                &self.st[qu].d
+            } else {
+                &self.st[qu].dd
+            };
+            let n = src.len().min(dr.len());
+            dr[..n].copy_from_slice(&src[..n]);
+        }
+        let mut nd = [0i32; DFL_B];
+        let (mut ne, mut de) = (0.0, 0.0);
+        let nk = if pld_k == 0 && cand != CAND_DSP && self.ng.t.is_some() {
+            self.ngram_pick(q, base, m, k, &mut nd, &mut ne, &mut de)
+        } else {
+            0
+        };
+        let kd = k;
+        if nk != 0 {
+            dr[..DFL_B].copy_from_slice(&nd);
+            k = nk;
+        }
+        k = k.clamp(0, (dr.len() - 1) as i32);
+        let ev = if self.st[qu].rounds == 0 { DECODE1 } else { ROUND };
+        self.sm.begin(MAIN, cur_round, cur_active).event = ev;
+        {
+            let x = &self.st[qu];
+            self.sm.open(q, ev);
+            for r in 0..=k {
+                let tok = if r > 0 { dr[r as usize] } else { x.tokens[base as usize] };
+                self.sm.r.push(Row { sess: q, tok, pos: base + r, spos: base + r + 1, tgt: -1 });
+            }
+            self.sm.close();
+        }
+        self.sm.cls = row_class(if m && self.ks.mode == 0 && nk == 0 && pld_k == 0 { self.k + 1 } else { k + 1 });
+        self.check(&self.sm)?;
+        run_step(&self.e, &self.sm, &mut self.tm)?;
+        let mut a = 0;
+        while a < k && dr[(a + 1) as usize] == self.tm[a as usize] {
+            a += 1;
+        }
+        let (c, kept) = commit(&mut self.st[qu], &mut self.stats[qu], &self.tm[..(a + 1) as usize]);
+        if pld_k == 0 && nk == 0 && cand == CAND_DFL && self.dsl.on {
+            self.dsl.observe(k, a, Some(&self.st[qu].dl), pe);
+        }
+        if pld_k == 0 && nk == 0 && cand == CAND_DSP && self.dsp_sl.on {
+            let sl = self.dsp_slots[qu].sl;
+            if self.dsp_fast_cal > 0.0 {
+                let mut mp = 0.0;
+                let mut mg = 0.0;
+                let kc = k.clamp(0, DSP_KX as i32);
+                let mut j = 1;
+                while j <= kc && j <= a + 1 {
+                    let p = self.dsp_sl.cond_cal(j as usize, sl[j as usize], 1.0, self.dsp_cont_p);
+                    mp += (1.0 - p).max(0.0);
+                    if j > a {
+                        mg += 1.0;
+                    }
+                    j += 1;
+                }
+                let ds = &mut self.dsp_slots[qu];
+                let dec = if self.dsp_fc_dec > 0.0 { self.dsp_fc_dec } else if self.dsp_sl.direct_lp > 0.0 { 0.62 } else { 0.90 };
+                ds.cal_miss_pred = ds.cal_miss_pred * dec + mp;
+                ds.cal_miss_got = ds.cal_miss_got * dec + mg;
+            }
+            self.dsp_sl.observe(k, a, Some(&sl), pe);
+        }
+        if pld_k > 0 {
+            if self.sel.on {
+                if cand == CAND_DSP {
+                    if pld_tier == 2 {
+                        self.dsp_obs_ctx(a + 1, k, base);
+                    } else {
+                        self.dsp_obs_ctx_pld(a + 1, k, base);
+                    }
+                    self.probe_score(qu);
+                } else if cand == CAND_MTP {
+                    self.dsp_probe_score(qu);
+                }
+            }
+        } else if nk == 0 && self.sel.on {
+            self.score3(q, cand, k, a, pe, base);
+        }
+        if nk != 0 {
+            self.ngram_score(q, m, kd, a, de);
+            let s = &mut self.stats[qu];
+            s.ngram_rounds += 1;
+            s.ngram_drafted += k as i64;
+            s.ngram_acc += a as i64;
+        }
+        if self.e.has_round() {
+            self.e.round(q, self.stats[qu].rounds, base, a, k)?;
+        }
+        {
+            let s = &mut self.stats[qu];
+            s.rounds += 1;
+            s.tokens += (a + 1) as i64;
+            if (a as usize) < s.acc.len() {
+                s.acc[a as usize] += 1;
+            }
+            s.drafted += k as i64;
+            if pld_k > 0 {
+                let ds = &mut self.dsp_slots[qu];
+                ds.pld_rounds += 1;
+                ds.pld_drafted += k as i64;
+                ds.pld_tokens += (a + 1) as i64;
+                if cand == CAND_DSP {
+                    ds.dsp_rounds += 1;
+                    ds.dsp_drafted += k as i64;
+                    ds.dsp_tokens += (a + 1) as i64;
+                } else if cand == CAND_MTP {
+                    s.mtp_rounds += 1;
+                }
+            } else if nk != 0 {
+            } else if cand == CAND_MTP {
+                s.mtp_rounds += 1;
+            } else if cand == CAND_DFL {
+                s.dfl_rounds += 1;
+            } else {
+                let ds = &mut self.dsp_slots[qu];
+                ds.dsp_rounds += 1;
+                ds.dsp_drafted += k as i64;
+                ds.dsp_tokens += (a + 1) as i64;
+            }
+        }
+        self.st[qu].rounds += 1;
+        {
+            let x = &self.st[qu];
+            let b1 = (base + 1) as usize;
+            if self.e.has_emit() && self.e.emit(q, &x.tokens[b1..b1 + c as usize], 0)? {
+                self.st[qu].done = true;
+                return Ok(());
+            }
+        }
+
+        let tok_a = self.tm[a as usize];
+        let dn = kept.min(a) + 1;
+        let forced = self.st[qu].force >= 0;
+
+        // Decide next candidate and probes BEFORE self.sd (reads nothing self.sd writes),
+        // enabling GR8_DRAFT_PAR overlap of the primary drafter step under MTP first-form!
+        let mut next_c = cand;
+        let mut probe_dfl = false;
+        let mut probe_dsp = false;
+        let mut wake_dfl = false;
+        let mut par_kind: i32 = -1; // -1 none, 1 dfl phase 1..2, 2 dsp phase 1..2
+        let mut par_req = DflReq::default();
+        let mut defer_mtp_round = false;
+        let mut pld_fired = false;
+
+        if !forced {
+            next_c = if self.sel.on && !self.dsp_det_debug { self.next_cand3(qu) } else { cand };
+            let (rm, rd, rs) = if self.sel.on { self.dsel_rates3_ctx(base) } else { (0.0, 0.0, 0.0) };
+            if self.ks.log && self.sel.on {
+                let nm = cstr(match next_c { CAND_MTP => "mtp", CAND_DFL => "dfl", _ => "dsp" });
+                let mut l = String::new();
+                cfmt!(
+                    l,
+                    "# dsel3 round %ld slot %d rm %.6f rd %.6f rs %.6f next %s\n",
+                    self.cur_round,
+                    q,
+                    rm,
+                    rd,
+                    rs,
+                    nm.as_ptr()
+                );
+                stderr_line(&l);
+            }
+            if self.st[qu].warm != 0 {
+                if base + a + 1 < self.st[qu].warm {
+                    next_c = CAND_MTP;
+                } else {
+                    self.st[qu].warm = 0;
+                    next_c = if self.e.has_dfl() && self.dsp_start_cand != CAND_DSP { CAND_DFL } else { CAND_DSP };
+                }
+            }
+            if next_c != cand {
+                self.st[qu].since = 0;
+                self.stats[qu].switches += 1;
+            }
+            self.st[qu].since += 1;
+            self.dsp_slots[qu].cand = next_c;
+            if next_c == CAND_MTP {
+                self.dsp_slots[qu].mtp_tried = true;
+            }
+            self.st[qu].mtp = next_c == CAND_MTP;
+
+            let warm_done = self.st[qu].warm == 0;
+            let probe_period = self.sel.probe.max(1);
+            let mtp_probe_p = if self.dsp_mtp_probe > 0 { self.dsp_mtp_probe } else { probe_period };
+            if self.sel.on && warm_done && !self.dsp_det_debug {
+                self.st[qu].mn += 1;
+                let mn = self.st[qu].mn;
+                if next_c == CAND_DFL && self.e.has_dsp() && self.dsp_slots[qu].spb < 0 {
+                    let never_seen = self.dsp_sn == 0.0 && self.dsp_sel.rounds == 0;
+                    let slow_p = if self.dsp_sel.rounds >= 2 && rd > 0.0 && rs < 0.85 * rd {
+                        probe_period * 4
+                    } else if (rd > 0.0 && rd < 0.054) || (self.dsp_sel.rounds >= 2 && rd > 0.0 && rs < 0.95 * rd) {
+                        probe_period * 2
+                    } else {
+                        probe_period
+                    };
+                    if never_seen || mn % slow_p == 0 {
+                        probe_dsp = true;
+                    }
+                } else if next_c == CAND_DSP && self.e.has_dfl() && self.st[qu].pb < 0 {
+                    if !self.dsp_slots[qu].dfl_synced {
+                        if self.dsp_mtp_handoff == 0.0 && self.dsp_sel.rounds >= 16 && rs > 0.0 && rs < 0.032 && self.e.has_dfl_start() {
+                            wake_dfl = true;
+                        }
+                    } else {
+                        let never_seen = self.sel.dn == 0.0 && self.sel.d.rounds == 0;
+                        let slow_p = if rs >= 0.068 || (self.sel.d.rounds >= 2 && rs > 0.0 && rd < 0.85 * rs) {
+                            probe_period * 4
+                        } else if self.sel.d.rounds >= 2 && rs > 0.0 && rd < 0.95 * rs {
+                            probe_period * 2
+                        } else {
+                            probe_period
+                        };
+                        if a + 1 <= DFL_B as i32 && ((never_seen && rs < 0.068) || mn % slow_p == 0) {
+                            probe_dfl = true;
+                        }
+                    }
+                } else if next_c == CAND_MTP && mn % mtp_probe_p == 0 {
+                    let dfl_avail = self.e.has_dfl() && self.dsp_slots[qu].dfl_synced;
+                    let rr = self.dsp_slots[qu].probe_rr;
+                    self.dsp_slots[qu].probe_rr = rr.wrapping_add(1);
+                    let try_dsp_first = (rr & 1) == 1 || !dfl_avail;
+                    if try_dsp_first && self.e.has_dsp() && self.dsp_slots[qu].spb < 0 {
+                        probe_dsp = true;
+                    } else if dfl_avail && self.st[qu].pb < 0 {
+                        probe_dfl = true;
+                    } else if self.e.has_dsp() && self.dsp_slots[qu].spb < 0 {
+                        probe_dsp = true;
+                    }
+                    if self.dsp_mtp_handoff == 0.0 && !self.dsp_slots[qu].dfl_synced && self.e.has_dfl() && self.e.has_dfl_start() && self.dsp_sel.rounds >= 16 && rs > 0.0 && rs < 0.032 {
+                        wake_dfl = true;
+                    }
+                }
+            }
+
+            let wake_mtp = !self.dsp_slots[qu].mtp_hole && self.dsp_mtp_handoff == 0.0 && self.dsp_lazy_mtp && self.dsp_slots[qu].mtp_defer_from >= 0
+                && self.dsp_sel.rounds >= 16 && rs > 0.0 && rs < 0.032;
+            let mtp_pending_after = if self.dsp_slots[qu].mtp_defer_from >= 0 {
+                (base + dn) - self.dsp_slots[qu].mtp_defer_from
+            } else {
+                dn
+            };
+            defer_mtp_round = self.dsp_slots[qu].mtp_hole || (self.dsp_lazy_mtp && !forced && next_c == CAND_DSP && self.k > 0
+                && !wake_dfl && !wake_mtp && mtp_pending_after <= 960);
+
+            if !probe_dsp && (next_c == CAND_DSP || (next_c == CAND_MTP && !probe_dfl)) {
+                if let Some((pk, ptok)) = self.dsp_pld_try(qu) {
+                    let ds = &mut self.dsp_slots[qu];
+                    ds.pld_k = pk;
+                    ds.pld_tier = 1;
+                    ds.sd[1..=pk as usize].copy_from_slice(&ptok[1..=pk as usize]);
+                    pld_fired = true;
+                }
+            }
+
+            if self.par && self.k > 0 && !defer_mtp_round && (self.dsp_mtp_handoff == 0.0 || self.dsp_slots[qu].mtp_defer_from < 0) {
+                if next_c == CAND_DSP && self.e.has_dsp() {
+                    par_kind = CAND_DSP;
+                    par_req = DflReq {
+                        sess: q,
+                        rows: a + 1,
+                        pos0: base,
+                        tok0: tok_a,
+                        lo: self.dsp_slots[qu].lo,
+                        query: !pld_fired,
+                        phase: 1,
+                    };
+                    self.dsp_drafts(q, &par_req)?;
+                } else if next_c == CAND_DFL && self.e.has_dfl() && a + 1 <= DFL_B as i32 {
+                    par_kind = CAND_DFL;
+                    par_req = DflReq {
+                        sess: q,
+                        rows: a + 1,
+                        pos0: base,
+                        tok0: tok_a,
+                        lo: self.st[qu].lo,
+                        query: true,
+                        phase: 1,
+                    };
+                    self.drafts(q, &par_req)?;
+                } else if next_c == CAND_MTP {
+                    if self.e.has_dfl() && self.dsp_slots[qu].dfl_synced && a + 1 <= DFL_B as i32 {
+                        par_kind = CAND_DFL;
+                        par_req = DflReq {
+                            sess: q,
+                            rows: a + 1,
+                            pos0: base,
+                            tok0: tok_a,
+                            lo: self.st[qu].lo,
+                            query: probe_dfl,
+                            phase: 1,
+                        };
+                        self.drafts(q, &par_req)?;
+                    } else if self.e.has_dsp() {
+                        par_kind = CAND_DSP;
+                        par_req = DflReq {
+                            sess: q,
+                            rows: a + 1,
+                            pos0: base,
+                            tok0: tok_a,
+                            lo: self.dsp_slots[qu].lo,
+                            query: probe_dsp,
+                            phase: 1,
+                        };
+                        self.dsp_drafts(q, &par_req)?;
+                    }
+                }
+            }
+        }
+
+        // E9: reuse single defer_mtp_round decision computed above
+        let defer_mtp = defer_mtp_round;
+
+        if self.k > 0 && !self.dsp_slots[qu].mtp_hole {
+            if defer_mtp {
+                if self.dsp_slots[qu].mtp_defer_from < 0 {
+                    self.dsp_slots[qu].mtp_defer_from = base;
+                }
+                self.dsp_slots[qu].mtp_defer_to = base + dn;
+            } else if self.dsp_slots[qu].mtp_defer_from >= 0 {
+                // Save current MAIN m.x[0..dn) into mtp_x_ring before replaying [defer_from..base+dn)
+                if self.e.has_dsp() {
+                    let save_req = DflReq { sess: q, rows: dn, pos0: base, tok0: 0, lo: 0, query: false, phase: 4 };
+                    self.e.dsp(&save_req)?;
+                }
+                self.dsp_slots[qu].mtp_defer_to = base + dn;
+                self.sync_mtp(q)?;
+            } else {
+                self.sd.begin(DRAFT, cur_round, cur_active).event = ev;
+                {
+                    let x = &self.st[qu];
+                    let b1 = (base + 1) as usize;
+                    self.sd.draft_rows(q, ev, base, &x.tokens, b1, dn as usize);
+                }
+                self.sd.cls = row_class(self.sd.m());
+                self.check(&self.sd)?;
+                run_step(&self.e, &self.sd, &mut self.td)?;
+                self.st[qu].d[1] = self.td[(dn - 1) as usize];
+                let lp = self.dlp(qu, 1, dn - 1)?;
+                self.st[qu].dlm[1] = lp;
+            }
+        }
+
+        if forced {
+            if self.e.has_dfl() && self.dsp_slots[qu].dfl_synced {
+                let lo = self.st[qu].lo;
+                self.drafts(q, &DflReq { sess: q, rows: dn, pos0: base, tok0: 0, lo, query: false, phase: 0 })?;
+            }
+            if self.e.has_dsp() {
+                let slo = self.dsp_slots[qu].lo;
+                self.dsp_drafts(q, &DflReq { sess: q, rows: dn, pos0: base, tok0: 0, lo: slo, query: false, phase: 0 })?;
+            }
+            self.st[qu].pb = -1;
+            self.dsp_slots[qu].spb = -1;
+            return Ok(());
+        }
+
+        // Complete overlapped primary drafter first (frees shared fabf before secondary step)
+        if par_kind == CAND_DFL {
+            par_req.phase = 2;
+            self.drafts(q, &par_req)?;
+        } else if par_kind == CAND_DSP {
+            par_req.phase = 2;
+            self.dsp_drafts(q, &par_req)?;
+        }
+
+        if self.e.has_dfl() && self.dsp_slots[qu].dfl_synced && par_kind != CAND_DFL {
+            let lo = self.st[qu].lo;
+            let r = DflReq {
+                sess: q,
+                rows: a + 1,
+                pos0: base,
+                tok0: tok_a,
+                lo,
+                query: next_c == CAND_DFL || probe_dfl,
+                phase: 0,
+            };
+            self.drafts(q, &r)?;
+        }
+        if self.e.has_dsp() && par_kind != CAND_DSP {
+            let slo = self.dsp_slots[qu].lo;
+            let r = DflReq {
+                sess: q,
+                rows: a + 1,
+                pos0: base,
+                tok0: tok_a,
+                lo: slo,
+                query: (next_c == CAND_DSP && !pld_fired) || probe_dsp,
+                phase: 0,
+            };
+            self.dsp_drafts(q, &r)?;
+        }
+        if next_c == CAND_DSP && !pld_fired && !probe_dsp && self.e.has_dsp() {
+            if let Some((pk, ptok)) = self.dsp_pld_val_try(qu) {
+                let ds = &mut self.dsp_slots[qu];
+                ds.pld_k = pk;
+                ds.pld_tier = 2;
+                ds.sd[1..=pk as usize].copy_from_slice(&ptok[1..=pk as usize]);
+            }
+        }
+        if wake_dfl && !self.dsp_slots[qu].dfl_synced && self.e.has_dfl_start() {
+            let lo_dfl = self.e.dfl_start(q)?;
+            self.st[qu].lo = lo_dfl;
+            self.dsp_slots[qu].dfl_synced = true;
+        }
+        if probe_dfl {
+            let x = &mut self.st[qu];
+            x.pb = base + a + 1;
+            x.pd = x.dd;
+            x.pl = x.dl;
+        }
+        if probe_dsp {
+            let ds = &mut self.dsp_slots[qu];
+            ds.spb = base + a + 1;
+            ds.spd = ds.sd;
+            ds.spl = ds.sl;
+        }
+        if next_c == CAND_DFL {
+            self.st[qu].pb = -1;
+        }
+        if next_c == CAND_DSP {
+            self.dsp_slots[qu].spb = -1;
+        }
+        if next_c == CAND_MTP && self.k > 0 && !pld_fired && !self.dsp_slots[qu].mtp_hole {
+            self.kchain(q, ev)?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::dsp_spec::DspBatchDrafts;
     use std::cell::RefCell;
 
     /// the token at position pos + 1; MTP drafts are always right
@@ -2562,6 +4068,33 @@ pub(crate) mod tests {
             round_no: _,
             cur_round: _,
             cur_active: _,
+            dsp_on: _,
+            dsp_kv: _,
+            dsp_sl: _,
+            dsp_sel: _,
+            dsp_start_cand: _,
+            dsp_probe_extra: _,
+            dsp_age_r: _,
+            dsp_sn: _,
+            dsp_st_tok: _,
+            dsp_sc: _,
+            dsp_lazy_dfl: _,
+            dsp_lazy_mtp: _,
+            dsp_fast_cal: _,
+            dsp_cont_p: _,
+            dsp_promote_warm: _,
+            dsp_det_debug: _,
+            dsp_mtp_handoff: _,
+            dsp_pld: _,
+            dsp_mtp_probe: _,
+            dsp_pld_min_ctx: _,
+            dsp_fix_dfl_sync: _,
+            dsp_dsel_ctx: _,
+            dsp_pld_val: _,
+            dsp_fc_dec: _,
+            dsp_fc_prior: _,
+            dsp_slots: _,
+            dsp_pld_idx: _,
             st: _,
             stats: _,
             // step and output buffers, refilled by every step
@@ -2571,6 +4104,19 @@ pub(crate) mod tests {
             tm: _,
             td: _,
             tc: _,
+            solo_engine: _,
+            dsp_conc_max: _,
+            dsp_conc_mtp: _,
+            dsp_conc_last_n: _,
+            dsp_conc_since: _,
+            dsp_conc_probe_n: _,
+            dsp_conc_dsp_tok: _,
+            dsp_conc_dsp_ms: _,
+            dsp_conc_mtp_tok: _,
+            dsp_conc_mtp_ms: _,
+            dsp_conc_mb: _,
+            dsp_conc_dms: _,
+            dsp_conc_m48_min_s: _,
         } = b;
     }
 
@@ -3060,5 +4606,1386 @@ pub(crate) mod tests {
         counting::COUNTING.with(|c| c.set(false));
         assert_eq!(counting::ALLOCS.with(|a| a.get()), 0);
         assert_eq!(b.stats[3].rounds, 550);
+    }
+
+    struct TandemEngine {
+        dfl_ok: i32,
+        dsp_ok: i32,
+        mtp_ok: i32,
+        has_dfl_flag: bool,
+        dsp_queries: std::cell::Cell<i32>,
+        dfl_queries: std::cell::Cell<i32>,
+    }
+
+    impl Engine for TandemEngine {
+        fn run(&self, s: &StepBuf, out: &mut [i32]) -> Res<()> {
+            for (o, r) in out.iter_mut().zip(&s.r) {
+                if s.kind == MAIN {
+                    *o = target(r.pos);
+                } else {
+                    let step_idx = if s.kind == DRAFT { 1 } else { 2 };
+                    *o = if step_idx <= self.mtp_ok { target(r.spos - 1) } else { -7 };
+                }
+            }
+            Ok(())
+        }
+        fn has_round(&self) -> bool { false }
+        fn round(&self, _: i32, _: i64, _: i32, _: i32, _: i32) -> Res<()> { Ok(()) }
+        fn has_prompt(&self) -> bool { false }
+        fn prompt(&self, _: i32, _: i32, _: i32) -> Res<()> { Ok(()) }
+        fn has_emit(&self) -> bool { false }
+        fn emit(&self, _: i32, _: &[i32], _: i32) -> Res<bool> { Ok(false) }
+        fn has_dfl(&self) -> bool { self.has_dfl_flag }
+        fn dfl(&self, r: &DflReq) -> Res<DflDrafts> {
+            let mut d = DflDrafts::default();
+            if r.query {
+                self.dfl_queries.set(self.dfl_queries.get() + 1);
+                for j in 1..DFL_B {
+                    d.tok[j] = if (j as i32) <= self.dfl_ok { target(r.pos0 + r.rows + j as i32 - 1) } else { -9 };
+                    d.lp[j] = if (j as i32) <= self.dfl_ok { -0.05 } else { -1.5 };
+                }
+            }
+            Ok(d)
+        }
+        fn has_dfl_start(&self) -> bool { self.has_dfl_flag }
+        fn dfl_start(&self, _: i32) -> Res<i32> { Ok(0) }
+        fn has_lp(&self) -> bool { true }
+        fn lp(&self, _: i32) -> Res<f32> { Ok(-0.1) }
+        fn has_dsp(&self) -> bool { true }
+        fn dsp(&self, r: &DflReq) -> Res<DspDrafts> {
+            let mut d = DspDrafts::default();
+            if r.query {
+                self.dsp_queries.set(self.dsp_queries.get() + 1);
+                for j in 1..DSP_B {
+                    d.tok[j] = if (j as i32) <= self.dsp_ok { target(r.pos0 + r.rows + j as i32 - 1) } else { -11 };
+                    d.lp[j] = if (j as i32) <= self.dsp_ok { -0.02 } else { -2.0 };
+                }
+            }
+            Ok(d)
+        }
+        fn has_dsp_start(&self) -> bool { true }
+        fn dsp_start(&self, _: i32) -> Res<i32> { Ok(0) }
+    }
+
+    #[test]
+    fn tandem_dsel_switches_to_dspine_on_code_and_zero_allocs() {
+        let prompt: Vec<i32> = (0..8).map(|p| target(p - 1)).collect();
+        let eng = TandemEngine { dfl_ok: 4, dsp_ok: 11, mtp_ok: 1, has_dfl_flag: true, dsp_queries: 0.into(), dfl_queries: 0.into() };
+        let mut b = Batch::new(2, 32, 8, false, false, Cost::default(), eng);
+        let mut dsl = SpecLen { on: true, ..SpecLen::default() };
+        dsl.set_levels(&[1, 2, 3, 4, 5, 6, 7]);
+        b.dflash(7, dsl);
+        let mut sel = DSel { on: true, dwell: 4, margin: 0.10, probe: 4, model: 1, ..DSel::default() };
+        sel.tab.v = [0.0, 43.0, 52.4, 60.4, 68.4, 76.1, 83.7, 91.1, 97.4];
+        sel.tab.d = 9.0; sel.tab.m = 6.0; sel.tab.e = 2.1; sel.tab.p = 5.0; sel.tab.r = 0.95;
+        b.dsel(sel);
+        let mut cfg = CDspCfg { on: true, kv: 15, adaptive: true, draft_round: 10.0, age_r: 0.95, start_cand: CAND_DFL, ..CDspCfg::default() };
+        cfg.n_levels = 7;
+        cfg.levels[..7].copy_from_slice(&[2, 4, 6, 8, 10, 12, 15]);
+        b.dspine(&cfg);
+
+        let mut ss = session(&prompt, 50_000);
+        ss.dflash = true;
+        b.admit(&[0], &[ss]).unwrap();
+        b.st[0].tokens.reserve(50_000);
+        for _ in 0..40 {
+            assert!(b.round(&[0]).unwrap());
+        }
+        let ds = b.dsp_stats(0);
+        assert_eq!(ds.cand, CAND_DSP, "DSel should switch from DFlash2 to DSpine B=16 when DSpine accepts 11 vs DFlash2 4");
+        assert!(ds.dsp_rounds >= 25, "expected sustained DSpine rounds, got {}", ds.dsp_rounds);
+        assert!(b.stats[0].dfl_rounds >= 4, "expected initial DFlash2 dwell rounds");
+        let out = b.result(0);
+        for (i, &t) in out.iter().enumerate() {
+            assert_eq!(t, target(prompt.len() as i32 - 1 + i as i32), "token mismatch at {i}");
+        }
+        counting::ALLOCS.with(|a| a.set(0));
+        counting::COUNTING.with(|c| c.set(true));
+        for _ in 0..50 {
+            b.round(&[0]).unwrap();
+        }
+        counting::COUNTING.with(|c| c.set(false));
+        assert_eq!(counting::ALLOCS.with(|a| a.get()), 0, "tandem rounds must not allocate");
+        b.demote().unwrap();
+        assert!(!b.st[0].dfl);
+        assert!(b.round(&[0]).unwrap());
+    }
+
+    #[test]
+    fn tandem_dsel_stays_on_dflash2_or_mtp_when_dspine_weaker() {
+        let prompt: Vec<i32> = (0..8).map(|p| target(p - 1)).collect();
+        let eng = TandemEngine { dfl_ok: 5, dsp_ok: 2, mtp_ok: 1, has_dfl_flag: true, dsp_queries: 0.into(), dfl_queries: 0.into() };
+        let mut b = Batch::new(2, 32, 8, false, false, Cost::default(), eng);
+        let mut dsl = SpecLen { on: true, ..SpecLen::default() };
+        dsl.set_levels(&[1, 2, 3, 4, 5, 6, 7]);
+        b.dflash(7, dsl);
+        let mut sel = DSel { on: true, dwell: 4, margin: 0.10, probe: 4, model: 1, ..DSel::default() };
+        sel.tab.v = [0.0, 43.0, 52.4, 60.4, 68.4, 76.1, 83.7, 91.1, 97.4];
+        sel.tab.d = 9.0; sel.tab.m = 6.0; sel.tab.e = 2.1; sel.tab.p = 5.0; sel.tab.r = 0.95;
+        b.dsel(sel);
+        let cfg = CDspCfg { on: true, kv: 15, adaptive: true, draft_round: 10.0, age_r: 0.95, start_cand: CAND_DFL, ..CDspCfg::default() };
+        b.dspine(&cfg);
+
+        let mut ss = session(&prompt, 5000);
+        ss.dflash = true;
+        b.admit(&[0], &[ss]).unwrap();
+        for _ in 0..30 {
+            assert!(b.round(&[0]).unwrap());
+        }
+        assert_eq!(b.dsp_stats(0).cand, CAND_DFL, "DSel must keep DFlash2 when DSpine is weaker");
+        assert_eq!(b.dsp_stats(0).dsp_rounds, 0, "DSpine must not steal rounds when weaker");
+
+        let eng2 = TandemEngine { dfl_ok: 0, dsp_ok: 9, mtp_ok: 1, has_dfl_flag: false, dsp_queries: 0.into(), dfl_queries: 0.into() };
+        let mut b2 = Batch::new(2, 32, 8, false, false, Cost::default(), eng2);
+        b2.dsel(sel);
+        b2.dspine(&CDspCfg { on: true, kv: 15, adaptive: true, draft_round: 9.0, age_r: 0.95, start_cand: 0, ..CDspCfg::default() });
+        b2.admit(&[0], &[ss]).unwrap();
+        for _ in 0..20 {
+            assert!(b2.round(&[0]).unwrap());
+        }
+        assert_eq!(b2.dsp_stats(0).cand, CAND_DSP);
+        assert_eq!(b2.dsp_stats(0).dsp_rounds, 20);
+    }
+
+    #[test]
+    fn tandem_dsel_switches_back_and_forth_across_regimes() {
+        let prompt: Vec<i32> = (0..8).map(|p| target(p - 1)).collect();
+        struct DynEng {
+            dfl_ok: std::cell::Cell<i32>,
+            dsp_ok: std::cell::Cell<i32>,
+        }
+        impl Engine for DynEng {
+            fn run(&self, s: &StepBuf, out: &mut [i32]) -> Res<()> {
+                for (o, r) in out.iter_mut().zip(&s.r) {
+                    *o = if s.kind == MAIN { target(r.pos) } else { -7 };
+                }
+                Ok(())
+            }
+            fn has_round(&self) -> bool { false }
+            fn round(&self, _: i32, _: i64, _: i32, _: i32, _: i32) -> Res<()> { Ok(()) }
+            fn has_prompt(&self) -> bool { false }
+            fn prompt(&self, _: i32, _: i32, _: i32) -> Res<()> { Ok(()) }
+            fn has_emit(&self) -> bool { false }
+            fn emit(&self, _: i32, _: &[i32], _: i32) -> Res<bool> { Ok(false) }
+            fn has_dfl(&self) -> bool { true }
+            fn dfl(&self, r: &DflReq) -> Res<DflDrafts> {
+                let mut d = DflDrafts::default();
+                let ok = self.dfl_ok.get();
+                if r.query {
+                    for j in 1..DFL_B {
+                        d.tok[j] = if (j as i32) <= ok { target(r.pos0 + r.rows + j as i32 - 1) } else { -9 };
+                        d.lp[j] = if (j as i32) <= ok { -0.05 } else { -1.5 };
+                    }
+                }
+                Ok(d)
+            }
+            fn has_dfl_start(&self) -> bool { true }
+            fn dfl_start(&self, _: i32) -> Res<i32> { Ok(0) }
+            fn has_lp(&self) -> bool { true }
+            fn lp(&self, _: i32) -> Res<f32> { Ok(-1.5) }
+            fn has_dsp(&self) -> bool { true }
+            fn dsp(&self, r: &DflReq) -> Res<DspDrafts> {
+                let mut d = DspDrafts::default();
+                let ok = self.dsp_ok.get();
+                if r.query {
+                    for j in 1..DSP_B {
+                        d.tok[j] = if (j as i32) <= ok { target(r.pos0 + r.rows + j as i32 - 1) } else { -11 };
+                        d.lp[j] = if (j as i32) <= ok { -0.02 } else { -2.0 };
+                    }
+                }
+                Ok(d)
+            }
+            fn has_dsp_start(&self) -> bool { true }
+            fn dsp_start(&self, _: i32) -> Res<i32> { Ok(0) }
+        }
+        let eng = DynEng { dfl_ok: 5.into(), dsp_ok: 2.into() };
+        let mut b = Batch::new(2, 32, 8, false, false, Cost::default(), eng);
+        let mut dsl = SpecLen { on: true, ..SpecLen::default() };
+        dsl.set_levels(&[1, 2, 3, 4, 5, 6, 7]);
+        b.dflash(7, dsl);
+        let mut sel = DSel { on: true, dwell: 4, margin: 0.10, probe: 3, model: 1, ..DSel::default() };
+        sel.tab.v = [0.0, 43.0, 52.4, 60.4, 68.4, 76.1, 83.7, 91.1, 97.4];
+        sel.tab.d = 9.0; sel.tab.m = 6.0; sel.tab.e = 2.1; sel.tab.p = 5.0; sel.tab.r = 0.95;
+        b.dsel(sel);
+        let mut cfg = CDspCfg { on: true, kv: 15, adaptive: true, draft_round: 10.0, age_r: 0.95, start_cand: CAND_DFL, ..CDspCfg::default() };
+        cfg.n_levels = 7;
+        cfg.levels[..7].copy_from_slice(&[2, 4, 6, 8, 10, 12, 15]);
+        b.dspine(&cfg);
+
+        let mut ss = session(&prompt, 50_000);
+        ss.dflash = true;
+        b.admit(&[0], &[ss]).unwrap();
+        // Phase 1: DFlash2 wins (5 vs 2)
+        for _ in 0..15 { b.round(&[0]).unwrap(); }
+        assert_eq!(b.dsp_stats(0).cand, CAND_DFL);
+        // Phase 2: Code block starts -> DSpine B=16 wins (12 vs 4)
+        b.e.dfl_ok.set(4);
+        b.e.dsp_ok.set(12);
+        for _ in 0..25 { b.round(&[0]).unwrap(); }
+        assert_eq!(b.dsp_stats(0).cand, CAND_DSP, "should switch DFL -> DSP in code phase");
+        // Phase 3: Back to hard prose where DFlash2 wins (5 vs 1)
+        b.e.dfl_ok.set(5);
+        b.e.dsp_ok.set(1);
+        for _ in 0..25 { b.round(&[0]).unwrap(); }
+        assert_eq!(b.dsp_stats(0).cand, CAND_DFL, "should switch DSP -> DFL when prose returns");
+    }
+
+    #[test]
+    fn tandem_lazy_dfl_skips_when_fast_and_wakes_when_slow() {
+        struct LazyEng {
+            dfl_ok: i32,
+            dsp_ok: i32,
+            dfl_starts: std::cell::Cell<i32>,
+            dfl_calls: std::cell::Cell<i32>,
+        }
+        impl Engine for LazyEng {
+            fn run(&self, s: &StepBuf, out: &mut [i32]) -> Res<()> {
+                for (o, r) in out.iter_mut().zip(&s.r) {
+                    *o = target(if s.kind == MAIN { r.pos } else { r.spos - 1 });
+                }
+                Ok(())
+            }
+            fn has_round(&self) -> bool { false }
+            fn round(&self, _: i32, _: i64, _: i32, _: i32, _: i32) -> Res<()> { Ok(()) }
+            fn has_prompt(&self) -> bool { false }
+            fn prompt(&self, _: i32, _: i32, _: i32) -> Res<()> { Ok(()) }
+            fn has_emit(&self) -> bool { false }
+            fn emit(&self, _: i32, _: &[i32], _: i32) -> Res<bool> { Ok(false) }
+            fn has_dfl(&self) -> bool { true }
+            fn dfl(&self, r: &DflReq) -> Res<DflDrafts> {
+                self.dfl_calls.set(self.dfl_calls.get() + 1);
+                let mut d = DflDrafts::default();
+                if r.query {
+                    for j in 1..DFL_B {
+                        d.tok[j] = if (j as i32) <= self.dfl_ok { target(r.pos0 + r.rows + j as i32 - 1) } else { -9 };
+                        d.lp[j] = if (j as i32) <= self.dfl_ok { -0.05 } else { -1.5 };
+                    }
+                }
+                Ok(d)
+            }
+            fn has_dfl_start(&self) -> bool { true }
+            fn dfl_start(&self, _: i32) -> Res<i32> {
+                self.dfl_starts.set(self.dfl_starts.get() + 1);
+                Ok(0)
+            }
+            fn has_lp(&self) -> bool { false }
+            fn lp(&self, _: i32) -> Res<f32> { Ok(f32::NAN) }
+            fn has_dsp(&self) -> bool { true }
+            fn dsp(&self, r: &DflReq) -> Res<DspDrafts> {
+                let mut d = DspDrafts::default();
+                if r.query {
+                    for j in 1..DSP_B {
+                        d.tok[j] = if (j as i32) <= self.dsp_ok { target(r.pos0 + r.rows + j as i32 - 1) } else { -11 };
+                        d.lp[j] = if (j as i32) <= self.dsp_ok { -0.02 } else { -2.0 };
+                    }
+                }
+                Ok(d)
+            }
+            fn has_dsp_start(&self) -> bool { true }
+            fn dsp_start(&self, _: i32) -> Res<i32> { Ok(0) }
+        }
+
+        // Case 1: DSpine fast -> DFlash2 NEVER starts and NEVER runs a single query=0/1 call!
+        let eng_fast = LazyEng { dfl_ok: 4, dsp_ok: 10, dfl_starts: 0.into(), dfl_calls: 0.into() };
+        let mut b = Batch::new(1, 32, 4, true, true, Cost::default(), eng_fast);
+        let mut dsl = SpecLen { on: true, ..SpecLen::default() };
+        dsl.set_levels(&[1, 2, 3, 4, 5, 6, 7]);
+        b.dflash(7, dsl);
+        let mut dsel = DSel { on: true, dwell: 4, probe: 8, margin: 0.05, model: 1, ..DSel::default() };
+        dsel.tab.v = [0.0, 43.0, 52.4, 60.4, 68.4, 76.1, 83.7, 91.1, 97.4];
+        dsel.tab.d = 9.0; dsel.tab.m = 6.0; dsel.tab.e = 2.1; dsel.tab.p = 5.0; dsel.tab.r = 0.96;
+        b.dsel(dsel);
+        let cfg = CDspCfg { on: true, kv: 15, adaptive: true, draft_round: 6.0, age_r: 0.96, start_cand: CAND_DSP, lazy_dfl: true, ..CDspCfg::default() };
+        b.dspine(&cfg);
+        let pr = vec![5; 16];
+        let mut ss = session(&pr, 300);
+        ss.dflash = true;
+        b.admit(&[0], &[ss]).unwrap();
+        for _ in 0..25 { b.round(&[0]).unwrap(); }
+        assert_eq!(b.e.dfl_starts.get(), 0, "lazy_dfl must not start DFlash2 when DSpine is fast");
+        assert_eq!(b.e.dfl_calls.get(), 0, "lazy_dfl must make 0 DFlash2 calls when DSpine is fast");
+        assert_eq!(b.dsp_stats(0).cand, CAND_DSP);
+
+        // Case 2: DSpine very slow (dsp_ok=0 -> < 0.048 tok/ms) -> wakes DFlash2 and switches to CAND_DFL!
+        let eng_slow = LazyEng { dfl_ok: 6, dsp_ok: 0, dfl_starts: 0.into(), dfl_calls: 0.into() };
+        let mut b2 = Batch::new(1, 32, 4, true, true, Cost::default(), eng_slow);
+        b2.dflash(7, dsl);
+        b2.dsel(dsel);
+        b2.dspine(&cfg);
+        let mut ss2 = session(&pr, 300);
+        ss2.dflash = true;
+        b2.admit(&[0], &[ss2]).unwrap();
+        for _ in 0..65 { b2.round(&[0]).unwrap(); }
+        assert_eq!(b2.e.dfl_starts.get(), 1, "lazy_dfl must wake DFlash2 once when DSpine is slow");
+        assert_eq!(b2.dsp_stats(0).cand, CAND_DFL, "DSel3 must switch to DFlash2 after lazy wake-up");
+    }
+
+    #[test]
+    fn tandem_lazy_mtp_skips_when_solo_and_replays_exact_on_demote() {
+        struct LazyMtpEng {
+            dsp_ok: i32,
+            draft_steps: std::cell::Cell<i32>,
+            draft_rows: std::cell::RefCell<Vec<(i32, i32)>>,
+            phase3_calls: std::cell::Cell<i32>,
+        }
+        impl Engine for LazyMtpEng {
+            fn run(&self, s: &StepBuf, out: &mut [i32]) -> Res<()> {
+                if s.kind == DRAFT {
+                    self.draft_steps.set(self.draft_steps.get() + 1);
+                    for r in &s.r {
+                        self.draft_rows.borrow_mut().push((r.pos, r.tok));
+                    }
+                }
+                for (o, r) in out.iter_mut().zip(&s.r) {
+                    *o = target(if s.kind == MAIN { r.pos } else { r.spos - 1 });
+                }
+                Ok(())
+            }
+            fn has_round(&self) -> bool { false }
+            fn round(&self, _: i32, _: i64, _: i32, _: i32, _: i32) -> Res<()> { Ok(()) }
+            fn has_prompt(&self) -> bool { false }
+            fn prompt(&self, _: i32, _: i32, _: i32) -> Res<()> { Ok(()) }
+            fn has_emit(&self) -> bool { false }
+            fn emit(&self, _: i32, _: &[i32], _: i32) -> Res<bool> { Ok(false) }
+            fn has_dfl(&self) -> bool { true }
+            fn dfl(&self, _: &DflReq) -> Res<DflDrafts> { Ok(DflDrafts::default()) }
+            fn has_dfl_start(&self) -> bool { true }
+            fn dfl_start(&self, _: i32) -> Res<i32> { Ok(0) }
+            fn has_lp(&self) -> bool { false }
+            fn lp(&self, _: i32) -> Res<f32> { Ok(f32::NAN) }
+            fn has_dsp(&self) -> bool { true }
+            fn dsp(&self, r: &DflReq) -> Res<DspDrafts> {
+                if r.phase == 3 { self.phase3_calls.set(self.phase3_calls.get() + 1); return Ok(DspDrafts::default()); }
+                if r.phase == 4 { return Ok(DspDrafts::default()); }
+                let mut d = DspDrafts::default();
+                if r.query {
+                    for j in 1..DSP_B {
+                        d.tok[j] = if (j as i32) <= self.dsp_ok { target(r.pos0 + r.rows + j as i32 - 1) } else { -11 };
+                        d.lp[j] = if (j as i32) <= self.dsp_ok { -0.02 } else { -2.0 };
+                    }
+                }
+                Ok(d)
+            }
+            fn has_dsp_start(&self) -> bool { true }
+            fn dsp_start(&self, _: i32) -> Res<i32> { Ok(0) }
+        }
+        let eng = LazyMtpEng { dsp_ok: 8, draft_steps: 0.into(), draft_rows: std::cell::RefCell::new(Vec::new()), phase3_calls: 0.into() };
+        let mut b = Batch::new(2, 32, 2, true, true, Cost::default(), eng);
+        let mut dsl = SpecLen { on: true, ..SpecLen::default() };
+        dsl.set_levels(&[1, 2, 3, 4, 5, 6, 7]);
+        b.dflash(7, dsl);
+        let mut dsel = DSel { on: true, dwell: 4, probe: 8, margin: 0.05, model: 1, ..DSel::default() };
+        dsel.tab.v = [0.0, 43.0, 52.4, 60.4, 68.4, 76.1, 83.7, 91.1, 97.4];
+        dsel.tab.d = 9.0; dsel.tab.m = 6.0; dsel.tab.e = 2.1; dsel.tab.p = 5.0; dsel.tab.r = 0.96;
+        b.dsel(dsel);
+        let cfg = CDspCfg { on: true, kv: 15, adaptive: true, draft_round: 5.5, age_r: 0.96, start_cand: CAND_DSP, lazy_dfl: true, lazy_mtp: true, ..CDspCfg::default() };
+        b.dspine(&cfg);
+        let pr = vec![5; 16];
+        let mut ss = session(&pr, 300);
+        ss.dflash = true;
+        b.admit(&[0], &[ss]).unwrap();
+        let after_admit_drafts = b.e.draft_steps.get();
+        // Run 10 solo DSpine rounds -> 0 MTP DRAFT steps!
+        for _ in 0..10 { b.round(&[0]).unwrap(); }
+        assert_eq!(b.e.draft_steps.get(), after_admit_drafts, "lazy_mtp must skip ALL MTP DRAFT steps on solo CAND_DSP rounds");
+        assert!(b.dsp_slots[0].mtp_defer_from >= 0);
+        // Demote (2nd session arrives): must replay EVERY deferred row in exact ascending pos order!
+        b.demote().unwrap();
+        assert_eq!(b.dsp_slots[0].mtp_defer_from, -1, "demote must flush all deferred MTP rows");
+        assert!(b.e.phase3_calls.get() > 0, "demote must invoke phase=3 ring copy");
+        let rows = b.e.draft_rows.borrow();
+        // Every pos from prompt_len-1..base must appear consecutively without gaps!
+        for w in rows.windows(2) {
+            assert_eq!(w[1].0, w[0].0 + 1, "replayed MTP rows must be strictly consecutive: {:?}", w);
+        }
+    }
+
+    #[test]
+    fn dspine_start_cand_encoding_matches_doc_and_det_debug() {
+        struct SimpleEng;
+        impl Engine for SimpleEng {
+            fn run(&self, s: &StepBuf, out: &mut [i32]) -> Res<()> {
+                for (o, r) in out.iter_mut().zip(&s.r) { *o = target(if s.kind == MAIN { r.pos } else { r.spos - 1 }); }
+                Ok(())
+            }
+            fn has_round(&self) -> bool { false }
+            fn round(&self, _: i32, _: i64, _: i32, _: i32, _: i32) -> Res<()> { Ok(()) }
+            fn has_prompt(&self) -> bool { false }
+            fn prompt(&self, _: i32, _: i32, _: i32) -> Res<()> { Ok(()) }
+            fn has_emit(&self) -> bool { false }
+            fn emit(&self, _: i32, _: &[i32], _: i32) -> Res<bool> { Ok(false) }
+            fn has_dfl(&self) -> bool { true }
+            fn dfl(&self, r: &DflReq) -> Res<DflDrafts> {
+                let mut d = DflDrafts::default();
+                for j in 1..DFL_B { d.tok[j] = target(r.pos0 + r.rows + j as i32 - 1); d.lp[j] = -0.05; }
+                Ok(d)
+            }
+            fn has_dfl_start(&self) -> bool { true }
+            fn dfl_start(&self, _: i32) -> Res<i32> { Ok(0) }
+            fn has_lp(&self) -> bool { false }
+            fn lp(&self, _: i32) -> Res<f32> { Ok(f32::NAN) }
+            fn has_dsp(&self) -> bool { true }
+            fn dsp(&self, r: &DflReq) -> Res<DspDrafts> {
+                let mut d = DspDrafts::default();
+                for j in 1..DSP_B { d.tok[j] = if j <= 2 { target(r.pos0 + r.rows + j as i32 - 1) } else { -7 }; d.lp[j] = -1.5; }
+                Ok(d)
+            }
+            fn has_dsp_start(&self) -> bool { true }
+            fn dsp_start(&self, _: i32) -> Res<i32> { Ok(0) }
+        }
+        let pr = vec![5; 16];
+        for (sc, want) in [(0, CAND_DFL), (1, CAND_DFL), (2, CAND_DSP), (3, CAND_MTP)] {
+            let mut b = Batch::new(2, 32, 2, false, true, Cost::default(), SimpleEng);
+            b.dflash(7, SpecLen { on: true, ..SpecLen::default() });
+            b.dsel(DSel { on: true, dwell: 4, probe: 8, margin: 0.05, model: 1, ..DSel::default() });
+            b.dspine(&CDspCfg { on: true, kv: 7, start_cand: sc, ..CDspCfg::default() });
+            let mut ss = session(&pr, 64);
+            ss.dflash = true;
+            b.admit(&[0], &[ss]).unwrap();
+            assert_eq!(b.dsp_stats(0).cand, want, "start_cand={sc} mismatch");
+        }
+        let mut b = Batch::new(2, 32, 2, false, false, Cost::default(), SimpleEng);
+        b.dflash(7, SpecLen { on: true, ..SpecLen::default() });
+        b.dsel(DSel { on: true, dwell: 2, probe: 2, margin: 0.01, model: 1, ..DSel::default() });
+        b.dspine(&CDspCfg { on: true, kv: 7, start_cand: 2, det_debug: true, ..CDspCfg::default() });
+        let mut ss = session(&pr, 64);
+        ss.dflash = true;
+        b.admit(&[0], &[ss]).unwrap();
+        for _ in 0..8 { b.round(&[0]).unwrap(); }
+        let st = b.dsp_stats(0);
+        assert_eq!(st.cand, CAND_DSP, "det_debug must not switch candidates");
+        assert_eq!(st.dsp_drafted, st.dsp_rounds * 7, "det_debug must verify exact fixed k=7 every round");
+    }
+
+    #[test]
+    fn dspine_mtp_handoff_zero_contention_and_recovery() {
+        struct HandoffEng {
+            dsp_ok: std::cell::Cell<i32>,
+            mtp_ok: std::cell::Cell<bool>,
+            dfl_starts: std::cell::Cell<i32>,
+            draft_steps: std::cell::Cell<i32>,
+            phase3_calls: std::cell::Cell<i32>,
+        }
+        impl Engine for HandoffEng {
+            fn run(&self, s: &StepBuf, out: &mut [i32]) -> Res<()> {
+                if s.kind == DRAFT { self.draft_steps.set(self.draft_steps.get() + 1); }
+                for (o, r) in out.iter_mut().zip(&s.r) {
+                    let t = target(if s.kind == MAIN { r.pos } else { r.spos - 1 });
+                    *o = if s.kind == MAIN || self.mtp_ok.get() { t } else { t ^ 0x55 };
+                }
+                Ok(())
+            }
+            fn has_round(&self) -> bool { false }
+            fn round(&self, _: i32, _: i64, _: i32, _: i32, _: i32) -> Res<()> { Ok(()) }
+            fn has_prompt(&self) -> bool { false }
+            fn prompt(&self, _: i32, _: i32, _: i32) -> Res<()> { Ok(()) }
+            fn has_emit(&self) -> bool { false }
+            fn emit(&self, _: i32, _: &[i32], _: i32) -> Res<bool> { Ok(false) }
+            fn has_dfl(&self) -> bool { true }
+            fn dfl(&self, _: &DflReq) -> Res<DflDrafts> { Ok(DflDrafts::default()) }
+            fn has_dfl_start(&self) -> bool { true }
+            fn dfl_start(&self, _: i32) -> Res<i32> { self.dfl_starts.set(self.dfl_starts.get() + 1); Ok(0) }
+            fn has_lp(&self) -> bool { false }
+            fn lp(&self, _: i32) -> Res<f32> { Ok(f32::NAN) }
+            fn has_dsp(&self) -> bool { true }
+            fn dsp(&self, r: &DflReq) -> Res<DspDrafts> {
+                if r.phase == 3 { self.phase3_calls.set(self.phase3_calls.get() + 1); return Ok(DspDrafts::default()); }
+                if r.phase == 4 { return Ok(DspDrafts::default()); }
+                let mut d = DspDrafts::default();
+                let ok = self.dsp_ok.get();
+                if r.query {
+                    for j in 1..DSP_B {
+                        let t = target(r.pos0 + r.rows + j as i32 - 1);
+                        d.tok[j] = if (j as i32) <= ok { t } else { t ^ 0x33 };
+                        d.lp[j] = if (j as i32) <= ok { -0.05 } else { -2.5 };
+                    }
+                }
+                Ok(d)
+            }
+            fn has_dsp_start(&self) -> bool { true }
+            fn dsp_start(&self, _: i32) -> Res<i32> { Ok(0) }
+        }
+
+        let make_batch = |dsp_ok: i32, mtp_ok: bool, handoff: f64| {
+            let eng = HandoffEng { dsp_ok: dsp_ok.into(), mtp_ok: mtp_ok.into(), dfl_starts: 0.into(), draft_steps: 0.into(), phase3_calls: 0.into() };
+            let mut b = Batch::new(2, 32, 4, true, true, Cost::default(), eng);
+            let mut dsl = SpecLen { on: true, ..SpecLen::default() };
+            dsl.set_levels(&[1, 2, 3, 4, 5, 6, 7]);
+            b.dflash(7, dsl);
+            let mut dsel = DSel { on: true, dwell: 8, probe: 24, margin: 0.15, model: 1, ..DSel::default() };
+            dsel.tab.v = [0.0, 43.0, 52.4, 60.4, 68.4, 76.1, 83.7, 91.1, 97.4];
+            dsel.tab.d = 6.3; dsel.tab.m = 3.5; dsel.tab.e = 1.3; dsel.tab.p = 5.5; dsel.tab.r = 0.92;
+            b.dsel(dsel);
+            let cfg = CDspCfg { on: true, kv: 15, adaptive: true, draft_round: 6.5, age_r: 0.92, start_cand: CAND_DSP, lazy_dfl: true, lazy_mtp: true, mtp_handoff: handoff, ..CDspCfg::default() };
+            b.dspine(&cfg);
+            let pr = vec![5; 16];
+            let mut ss = session(&pr, 600);
+            ss.dflash = true;
+            b.admit(&[0], &[ss]).unwrap();
+            b
+        };
+
+        // 1. Fast prompt (dsp_ok=8): stays on DSpine with 0 MTP drafts, 0 DFlash2 wakes!
+        let mut b_fast = make_batch(8, true, 0.0365);
+        let d0 = b_fast.e.draft_steps.get();
+        for _ in 0..30 { b_fast.round(&[0]).unwrap(); }
+        assert_eq!(b_fast.dsp_stats(0).cand, CAND_DSP, "fast prompt must stay on DSpine");
+        assert_eq!(b_fast.e.draft_steps.get(), d0, "fast prompt must run 0 MTP drafts");
+        assert_eq!(b_fast.e.dfl_starts.get(), 0, "fast prompt must not wake DFlash2");
+
+        // 2. Slow prompt (dsp_ok=1 -> 2 tok/rd, rs_raw ~0.034) with good MTP: hands off directly to MTP at rd 14, 0 DFlash2 wake!
+        let mut b_slow = make_batch(1, true, 0.0365);
+        for _ in 0..40 { b_slow.round(&[0]).unwrap(); }
+        assert_eq!(b_slow.dsp_stats(0).cand, CAND_MTP, "slow prompt must hand off to MTP and stay on MTP");
+        assert_eq!(b_slow.e.dfl_starts.get(), 0, "slow prompt must not pay 23ms DFlash2 wake");
+        assert!(b_slow.e.phase3_calls.get() > 0, "handoff must replay deferred MTP rows cleanly");
+
+        // 3. Hybrid recovery: after switching to MTP, prompt shifts to code (dsp_ok=10) -> probe_dsp switches back to DSpine!
+        b_slow.e.dsp_ok.set(10);
+        for _ in 0..40 { b_slow.round(&[0]).unwrap(); }
+        assert_eq!(b_slow.dsp_stats(0).cand, CAND_DSP, "hybrid prompt must return to DSpine after probe_dsp sees code");
+
+        // 4. Slow DSpine (dsp_ok=1) where MTP is EVEN WORSE (mtp_ok=false -> 1 tok/rd): bounces back to DSpine after dwell!
+        let mut b_bad_mtp = make_batch(1, false, 0.0365);
+        for _ in 0..35 { b_bad_mtp.round(&[0]).unwrap(); }
+        assert_eq!(b_bad_mtp.dsp_stats(0).cand, CAND_DSP, "must return to DSpine when MTP is slower");
+        assert!(b_bad_mtp.sel.m.rounds >= 8, "MTP was measured before returning");
+
+        // 5. Legacy mode (mtp_handoff=0.0): preserves R2v10-clean behavior (EB keeps rs > 0.032 -> stays on DSpine).
+        let mut b_off = make_batch(1, true, 0.0);
+        for _ in 0..30 { b_off.round(&[0]).unwrap(); }
+        assert_eq!(b_off.dsp_stats(0).cand, CAND_DSP, "mtp_handoff=0.0 must preserve exact R2v10-clean behavior");
+
+        // 6. Scale-invariant tok/rd mode (mtp_handoff=2.45):
+        //    (a) Faster engine (v1.2.0: 0.85x verify cost) with slow prompt (dsp_ok=1 -> 2.0 tok/rd < 2.45): still hands off to MTP!
+        let mut b_v120_slow = make_batch(1, true, 2.45);
+        for v in b_v120_slow.sel.tab.v.iter_mut() { *v *= 0.85; }
+        for _ in 0..40 { b_v120_slow.round(&[0]).unwrap(); }
+        assert_eq!(b_v120_slow.dsp_stats(0).cand, CAND_MTP, "tok/rd mode must still hand off slow prompt on faster v1.2.0");
+        assert_eq!(b_v120_slow.e.dfl_starts.get(), 0, "tok/rd mode must not wake DFlash2");
+
+        //    (b) Slower 32k/bit400 engine (1.6x verify cost) with medium prompt (dsp_ok=2 -> 3.0 tok/rd >= 2.45):
+        //        raw tok/ms drops to ~0.030, yet scale-invariant tok/rd=3.0 >= 2.45 stays cleanly on DSpine!
+        let mut b_32k_ok = make_batch(2, true, 2.45);
+        for v in b_32k_ok.sel.tab.v.iter_mut() { *v *= 1.60; }
+        let d0_32k = b_32k_ok.e.draft_steps.get();
+        for _ in 0..30 { b_32k_ok.round(&[0]).unwrap(); }
+        assert_eq!(b_32k_ok.dsp_stats(0).cand, CAND_DSP, "tok/rd mode must not false-trigger at 32k/bit400");
+        assert_eq!(b_32k_ok.e.draft_steps.get(), d0_32k, "32k medium prompt must run 0 MTP drafts");
+    }
+
+    #[test]
+    fn dspine_r2v20_unsynced_dfl_blocked_and_mtp_probe_recovers() {
+        struct UnsyncEng {
+            dsp_ok: std::cell::Cell<i32>,
+            dfl_calls: std::cell::Cell<i32>,
+            dsp_probes: std::cell::Cell<i32>,
+        }
+        impl Engine for UnsyncEng {
+            fn run(&self, s: &StepBuf, out: &mut [i32]) -> Res<()> {
+                for (o, r) in out.iter_mut().zip(&s.r) {
+                    let next_pos = if s.kind == MAIN { r.pos + 1 } else { r.spos };
+                    *o = if s.kind == MAIN { 1000 + next_pos } else { 99999 }; // bad MTP (1 tok/rd)
+                }
+                Ok(())
+            }
+            fn has_round(&self) -> bool { false }
+            fn round(&self, _: i32, _: i64, _: i32, _: i32, _: i32) -> Res<()> { Ok(()) }
+            fn has_prompt(&self) -> bool { false }
+            fn prompt(&self, _: i32, _: i32, _: i32) -> Res<()> { Ok(()) }
+            fn has_emit(&self) -> bool { false }
+            fn emit(&self, _: i32, _: &[i32], _: i32) -> Res<bool> { Ok(false) }
+            fn has_dfl(&self) -> bool { true }
+            fn dfl(&self, _: &DflReq) -> Res<DflDrafts> { self.dfl_calls.set(self.dfl_calls.get() + 1); Ok(DflDrafts::default()) }
+            fn has_dfl_start(&self) -> bool { true }
+            fn dfl_start(&self, _: i32) -> Res<i32> { Ok(0) }
+            fn has_lp(&self) -> bool { false }
+            fn lp(&self, _: i32) -> Res<f32> { Ok(f32::NAN) }
+            fn has_dsp(&self) -> bool { true }
+            fn dsp(&self, r: &DflReq) -> Res<DspDrafts> {
+                if r.phase == 3 || r.phase == 4 { return Ok(DspDrafts::default()); }
+                let mut d = DspDrafts::default();
+                if r.query {
+                    self.dsp_probes.set(self.dsp_probes.get() + 1);
+                    let ok = self.dsp_ok.get();
+                    let base = r.pos0 + r.rows;
+                    for j in 1..DSP_B {
+                        d.tok[j] = if (j as i32) <= ok { 1000 + base + j as i32 } else { 88888 };
+                        d.lp[j] = -0.05;
+                    }
+                }
+                Ok(d)
+            }
+            fn has_dsp_start(&self) -> bool { true }
+            fn dsp_start(&self, _: i32) -> Res<i32> { Ok(0) }
+        }
+        let eng = UnsyncEng { dsp_ok: 1.into(), dfl_calls: 0.into(), dsp_probes: 0.into() };
+        let mut b = Batch::new(1, 32, 4, true, false, Cost::default(), eng);
+        let mut ds = DSel::default();
+        ds.on = true; ds.dwell = 8; ds.margin = 0.10; ds.probe = 24; ds.model = 1;
+        ds.tab = DSelTable { v: [0.0, 30.4, 38.8, 45.8, 52.1, 57.7, 62.9, 67.7, 72.2], d: 6.3, m: 3.5, e: 1.3, p: 5.5, r: 0.92, ..DSelTable::default() };
+        b.dsel(ds);
+        let cfg = CDspCfg { on: true, kv: 15, adaptive: true, draft_round: 6.5, age_r: 0.92, start_cand: CAND_DSP, lazy_dfl: true, lazy_mtp: true, mtp_handoff: 2.30, mtp_probe: 8, fix_dfl_sync: 1, ..CDspCfg::default() };
+        b.dspine(&cfg);
+        let pr: Vec<i32> = (1..20).collect();
+        let mut ss = session(&pr, 400);
+        ss.dflash = true;
+        b.admit(&[0], &[ss]).unwrap();
+        // Run until handoff to MTP
+        let mut saw_mtp = false;
+        for _ in 0..35 {
+            b.round(&[0]).unwrap();
+            if b.dsp_stats(0).cand == CAND_MTP { saw_mtp = true; break; }
+        }
+        assert!(saw_mtp, "must hand off to MTP on slow 2.0 tok/rd prompt");
+        // Now prompt shifts to fast code (dsp_ok=10) -> must recover to DSP well before 24 rounds, with ZERO DFL rounds!
+        b.e.dsp_ok.set(10);
+        let mut recovered_at = 999;
+        for step in 1..=22 {
+            b.round(&[0]).unwrap();
+            if b.dsp_stats(0).cand == CAND_DSP { recovered_at = step; break; }
+        }
+        assert!(recovered_at <= 20, "mtp_probe=8 must recover well before probe=24 (got step={recovered_at})");
+        assert_eq!(b.stats[0].dfl_rounds, 0, "must NEVER run unsynced DFlash2 rounds");
+        assert_eq!(b.e.dfl_calls.get(), 0, "zero DFlash2 calls while !dfl_synced");
+    }
+
+    #[test]
+    fn dspine_r2v20_pld_prompt_hit_and_gen32_filter() {
+        struct PldEng {
+            q_true: std::cell::Cell<i32>,
+            q_false: std::cell::Cell<i32>,
+        }
+        impl Engine for PldEng {
+            fn run(&self, s: &StepBuf, out: &mut [i32]) -> Res<()> {
+                for (o, r) in out.iter_mut().zip(&s.r) {
+                    let np = if s.kind == MAIN { r.pos + 1 } else { r.spos };
+                    *o = if (56..106).contains(&np) { 100 + (np - 56) } else { 777 + (np % 17) };
+                }
+                Ok(())
+            }
+            fn has_round(&self) -> bool { false }
+            fn round(&self, _: i32, _: i64, _: i32, _: i32, _: i32) -> Res<()> { Ok(()) }
+            fn has_prompt(&self) -> bool { false }
+            fn prompt(&self, _: i32, _: i32, _: i32) -> Res<()> { Ok(()) }
+            fn has_emit(&self) -> bool { false }
+            fn emit(&self, _: i32, _: &[i32], _: i32) -> Res<bool> { Ok(false) }
+            fn has_dfl(&self) -> bool { false }
+            fn dfl(&self, _: &DflReq) -> Res<DflDrafts> { Ok(DflDrafts::default()) }
+            fn has_dfl_start(&self) -> bool { false }
+            fn dfl_start(&self, _: i32) -> Res<i32> { Ok(0) }
+            fn has_lp(&self) -> bool { false }
+            fn lp(&self, _: i32) -> Res<f32> { Ok(f32::NAN) }
+            fn has_dsp(&self) -> bool { true }
+            fn dsp(&self, r: &DflReq) -> Res<DspDrafts> {
+                if r.phase == 3 || r.phase == 4 { return Ok(DspDrafts::default()); }
+                if r.query { self.q_true.set(self.q_true.get() + 1); } else { self.q_false.set(self.q_false.get() + 1); }
+                let mut d = DspDrafts::default();
+                if r.query {
+                    let base = r.pos0 + r.rows;
+                    for j in 1..DSP_B {
+                        let p = base + j as i32;
+                        d.tok[j] = if j == 1 && (56..106).contains(&p) { 100 + (p - 56) } else { 12345 + j as i32 };
+                        d.lp[j] = if j == 1 { -0.05 } else { -2.0 };
+                    }
+                }
+                Ok(d)
+            }
+            fn has_dsp_start(&self) -> bool { true }
+            fn dsp_start(&self, _: i32) -> Res<i32> { Ok(0) }
+        }
+        let mut pr: Vec<i32> = (100..150).collect();
+        pr.extend(999..1005);
+        let eng = PldEng { q_true: 0.into(), q_false: 0.into() };
+        let mut b = Batch::new(1, 32, 4, true, false, Cost::default(), eng);
+        let cfg = CDspCfg { on: true, kv: 15, adaptive: true, draft_round: 6.5, age_r: 0.92, start_cand: CAND_DSP, lazy_mtp: true, pld: 16, ..CDspCfg::default() };
+        b.dspine(&cfg);
+        let mut ss = session(&pr, 60);
+        ss.dflash = true;
+        b.admit(&[0], &[ss]).unwrap();
+        for _ in 0..20 {
+            if !b.round(&[0]).unwrap() { break; }
+        }
+        let ds = b.dsp_stats(0);
+        assert!(ds.pld_rounds >= 2, "expected >=2 PLD rounds on verbatim prompt copy, got {}", ds.pld_rounds);
+        assert!(ds.pld_tokens >= 30, "expected >=30 PLD tokens, got {}", ds.pld_tokens);
+        assert!(b.e.q_false.get() >= 2, "expected query=false ctx sync on PLD rounds");
+        // Verify PldIndex enforces g_min=32 (rejects 20-tok generated repeat, accepts 32-tok generated repeat)
+        let mut idx = PldIndex::default();
+        let mut toks: Vec<i32> = (1..20).collect(); // prompt_len = 19
+        toks.extend(500..525); // generated block 1 (25 toks)
+        toks.extend(800..810);
+        toks.extend(500..520); // 20-tok generated repeat (< 32)
+        assert!(idx.lookup(&toks, 19, 16, 32, 15).is_none(), "20-tok generated repeat must be rejected at g_min=32");
+    }
+
+    #[test]
+    fn dspine_r2v21_pld_min_ctx_and_scoped_dfl_sync() {
+        struct SimpleEng;
+        impl Engine for SimpleEng {
+            fn run(&self, s: &StepBuf, out: &mut [i32]) -> Res<()> {
+                for (o, r) in out.iter_mut().zip(&s.r) {
+                    let np = if s.kind == MAIN { r.pos + 1 } else { r.spos };
+                    *o = if (56..106).contains(&np) {
+                        100 + (np - 56)
+                    } else if (260..310).contains(&np) {
+                        100 + (np - 260)
+                    } else {
+                        777 + (np % 17)
+                    };
+                }
+                Ok(())
+            }
+            fn has_round(&self) -> bool { false }
+            fn round(&self, _: i32, _: i64, _: i32, _: i32, _: i32) -> Res<()> { Ok(()) }
+            fn has_prompt(&self) -> bool { false }
+            fn prompt(&self, _: i32, _: i32, _: i32) -> Res<()> { Ok(()) }
+            fn has_emit(&self) -> bool { false }
+            fn emit(&self, _: i32, _: &[i32], _: i32) -> Res<bool> { Ok(false) }
+            fn has_lp(&self) -> bool { false }
+            fn lp(&self, _: i32) -> Res<f32> { Ok(0.0) }
+            fn has_dfl(&self) -> bool { true }
+            fn dfl(&self, _: &DflReq) -> Res<DflDrafts> { Ok(DflDrafts::default()) }
+            fn has_dfl_start(&self) -> bool { true }
+            fn dfl_start(&self, _: i32) -> Res<i32> { Ok(0) }
+            fn has_dsp(&self) -> bool { true }
+            fn dsp(&self, r: &DflReq) -> Res<DspDrafts> {
+                let mut d = DspDrafts::default();
+                if r.query {
+                    let base = r.pos0 + r.rows;
+                    for j in 1..DSP_B {
+                        let p = base + j as i32;
+                        d.tok[j] = if j == 1 && (56..106).contains(&p) {
+                            100 + (p - 56)
+                        } else if j == 1 && (260..310).contains(&p) {
+                            100 + (p - 260)
+                        } else {
+                            12345 + j as i32
+                        };
+                        d.lp[j] = if j == 1 { -0.05 } else { -2.0 };
+                    }
+                }
+                Ok(d)
+            }
+            fn has_dsp_start(&self) -> bool { true }
+            fn dsp_start(&self, _: i32) -> Res<i32> { Ok(0) }
+        }
+        // 1. pld_min_ctx=256 blocks PLD on short prompt (len=56)
+        let mut pr_short: Vec<i32> = (100..150).collect();
+        pr_short.extend(999..1005);
+        let mut b1 = Batch::new(1, 32, 4, true, false, Cost::default(), SimpleEng);
+        let cfg1 = CDspCfg { on: true, kv: 15, adaptive: true, draft_round: 6.5, age_r: 0.92, start_cand: CAND_DSP, lazy_mtp: true, pld: 16, pld_min_ctx: 256, ..CDspCfg::default() };
+        b1.dspine(&cfg1);
+        let mut s1 = session(&pr_short, 60);
+        s1.dflash = true;
+        b1.admit(&[0], &[s1]).unwrap();
+        for _ in 0..20 { if !b1.round(&[0]).unwrap() { break; } }
+        assert_eq!(b1.dsp_stats(0).pld_rounds, 0, "pld_min_ctx=256 must block short prompt (len=56)");
+
+        // 2. pld_min_ctx=256 allows PLD on long prompt (len=260)
+        let mut pr_long: Vec<i32> = (1000..1204).collect();
+        pr_long.extend(100..150);
+        pr_long.extend(999..1005);
+        assert_eq!(pr_long.len(), 260);
+        let mut b2 = Batch::new(1, 32, 4, true, false, Cost::default(), SimpleEng);
+        b2.dspine(&cfg1);
+        let mut s2 = session(&pr_long, 60);
+        s2.dflash = true;
+        b2.admit(&[0], &[s2]).unwrap();
+        for _ in 0..20 { if !b2.round(&[0]).unwrap() { break; } }
+        assert!(b2.dsp_stats(0).pld_rounds >= 2, "pld_min_ctx=256 must fire on len=260 prompt, got {}", b2.dsp_stats(0).pld_rounds);
+    }
+
+    #[test]
+    fn dspine_r2v25_dsel_ctx_charges_longctx_mtp_symmetrically() {
+        struct DummyEng;
+        impl Engine for DummyEng {
+            fn run(&self, _: &StepBuf, out: &mut [i32]) -> Res<()> { out.fill(0); Ok(()) }
+            fn has_round(&self) -> bool { false }
+            fn round(&self, _: i32, _: i64, _: i32, _: i32, _: i32) -> Res<()> { Ok(()) }
+            fn has_prompt(&self) -> bool { false }
+            fn prompt(&self, _: i32, _: i32, _: i32) -> Res<()> { Ok(()) }
+            fn has_emit(&self) -> bool { false }
+            fn emit(&self, _: i32, _: &[i32], _: i32) -> Res<bool> { Ok(false) }
+            fn has_lp(&self) -> bool { false }
+            fn lp(&self, _: i32) -> Res<f32> { Ok(0.0) }
+            fn has_dfl(&self) -> bool { false }
+            fn dfl(&self, _: &DflReq) -> Res<DflDrafts> { Ok(DflDrafts::default()) }
+            fn has_dfl_start(&self) -> bool { false }
+            fn dfl_start(&self, _: i32) -> Res<i32> { Ok(0) }
+            fn has_dsp(&self) -> bool { true }
+            fn dsp(&self, _: &DflReq) -> Res<DspDrafts> { Ok(DspDrafts::default()) }
+            fn has_dsp_start(&self) -> bool { true }
+            fn dsp_start(&self, _: i32) -> Res<i32> { Ok(0) }
+        }
+        let mut b_off = Batch::new(1, 32, 4, true, false, Cost::default(), DummyEng);
+        let mut b_on = Batch::new(1, 32, 4, true, false, Cost::default(), DummyEng);
+        let mut dsel = DSel::default();
+        dsel.on = true;
+        dsel.model = 1;
+        dsel.probe = 24;
+        dsel.tab.v = [0.0, 30.4, 38.8, 45.8, 52.1, 57.7, 62.9, 67.7, 72.2];
+        dsel.tab.m = 3.5;
+        dsel.tab.e = 1.3;
+        dsel.tab.p = 5.5;
+        dsel.tab.r = 0.92;
+        b_off.dsel(dsel.clone());
+        b_on.dsel(dsel);
+        let mut tl = DspSpecLen::default().table;
+        for r in 1..=16 { tl[r] += 7.0; }
+        let cfg_off = CDspCfg { on: true, kv: 15, adaptive: true, table_long: tl, mtp_probe: 10, dsel_ctx: false, ..CDspCfg::default() };
+        let cfg_on = CDspCfg { dsel_ctx: true, ..cfg_off };
+        b_off.dspine(&cfg_off);
+        b_on.dspine(&cfg_on);
+        assert!((b_off.mtp_cost_ctx(2, 2, 10000) - b_off.mtp_cost_ctx(2, 2, 0)).abs() < 1e-9);
+        assert!((b_on.mtp_cost_ctx(2, 2, 10000) - b_on.mtp_cost_ctx(2, 2, 0) - 7.0).abs() < 1e-6);
+        let r_off = b_off.mtp_rate_ctx(10000);
+        let r_on = b_on.mtp_rate_ctx(10000);
+        assert!(r_on < r_off * 0.93, "dsel_ctx=true must reflect longctx verify delta + probe=10: on={r_on} off={r_off}");
+    }
+
+    #[test]
+    fn dspine_r2v25_pld_val_tier2_validates_and_rejects_mismatch() {
+        struct ValEng { agree: bool }
+        impl Engine for ValEng {
+            fn run(&self, s: &StepBuf, out: &mut [i32]) -> Res<()> {
+                for (i, r) in s.r.iter().enumerate() {
+                    let p = r.pos + 1;
+                    // After 260-token prompt, generate exact copy of prompt slice 100..150
+                    out[i] = if p >= 260 && p < 310 { 100 + (p - 260) } else { 7777 };
+                }
+                Ok(())
+            }
+            fn has_round(&self) -> bool { false }
+            fn round(&self, _: i32, _: i64, _: i32, _: i32, _: i32) -> Res<()> { Ok(()) }
+            fn has_prompt(&self) -> bool { false }
+            fn prompt(&self, _: i32, _: i32, _: i32) -> Res<()> { Ok(()) }
+            fn has_emit(&self) -> bool { false }
+            fn emit(&self, _: i32, _: &[i32], _: i32) -> Res<bool> { Ok(false) }
+            fn has_lp(&self) -> bool { false }
+            fn lp(&self, _: i32) -> Res<f32> { Ok(0.0) }
+            fn has_dfl(&self) -> bool { true }
+            fn dfl(&self, _: &DflReq) -> Res<DflDrafts> { Ok(DflDrafts::default()) }
+            fn has_dfl_start(&self) -> bool { true }
+            fn dfl_start(&self, _: i32) -> Res<i32> { Ok(0) }
+            fn has_dsp(&self) -> bool { true }
+            fn dsp(&self, r: &DflReq) -> Res<DspDrafts> {
+                let mut d = DspDrafts::default();
+                if r.query {
+                    let base = r.pos0 + r.rows;
+                    for j in 1..DSP_B {
+                        let p = base + j as i32;
+                        d.tok[j] = if self.agree && j == 1 && (260..310).contains(&p) {
+                            100 + (p - 260)
+                        } else {
+                            99999 + j as i32
+                        };
+                        d.lp[j] = if j == 1 { -0.05 } else { -2.5 };
+                    }
+                }
+                Ok(d)
+            }
+            fn has_dsp_start(&self) -> bool { true }
+            fn dsp_start(&self, _: i32) -> Res<i32> { Ok(0) }
+        }
+        let mut pr: Vec<i32> = (1000..1204).collect();
+        pr.extend(100..150);
+        pr.extend(999..1005);
+        assert_eq!(pr.len(), 260);
+        let cfg = CDspCfg { on: true, kv: 15, adaptive: true, draft_round: 5.3, age_r: 0.92, start_cand: CAND_DSP, lazy_mtp: true, pld: 16, pld_val: 6, pld_min_ctx: 256, ..CDspCfg::default() };
+
+        // Agreeing DSpine sd[1] triggers Tier-2 PLD after 6 matching tokens (well before Tier-1 p=16!)
+        let mut b_ok = Batch::new(1, 32, 4, true, false, Cost::default(), ValEng { agree: true });
+        b_ok.dspine(&cfg);
+        let mut s1 = session(&pr, 40);
+        s1.dflash = true;
+        b_ok.admit(&[0], &[s1]).unwrap();
+        for _ in 0..10 { if !b_ok.round(&[0]).unwrap() { break; } }
+        assert!(b_ok.dsp_stats(0).pld_rounds >= 1, "Tier-2 PLD must fire when sd[1] matches prompt suffix");
+
+        // Disagreeing DSpine sd[1] blocks Tier-2 PLD completely (while prompt match is < 16)
+        let mut b_no = Batch::new(1, 32, 4, true, false, Cost::default(), ValEng { agree: false });
+        b_no.dspine(&cfg);
+        let mut s2 = session(&pr, 12);
+        s2.dflash = true;
+        b_no.admit(&[0], &[s2]).unwrap();
+        for _ in 0..8 { if !b_no.round(&[0]).unwrap() { break; } }
+        assert_eq!(b_no.dsp_stats(0).pld_rounds, 0, "Tier-2 PLD must reject when sd[1] disagrees");
+    }
+
+    #[test]
+    fn dspine_r2v26_conc_c2_c3_c4_c6_c8_batched_waterfill() {
+        use std::cell::RefCell;
+        struct ConcEng {
+            batch_calls: RefCell<Vec<(i32, i32, bool)>>,
+            acc_per_sess: i32,
+        }
+        impl Engine for ConcEng {
+            fn run(&self, s: &StepBuf, out: &mut [i32]) -> Res<()> {
+                for (i, r) in s.r.iter().enumerate() {
+                    out[i] = r.sess * 10000 + r.pos + 1;
+                }
+                Ok(())
+            }
+            fn has_round(&self) -> bool { false }
+            fn round(&self, _: i32, _: i64, _: i32, _: i32, _: i32) -> Res<()> { Ok(()) }
+            fn has_prompt(&self) -> bool { false }
+            fn prompt(&self, _: i32, _: i32, _: i32) -> Res<()> { Ok(()) }
+            fn has_emit(&self) -> bool { false }
+            fn emit(&self, _: i32, _: &[i32], _: i32) -> Res<bool> { Ok(false) }
+            fn has_lp(&self) -> bool { false }
+            fn lp(&self, _: i32) -> Res<f32> { Ok(0.0) }
+            fn has_dfl(&self) -> bool { false }
+            fn dfl(&self, _: &DflReq) -> Res<DflDrafts> { Ok(DflDrafts::default()) }
+            fn has_dfl_start(&self) -> bool { false }
+            fn dfl_start(&self, _: i32) -> Res<i32> { Ok(0) }
+            fn has_dsp(&self) -> bool { true }
+            fn dsp(&self, r: &DflReq) -> Res<DspDrafts> {
+                let mut o = DspDrafts::default();
+                let base = r.pos0 + r.rows;
+                for j in 1..DSP_B {
+                    o.tok[j] = if (j as i32) <= self.acc_per_sess { r.sess * 10000 + base + j as i32 } else { 999999 };
+                    o.lp[j] = if (j as i32) <= self.acc_per_sess { -0.05 } else { -3.0 };
+                }
+                Ok(o)
+            }
+            fn has_dsp_start(&self) -> bool { true }
+            fn dsp_start(&self, _: i32) -> Res<i32> { Ok(0) }
+            fn has_dsp_batch(&self) -> bool { true }
+            fn dsp_batch(&self, r: &DspBatchReq) -> Res<DspBatchDrafts> {
+                self.batch_calls.borrow_mut().push((r.count, r.bs, r.query));
+                assert!(r.count * r.bs <= 32, "batch rows must fit M<=32: {}*{}", r.count, r.bs);
+                let mut o = DspBatchDrafts::default();
+                for i in 0..r.count as usize {
+                    let base = r.pos0[i] + r.rows[i];
+                    let q = r.sess[i];
+                    for j in 1..r.bs as usize {
+                        o.tok[i][j] = if (j as i32) <= self.acc_per_sess { q * 10000 + base + j as i32 } else { 999999 };
+                        o.lp[i][j] = if (j as i32) <= self.acc_per_sess { -0.05 } else { -3.0 };
+                    }
+                }
+                Ok(o)
+            }
+        }
+        for &(c_n, exp_bs) in &[(2, 16), (3, 10), (4, 8), (6, 5), (8, 4)] {
+            let eng = ConcEng { batch_calls: RefCell::new(Vec::new()), acc_per_sess: (exp_bs - 1).min(5) };
+            let mut b = Batch::new(2, 32, 8, false, false, Cost::default(), eng);
+            b.set_waterfill(true, 0.0).unwrap();
+            let cfg = CDspCfg { on: true, kv: 15, adaptive: true, start_cand: CAND_DSP, direct_lp: 1.75, conc_max: 8, ..CDspCfg::default() };
+            b.dspine(&cfg);
+            let pr = [10, 11, 12, 13, 14, 15];
+            let qs: Vec<i32> = (0..c_n).collect();
+            for &q in &qs {
+                let mut s = session(&pr, 30);
+                s.dflash = true;
+                b.admit(&[q], &[s]).unwrap();
+            }
+            for _ in 0..4 {
+                if !b.round(&qs).unwrap() { break; }
+            }
+            let calls = b.e.batch_calls.borrow();
+            assert!(!calls.is_empty(), "C={c_n} must invoke dsp_batch");
+            assert!(calls.iter().any(|&(cnt, bs, q)| cnt == c_n && bs == exp_bs && q), "C={c_n} expected bs={exp_bs}, got {:?}", *calls);
+            for &q in &qs {
+                let st = b.dsp_stats(q);
+                assert!(st.dsp_rounds >= 2, "C={c_n} slot {q} expected >=2 dsp_rounds, got {}", st.dsp_rounds);
+                assert!(st.dsp_tokens > st.dsp_rounds * 2, "C={c_n} slot {q} expected >2 tok/round, got {}/{}", st.dsp_tokens, st.dsp_rounds);
+            }
+        }
+    }
+
+    #[test]
+    fn dspine_r2v26_conc_transitions_1_to_3_to_1_exact() {
+        struct TrEng;
+        impl Engine for TrEng {
+            fn run(&self, s: &StepBuf, out: &mut [i32]) -> Res<()> {
+                for (i, r) in s.r.iter().enumerate() { out[i] = r.sess * 1000 + r.pos + 1; }
+                Ok(())
+            }
+            fn has_round(&self) -> bool { false }
+            fn round(&self, _: i32, _: i64, _: i32, _: i32, _: i32) -> Res<()> { Ok(()) }
+            fn has_prompt(&self) -> bool { false }
+            fn prompt(&self, _: i32, _: i32, _: i32) -> Res<()> { Ok(()) }
+            fn has_emit(&self) -> bool { false }
+            fn emit(&self, _: i32, _: &[i32], _: i32) -> Res<bool> { Ok(false) }
+            fn has_lp(&self) -> bool { false }
+            fn lp(&self, _: i32) -> Res<f32> { Ok(0.0) }
+            fn has_dfl(&self) -> bool { false }
+            fn dfl(&self, _: &DflReq) -> Res<DflDrafts> { Ok(DflDrafts::default()) }
+            fn has_dfl_start(&self) -> bool { false }
+            fn dfl_start(&self, _: i32) -> Res<i32> { Ok(0) }
+            fn has_dsp(&self) -> bool { true }
+            fn dsp(&self, r: &DflReq) -> Res<DspDrafts> {
+                let mut o = DspDrafts::default();
+                let base = r.pos0 + r.rows;
+                for j in 1..DSP_B { o.tok[j] = r.sess * 1000 + base + j as i32; o.lp[j] = -0.05; }
+                Ok(o)
+            }
+            fn has_dsp_start(&self) -> bool { true }
+            fn dsp_start(&self, _: i32) -> Res<i32> { Ok(0) }
+            fn has_dsp_batch(&self) -> bool { true }
+            fn dsp_batch(&self, r: &DspBatchReq) -> Res<DspBatchDrafts> {
+                let mut o = DspBatchDrafts::default();
+                for i in 0..r.count as usize {
+                    let base = r.pos0[i] + r.rows[i];
+                    let q = r.sess[i];
+                    for j in 1..r.bs as usize { o.tok[i][j] = q * 1000 + base + j as i32; o.lp[i][j] = -0.05; }
+                }
+                Ok(o)
+            }
+        }
+        let mut b = Batch::new(2, 32, 8, false, false, Cost::default(), TrEng);
+        b.set_waterfill(true, 0.0).unwrap();
+        let cfg = CDspCfg { on: true, kv: 15, adaptive: true, start_cand: CAND_DSP, direct_lp: 1.75, conc_max: 8, ..CDspCfg::default() };
+        b.dspine(&cfg);
+        let pr = [1, 2, 3, 4];
+        let mut s0 = session(&pr, 60); s0.dflash = true;
+        b.admit(&[0], &[s0]).unwrap();
+        // Solo round
+        b.round(&[0]).unwrap();
+        assert!(b.st[0].dfl);
+        // Add 2 more short sessions -> C=3 (bs=10)
+        let mut s1 = session(&pr, 8); s1.dflash = true;
+        let mut s2 = session(&pr, 8); s2.dflash = true;
+        b.admit(&[1], &[s1]).unwrap();
+        b.admit(&[2], &[s2]).unwrap();
+        b.round(&[0, 1, 2]).unwrap();
+        assert!(b.st[0].dfl);
+        // Finish s1 & s2, transition back to solo C=1 without touching stale positions >= bs
+        for _ in 0..10 {
+            if !b.round(&[0, 1, 2]).unwrap() { break; }
+        }
+        assert!(b.finished(0) && b.finished(1) && b.finished(2));
+        // Verify exact lossless output of slot 0
+        for (idx, &t) in b.st[0].tokens[pr.len()..].iter().enumerate() {
+            assert_eq!(t, (pr.len() + idx) as i32, "slot 0 token mismatch at {idx}");
+        }
+    }
+
+    #[test]
+    fn dspine_r2v26_fc_dec_prior_override() {
+        struct DummyEng;
+        impl Engine for DummyEng {
+            fn run(&self, _: &StepBuf, out: &mut [i32]) -> Res<()> { out.fill(0); Ok(()) }
+            fn has_round(&self) -> bool { false }
+            fn round(&self, _: i32, _: i64, _: i32, _: i32, _: i32) -> Res<()> { Ok(()) }
+            fn has_prompt(&self) -> bool { false }
+            fn prompt(&self, _: i32, _: i32, _: i32) -> Res<()> { Ok(()) }
+            fn has_emit(&self) -> bool { false }
+            fn emit(&self, _: i32, _: &[i32], _: i32) -> Res<bool> { Ok(false) }
+            fn has_lp(&self) -> bool { false }
+            fn lp(&self, _: i32) -> Res<f32> { Ok(0.0) }
+            fn has_dfl(&self) -> bool { false }
+            fn dfl(&self, _: &DflReq) -> Res<DflDrafts> { Ok(DflDrafts::default()) }
+            fn has_dfl_start(&self) -> bool { false }
+            fn dfl_start(&self, _: i32) -> Res<i32> { Ok(0) }
+            fn has_dsp(&self) -> bool { true }
+            fn dsp(&self, _: &DflReq) -> Res<DspDrafts> { Ok(DspDrafts::default()) }
+            fn has_dsp_start(&self) -> bool { true }
+            fn dsp_start(&self, _: i32) -> Res<i32> { Ok(0) }
+        }
+        let mut b = Batch::new(1, 32, 4, true, false, Cost::default(), DummyEng);
+        let cfg = CDspCfg { on: true, kv: 15, adaptive: true, direct_lp: 1.55, fast_cal: 1.0, fc_dec: 0.50, fc_prior: 0.50, ..CDspCfg::default() };
+        b.dspine(&cfg);
+        assert!((b.dsp_fc_dec - 0.50).abs() < 1e-9);
+        assert!((b.dsp_fc_prior - 0.50).abs() < 1e-9);
+        let mut b_det = Batch::new(1, 32, 4, true, false, Cost::default(), DummyEng);
+        let cfg_det = CDspCfg { det_debug: true, ..cfg };
+        b_det.dspine(&cfg_det);
+        assert_eq!(b_det.dsp_fc_dec, 0.0);
+        assert_eq!(b_det.dsp_fc_prior, 0.0);
+    }
+
+    #[test]
+    fn dspine_r2v27_conc_no_mtp_draft_hole_on_any_transition() {
+        // Mirrors PrefixReuse::written(draft_end, first, count): asserts first <= draft_end on EVERY DRAFT step
+        // across solo(lazy_mtp=1) -> conc C=2 (20 rounds, low acc) -> conc C=4 -> demote (C=5 > conc_max=4) -> solo C=1.
+        struct ReuseAuditEng {
+            draft_end: std::cell::RefCell<[i32; 8]>,
+            dsp_ok: std::cell::Cell<i32>,
+        }
+        impl Engine for ReuseAuditEng {
+            fn run(&self, s: &StepBuf, out: &mut [i32]) -> Res<()> {
+                let mut de = self.draft_end.borrow_mut();
+                for i in 0..s.sess.len() {
+                    let q = s.sess[i] as usize;
+                    let r0 = s.row0[i] as usize;
+                    let n = s.rows[i];
+                    let first = s.r[r0].pos;
+                    if s.kind == DRAFT {
+                        assert!(
+                            first >= 0 && first <= de[q] && n > 0,
+                            "PrefixReuse::written hole on slot {q}: first={first} > draft_end={} (n={n})",
+                            de[q]
+                        );
+                        de[q] = de[q].max(first + n);
+                    }
+                    for j in 0..n as usize {
+                        out[r0 + j] = s.r[r0 + j].pos + 1;
+                    }
+                }
+                Ok(())
+            }
+            fn has_round(&self) -> bool { false }
+            fn round(&self, _: i32, _: i64, _: i32, _: i32, _: i32) -> Res<()> { Ok(()) }
+            fn has_prompt(&self) -> bool { false }
+            fn prompt(&self, _: i32, _: i32, _: i32) -> Res<()> { Ok(()) }
+            fn has_emit(&self) -> bool { false }
+            fn emit(&self, _: i32, _: &[i32], _: i32) -> Res<bool> { Ok(false) }
+            fn has_lp(&self) -> bool { true }
+            fn lp(&self, _: i32) -> Res<f32> { Ok(-0.05) }
+            fn has_dfl(&self) -> bool { false }
+            fn dfl(&self, _: &DflReq) -> Res<DflDrafts> { Ok(DflDrafts::default()) }
+            fn has_dfl_start(&self) -> bool { false }
+            fn dfl_start(&self, _: i32) -> Res<i32> { Ok(0) }
+            fn has_dsp(&self) -> bool { true }
+            fn dsp(&self, r: &DflReq) -> Res<DspDrafts> {
+                let mut o = DspDrafts::default();
+                let base = r.pos0 + r.rows;
+                let ok = self.dsp_ok.get();
+                for j in 1..DSP_B {
+                    o.tok[j] = if j as i32 <= ok { base + j as i32 } else { -777 };
+                    o.lp[j] = -0.05;
+                }
+                Ok(o)
+            }
+            fn has_dsp_start(&self) -> bool { true }
+            fn dsp_start(&self, _: i32) -> Res<i32> { Ok(0) }
+            fn has_dsp_batch(&self) -> bool { true }
+            fn dsp_batch(&self, r: &DspBatchReq) -> Res<DspBatchDrafts> {
+                let mut o = DspBatchDrafts::default();
+                let ok = self.dsp_ok.get();
+                for i in 0..r.count as usize {
+                    let base = r.pos0[i] + r.rows[i];
+                    for j in 1..(r.bs as usize).min(DSP_B) {
+                        o.tok[i][j] = if j as i32 <= ok { base + j as i32 } else { -777 };
+                        o.lp[i][j] = -0.05;
+                    }
+                }
+                Ok(o)
+            }
+        }
+        let eng = ReuseAuditEng { draft_end: std::cell::RefCell::new([0; 8]), dsp_ok: std::cell::Cell::new(1) };
+        let mut b = Batch::new(2, 32, 8, true, false, Cost::default(), eng);
+        b.waterfill = true;
+        let cfg = CDspCfg {
+            on: true, kv: 15, adaptive: true, draft_round: 5.3, start_cand: CAND_DSP,
+            lazy_dfl: true, lazy_mtp: true, direct_lp: 1.75, conc_max: 4, ..CDspCfg::default()
+        };
+        b.dspine(&cfg);
+        let pr: Vec<i32> = (0..16).collect();
+        // Simulate retained prefix reuse hit: draft_end initialized to pr.len() - 1
+        b.e.draft_end.borrow_mut()[0] = pr.len() as i32 - 1;
+        let mut s0 = session(&pr, 120); s0.first = pr.len() as i32 - 1; s0.dflash = true;
+        b.admit(&[0], &[s0]).unwrap();
+        // 2 solo rounds with lazy_mtp=1 (creates solo mtp_defer_from)
+        b.round(&[0]).unwrap();
+        b.round(&[0]).unwrap();
+        assert!(b.dsp_slots[0].mtp_defer_from >= 0);
+        // Admit slot 1 -> enter conc_dsp C=2 for 20 low-acc rounds (previously crashed at round 12 via dsp_conc_mtp!)
+        b.e.draft_end.borrow_mut()[1] = pr.len() as i32 - 1;
+        let mut s1 = session(&pr, 40); s1.first = pr.len() as i32 - 1; s1.dflash = true;
+        b.admit(&[1], &[s1]).unwrap();
+        for _ in 0..20 {
+            b.round(&[0, 1]).unwrap();
+        }
+        assert!(b.dsp_slots[0].mtp_hole && b.dsp_slots[1].mtp_hole);
+        // Admit slots 2, 3, 4 -> C=5 > conc_max=4 triggers demote()! Must NOT crash with PrefixReuse hole!
+        for q in 2..=4i32 {
+            b.e.draft_end.borrow_mut()[q as usize] = pr.len() as i32 - 1;
+            let mut sq = session(&pr, 8); sq.first = pr.len() as i32 - 1; sq.dflash = true;
+            b.admit(&[q], &[sq]).unwrap();
+        }
+        for _ in 0..15 {
+            if !b.round(&[0, 1, 2, 3, 4]).unwrap() { break; }
+        }
+        // Finish slot 0 back in solo or demoted mode and verify lossless exact tokens
+        for _ in 0..200 {
+            if !b.round(&[0, 1, 2, 3, 4]).unwrap() { break; }
+        }
+        assert!(b.finished(0));
+        for (idx, &t) in b.st[0].tokens[pr.len()..].iter().enumerate() {
+            assert_eq!(t, (pr.len() + idx) as i32, "slot 0 mismatch at {idx}");
+        }
+    }
+
+    #[test]
+    fn dspine_r2v28_conc_mb48_and_calibrated_wide_verify() {
+        let mut sl = DspSpecLen::default();
+        sl.table = [0.0, 30.4, 38.8, 45.8, 52.1, 57.7, 62.9, 67.7, 72.2, 76.5, 80.6, 84.5, 88.2, 91.8, 95.2, 98.6, 101.8];
+        sl.table_long = sl.table;
+        // Default conc_v16=0, conc_slope=0.65 preserves exact r2v27 wide slope
+        assert!((sl.verify_ms_ctx_wide(16, 0) - 101.8).abs() < 1e-6);
+        let exp_32 = 101.8 + ((101.8 - 72.2) / 8.0 * 0.65) * 16.0;
+        assert!((sl.verify_ms_ctx_wide(32, 0) - exp_32).abs() < 1e-6);
+        // Calibrated conc_v16=86.0, conc_slope=0.40 leaves solo verify_ms_ctx untouched while flattening concurrent M=9..48
+        sl.conc_v16 = 86.0;
+        sl.conc_slope = 0.40;
+        assert!((sl.verify_ms_ctx(16, 0) - 101.8).abs() < 1e-6); // solo untouched!
+        assert!((sl.verify_ms_ctx_wide(16, 0) - 86.0).abs() < 1e-6);
+        assert!(sl.verify_ms_ctx_wide(48, 0) < sl.verify_ms_ctx_wide(16, 0) + 28.0);
+
+        // Verify bs = (48 / S).min(16) across S=2..8 fits MB=48, KB_MAX=45, N_PREDS_B=675
+        struct RecEng(std::cell::RefCell<Vec<(i32, i32)>>);
+        impl Engine for RecEng {
+            fn run(&self, s: &StepBuf, out: &mut [i32]) -> Res<()> {
+                for i in 0..s.r.len() { out[i] = 100 + s.r[i].pos + 1; }
+                Ok(())
+            }
+            fn has_round(&self) -> bool { false }
+            fn round(&self, _: i32, _: i64, _: i32, _: i32, _: i32) -> Res<()> { Ok(()) }
+            fn has_prompt(&self) -> bool { false }
+            fn prompt(&self, _: i32, _: i32, _: i32) -> Res<()> { Ok(()) }
+            fn has_emit(&self) -> bool { false }
+            fn emit(&self, _: i32, _: &[i32], _: i32) -> Res<bool> { Ok(false) }
+            fn has_lp(&self) -> bool { true }
+            fn lp(&self, _: i32) -> Res<f32> { Ok(-0.05) }
+            fn has_dfl(&self) -> bool { false }
+            fn dfl(&self, _: &DflReq) -> Res<DflDrafts> { Ok(DflDrafts::default()) }
+            fn has_dfl_start(&self) -> bool { false }
+            fn dfl_start(&self, _: i32) -> Res<i32> { Ok(0) }
+            fn has_dsp(&self) -> bool { true }
+            fn dsp(&self, r: &DflReq) -> Res<DspDrafts> {
+                let mut o = DspDrafts::default();
+                for j in 1..DSP_B { o.tok[j] = 100 + r.pos0 + r.rows + j as i32; o.lp[j] = -0.05; }
+                Ok(o)
+            }
+            fn has_dsp_start(&self) -> bool { true }
+            fn dsp_start(&self, _: i32) -> Res<i32> { Ok(0) }
+            fn has_dsp_batch(&self) -> bool { true }
+            fn dsp_batch(&self, r: &DspBatchReq) -> Res<DspBatchDrafts> {
+                self.0.borrow_mut().push((r.count, r.bs));
+                let mut o = DspBatchDrafts::default();
+                for si in 0..r.count as usize {
+                    for j in 1..r.bs as usize {
+                        o.tok[si][j] = 100 + r.pos0[si] + r.rows[si] + j as i32;
+                        o.lp[si][j] = -0.05;
+                    }
+                }
+                Ok(o)
+            }
+        }
+        for s_n in [2, 3, 4, 6, 8] {
+            let eng = RecEng(std::cell::RefCell::new(Vec::new()));
+            let mut b = Batch::new(2, 48, 8, false, false, Cost::default(), eng);
+            b.waterfill = true;
+            let cfg = CDspCfg {
+                on: true, kv: 15, adaptive: true, draft_round: 5.3, start_cand: CAND_DSP,
+                direct_lp: 1.75, conc_max: 8, conc_mb: 48, conc_slope: 0.45, conc_v16: 86.0, conc_dms: 7.5, conc_m48_min_s: 0,
+                ..CDspCfg::default()
+            };
+            b.dspine(&cfg);
+            let pr = [1, 2, 3, 4];
+            let qs: Vec<i32> = (0..s_n).collect();
+            for &q in &qs {
+                let mut s = session(&pr, 40); s.dflash = true;
+                b.admit(&[q], &[s]).unwrap();
+            }
+            for _ in 0..4 { b.round(&qs).unwrap(); }
+            let calls = b.e.0.borrow();
+            assert!(!calls.is_empty());
+            let exp_bs = (48 / s_n).min(16);
+            for &(cnt, bs) in calls.iter() {
+                assert_eq!(cnt, s_n);
+                assert_eq!(bs, exp_bs);
+                assert!(cnt * bs <= 48);
+                assert!(cnt * (bs - 1) <= 45);
+                assert!(cnt * (1 + (bs - 2) * 16) <= 675);
+            }
+        }
+
+        // Verify r2v29 dual-tier conc_m48_min_s=5 keeps S=2..4 in fast B32 (S*bs <= 32, nd<=30, np<=450) and unlocks B48 for S=5..8
+        for s_n in [2, 3, 4, 5, 6, 8] {
+            let eng = RecEng(std::cell::RefCell::new(Vec::new()));
+            let mut b = Batch::new(2, 48, 8, false, false, Cost::default(), eng);
+            b.waterfill = true;
+            let cfg = CDspCfg {
+                on: true, kv: 15, adaptive: true, draft_round: 5.3, start_cand: CAND_DSP,
+                direct_lp: 1.75, conc_max: 8, conc_mb: 48, conc_m48_min_s: 5,
+                ..CDspCfg::default()
+            };
+            b.dspine(&cfg);
+            let pr = [1, 2, 3, 4];
+            let qs: Vec<i32> = (0..s_n).collect();
+            for &q in &qs {
+                let mut s = session(&pr, 40); s.dflash = true;
+                b.admit(&[q], &[s]).unwrap();
+            }
+            for _ in 0..4 { b.round(&qs).unwrap(); }
+            let calls = b.e.0.borrow();
+            assert!(!calls.is_empty(), "expected dsp_batch calls for S={s_n}");
+            let eff_mb = if s_n < 5 { 32 } else { 48 };
+            let exp_bs = (eff_mb / s_n).min(16);
+            let exp_kb = (eff_mb / 16) * 15;
+            let exp_npb = (eff_mb / 16) * 225;
+            for &(cnt, bs) in calls.iter() {
+                assert_eq!(cnt, s_n);
+                assert_eq!(bs, exp_bs);
+                assert!(cnt * bs <= eff_mb);
+                assert!(cnt * (bs - 1) <= exp_kb);
+                assert!(cnt * (1 + (bs - 2) * 16) <= exp_npb);
+            }
+        }
+    }
+
+    #[test]
+    fn dspine_r2v27_lazy_mtp_handoff_no_round1_phantom_hijack() {
+        // Verify that with lazy_mtp=1 + mtp_handoff=1.80, round 1 d1_ok=1 does NOT pollute sel.m.rounds=1
+        // and falsely hijack a healthy >= 2.5 tok/rd DSpine session into MTP during a brief dip.
+        struct DipEng { round_no: std::cell::Cell<i32> }
+        impl Engine for DipEng {
+            fn run(&self, s: &StepBuf, out: &mut [i32]) -> Res<()> {
+                for (o, r) in out.iter_mut().zip(&s.r) { *o = r.pos + 1; }
+                Ok(())
+            }
+            fn has_round(&self) -> bool { false }
+            fn round(&self, _: i32, _: i64, _: i32, _: i32, _: i32) -> Res<()> { Ok(()) }
+            fn has_prompt(&self) -> bool { false }
+            fn prompt(&self, _: i32, _: i32, _: i32) -> Res<()> { Ok(()) }
+            fn has_emit(&self) -> bool { false }
+            fn emit(&self, _: i32, _: &[i32], _: i32) -> Res<bool> { Ok(false) }
+            fn has_lp(&self) -> bool { true }
+            fn lp(&self, _: i32) -> Res<f32> { Ok(-0.02) }
+            fn has_dfl(&self) -> bool { false }
+            fn dfl(&self, _: &DflReq) -> Res<DflDrafts> { Ok(DflDrafts::default()) }
+            fn has_dfl_start(&self) -> bool { false }
+            fn dfl_start(&self, _: i32) -> Res<i32> { Ok(0) }
+            fn has_dsp(&self) -> bool { true }
+            fn dsp(&self, r: &DflReq) -> Res<DspDrafts> {
+                let mut o = DspDrafts::default();
+                let rn = self.round_no.get();
+                self.round_no.set(rn + 1);
+                // Healthy 4 tok/rd, except a brief 8-round dip (rounds 10..17) with 0 accepted drafts
+                let ok = if (10..18).contains(&rn) { 0 } else { 3 };
+                let base = r.pos0 + r.rows;
+                for j in 1..DSP_B {
+                    o.tok[j] = if j <= ok { base + j as i32 } else { -999 };
+                    o.lp[j] = -0.05;
+                }
+                Ok(o)
+            }
+            fn has_dsp_start(&self) -> bool { true }
+            fn dsp_start(&self, _: i32) -> Res<i32> { Ok(0) }
+        }
+        let mut b = Batch::new(1, 32, 2, true, false, Cost::default(), DipEng { round_no: std::cell::Cell::new(0) });
+        let mut ds = DSel::default();
+        ds.on = true; ds.dwell = 8; ds.margin = 0.10; ds.probe = 24; ds.model = 1;
+        ds.tab = DSelTable { v: [0.0, 30.4, 38.8, 45.8, 52.1, 57.7, 62.9, 67.7, 72.2], d: 6.3, m: 3.5, e: 1.3, p: 5.5, r: 0.92, ..DSelTable::default() };
+        b.dsel(ds);
+        let cfg = CDspCfg {
+            on: true, kv: 15, adaptive: true, draft_round: 5.3, age_r: 0.92,
+            start_cand: CAND_DSP, lazy_dfl: true, lazy_mtp: true, mtp_handoff: 1.80, dsel_ctx: true,
+            ..CDspCfg::default()
+        };
+        b.dspine(&cfg);
+        let pr: Vec<i32> = (0..20).collect();
+        let mut ss = session(&pr, 200); ss.dflash = true;
+        b.admit(&[0], &[ss]).unwrap();
+        for _ in 0..35 {
+            if !b.round(&[0]).unwrap() { break; }
+        }
+        assert_eq!(b.sel.m.rounds, 0, "lazy_mtp round-1 must not pollute sel.m.rounds");
+        assert_eq!(b.dsp_stats(0).cand, CAND_DSP, "healthy DSpine must not be falsely hijacked by round-1 phantom MTP rate");
+        assert_eq!(b.stats[0].switches, 0, "expected 0 switches on healthy DSpine prompt");
     }
 }

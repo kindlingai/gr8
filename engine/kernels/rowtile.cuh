@@ -209,7 +209,7 @@ __device__ __forceinline__ void rt_build_bfrag(u32* smem, const __half* src, int
 // y row m; the caller offsets y, mask and tok_scale to the first token of a pass.
 template <class C, class Grp = RtGroup<C>, int NT = 1>
 __device__ __forceinline__ void rt_gemv_body(const uint8_t* stream, const u32* bfrag, int NG2, int ot0, int ot_end,
-                                             const float* tok_scale /* [8 NT] */, float alpha, u32 mask,
+                                             const float* tok_scale /* [8 NT] */, float alpha, uint64_t mask,
                                              __half* y, int ystride, int bf16 = 0)
 {
     constexpr int PFB = 4 / C::G;
@@ -254,7 +254,7 @@ __device__ __forceinline__ void rt_gemv_body(const uint8_t* stream, const u32* b
                     for (int t = 0; t < NT; ++t)
                     {
                         const int m0 = 8 * t + 2 * c;
-                        const bool w0 = (mask >> m0) & 1, w1 = (mask >> (m0 + 1)) & 1;
+                        const bool w0 = (mask >> m0) & 1ull, w1 = (mask >> (m0 + 1)) & 1ull;
                         const float s0 = alpha * (tok_scale ? tok_scale[m0] : 1.f), s1 = alpha * (tok_scale ? tok_scale[m0 + 1] : 1.f);
                         if (w0)
                         {

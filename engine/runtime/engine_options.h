@@ -40,7 +40,10 @@ struct EngineOptions
     std::string qp_man, qp_file;        // --qp-manifest/--qp-pack: this rank's pair weights, GR8_PF_OWN=4
     std::string dfl_man, dfl_file;      // --dflash-manifest/--dflash-pack: the DFlash2 drafter (engine/loader-rs/src/dflash2.rs)
     int dfl_sel = -1;                   // --dflash-sel: 1 = selector walk, 0 = argmax, -1 = the pack decides
-    int dfl_k = g6mod::INFO.dfl_drafts; // --dflash-k: drafts a round verifies (1..7; the drafter always drafts 7)
+    int dfl_k = g6mod::INFO.dfl_drafts;
+    std::string dsp_man, dsp_file;
+    int dsp_k = 15, dsp_start = 0;
+    bool dsp = false;
 #if G6_MODEL_FLASH
     bool spec_reset_per_request = false; // offline evaluation: no adaptive history from earlier requests
     bool spec_fixed = false;            // --spec-fixed: Flash --mtp K verifies all K drafts every round
@@ -156,6 +159,7 @@ inline void fill(const g6opt_options& c, EngineOptions& o)
     v.layout = co.v2_layout;
     o.qp_man = str(c.qp_man); o.qp_file = str(c.qp_file); o.dfl_man = str(c.dfl_man); o.dfl_file = str(c.dfl_file);
     o.dfl_sel = c.dfl_sel; o.dfl_k = c.dfl_k;
+    o.dsp_man = str(c.dsp_man); o.dsp_file = str(c.dsp_file); o.dsp_k = c.dsp_k; o.dsp_start = c.dsp_start; o.dsp = c.dsp;
 #if G6_MODEL_FLASH
     o.spec_reset_per_request = c.spec_reset_per_request; o.spec_fixed = c.spec_fixed;
 #endif
@@ -316,6 +320,7 @@ inline std::string describe(const EngineOptions& o)
     str("co.rs", co.rs ? std::to_string(*co.rs) : "-");
     str("qp_man", o.qp_man); str("qp_file", o.qp_file); str("dfl_man", o.dfl_man); str("dfl_file", o.dfl_file);
     i("dfl_sel", o.dfl_sel); i("dfl_k", o.dfl_k);
+    if (o.dsp) { str("dsp_man", o.dsp_man); str("dsp_file", o.dsp_file); i("dsp_k", o.dsp_k); i("dsp_start", o.dsp_start); i("dsp", o.dsp); }
 #if G6_MODEL_FLASH
     i("spec_reset_per_request", o.spec_reset_per_request); i("spec_fixed", o.spec_fixed);
 #endif

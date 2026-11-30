@@ -125,6 +125,11 @@ pub struct Options {
     pub dfl_file: *const c_char,
     pub dfl_sel: i32,
     pub dfl_k: i32,
+    pub dsp_man: *const c_char,
+    pub dsp_file: *const c_char,
+    pub dsp_k: i32,
+    pub dsp_start: i32,
+    pub dsp: bool,
     pub spec_reset_per_request: bool,
     pub spec_fixed: bool,
     pub plan: CPlan,
@@ -470,6 +475,11 @@ pub struct Opts {
     pub dfl_file: Str,
     pub dfl_sel: i32,
     pub dfl_k: i32,
+    pub dsp_man: Str,
+    pub dsp_file: Str,
+    pub dsp_k: i32,
+    pub dsp_start: i32,
+    pub dsp: bool,
     pub spec_reset_per_request: bool,
     pub spec_fixed: bool,
     pub plan: Plan,
@@ -738,6 +748,8 @@ pub fn parse(m: &ModuleInfo, api: &KnobApi, host: &Host, argv: &[Str]) -> Result
         proxy_cpu: -1,
         dfl_sel: -1,
         dfl_k: dfl_drafts,
+        dsp_k: 15,
+        dsp_start: 0,
         hash: true,
         kv_system_after: 2,
         s2sess: if flash { 1 } else { 8 },
@@ -819,6 +831,10 @@ pub fn parse(m: &ModuleInfo, api: &KnobApi, host: &Host, argv: &[Str]) -> Result
             b"--dflash-pack" => o.dfl_file = next()?,
             b"--dflash-sel" => o.dfl_sel = c_atoi(&next()?),
             b"--dflash-k" => o.dfl_k = c_atoi(&next()?),
+            b"--dspine-manifest" => o.dsp_man = next()?,
+            b"--dspine-pack" => o.dsp_file = next()?,
+            b"--dspine-k" => o.dsp_k = c_atoi(&next()?),
+            b"--dspine-start" => o.dsp_start = c_atoi(&next()?),
             b"--spec-fixed" if flash => o.spec_fixed = true,
             b"--spec-reset-per-request" if flash => o.spec_reset_per_request = true,
             b"--image" => o.image = true,
@@ -948,8 +964,13 @@ pub fn parse(m: &ModuleInfo, api: &KnobApi, host: &Host, argv: &[Str]) -> Result
     }
     let s2mode = !o.s2dir.is_empty();
     let dfl = !o.dfl_man.is_empty();
+    let dsp = !o.dsp_man.is_empty();
     o.s2mode = s2mode;
     o.dfl = dfl;
+    o.dsp = dsp;
+    if dsp && (o.dsp_file.is_empty() || o.dsp_k < 1 || o.dsp_k > 15 || !(0..=3).contains(&o.dsp_start)) {
+        return Err("--dspine-manifest needs --dspine-pack, --dspine-k 1..15, --dspine-start 0..3".into());
+    }
     if s2mode && (k.text_opt(kid::RESID_DUMP).is_some() || k.text_opt(kid::LOGIT_DUMP).is_some()) {
         return Err("GR8_RESID_DUMP / GR8_LOGIT_DUMP support offline main steps, not --serve".into());
     }
@@ -967,7 +988,7 @@ pub fn parse(m: &ModuleInfo, api: &KnobApi, host: &Host, argv: &[Str]) -> Result
     if plan.rs && mtp == 0 && !dfl {
         return Err("--spec-accept rejection needs --mtp or --dflash-manifest".into());
     }
-    o.k = if dfl { dfl_drafts } else { mtp };
+    o.k = if dsp { o.dsp_k.max(if dfl { dfl_drafts } else { 0 }) } else if dfl { dfl_drafts } else { mtp };
     let kk = o.k;
     let levels_s = co.levels_s.clone();
     if flash {
@@ -1390,6 +1411,24 @@ pub fn parse(m: &ModuleInfo, api: &KnobApi, host: &Host, argv: &[Str]) -> Result
     if dfl {
         add(&mut row_counts, dfl_k + 1);
     }
+    if dsp {
+        for r in 2..=o.dsp_k + 1 {
+            add(&mut row_counts, r);
+        }
+        if s2mode && !flash && !ds41 && !k.flag(kid::DSP_DET_DEBUG) && k.int(kid::S2_DSP_CONC) >= 2 {
+            // Batched concurrent DSpine waterfills up to conc_lim (default MX: 32 or 48) verify rows across S=2..conc_max sessions.
+            let cmax = k.int(kid::S2_DSP_CONC_MAX_ROWS) as i32;
+            let conc_lim = if cmax > 0 { cmax.min(mx) } else { mx };
+            for r in 1..=conc_lim {
+                add(&mut row_counts, r);
+            }
+        }
+        if mtp != 0 {
+            for r in 1..=o.dsp_k + 1 {
+                add(&mut draft_rows, r);
+            }
+        }
+    }
     // a DFlash2 round's MTP first form runs on the accepted prefix + 1 rows (1 .. dfl_k + 1)
     if dfl && mtp != 0 {
         for r in 1..=dfl_k + 1 {
@@ -1594,6 +1633,11 @@ fn view(o: &Opts, st: &mut Store) -> Options {
         dfl_file: st.s(&o.dfl_file),
         dfl_sel: o.dfl_sel,
         dfl_k: o.dfl_k,
+        dsp_man: st.s(&o.dsp_man),
+        dsp_file: st.s(&o.dsp_file),
+        dsp_k: o.dsp_k,
+        dsp_start: o.dsp_start,
+        dsp: o.dsp,
         spec_reset_per_request: o.spec_reset_per_request,
         spec_fixed: o.spec_fixed,
         plan: st.plan(&o.plan),

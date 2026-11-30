@@ -626,10 +626,10 @@ struct RoutePlan
 constexpr int RW = NEXP / 32;   // k_router_plan warps; each lane holds RW experts in the top-k
 static_assert(NEXP % 32 == 0 && RW <= 32, "k_router_plan: one thread per expert, one taken bit per lane expert");
 template <int K = TOPK> __global__ void __launch_bounds__(NEXP) k_router_plan(const float* logits, const float* bias, int M, RoutePlan* P,
-                                                                                   unsigned keep = 0u, const unsigned* keep_dev = nullptr)
+                                                                                   unsigned long long keep = 0ull, const unsigned long long* keep_dev = nullptr)
 {
     static_assert(K >= 1 && K <= TOPK, "k_router_plan: K outside 1..TOPK");
-    __shared__ unsigned emask[NEXP];              // bit m = token m selected the expert
+    __shared__ unsigned long long emask[NEXP];    // bit m = token m selected the expert (supports G6_MX up to 64)
     __shared__ int sel_e[MMAX][TOPK];
     __shared__ float sel_w[MMAX][TOPK];
     __shared__ int slot_of[NEXP];                 // first slot of the expert
@@ -637,8 +637,8 @@ template <int K = TOPK> __global__ void __launch_bounds__(NEXP) k_router_plan(co
     __shared__ float s_m[8][NEXP], k_m[8][NEXP];
     const int t = threadIdx.x, w = t >> 5, l = t & 31;
     const bool dense = M > 8;
-    const unsigned on = keep_dev ? *keep_dev : keep ? keep : 0xffffffffu;
-    if (M > 1) emask[t] = 0u;
+    const unsigned long long on = keep_dev ? *keep_dev : keep ? keep : ~0ull;
+    if (M > 1) emask[t] = 0ull;
     if (!dense)
     {
         const float bt = bias[t];
@@ -669,7 +669,7 @@ template <int K = TOPK> __global__ void __launch_bounds__(NEXP) k_router_plan(co
     for (int m = w; m < M; m += RW)
     {
         float s[RW], key[RW];
-        if (!(on >> m & 1u))                      // the whole warp (m depends on w only): no route for token m
+        if (!(on >> m & 1ull))                    // the whole warp (m depends on w only): no route for token m
         {
             if (M == 1)
             {
@@ -776,7 +776,7 @@ template <int K = TOPK> __global__ void __launch_bounds__(NEXP) k_router_plan(co
             }
             else
             {
-                atomicOr(&emask[sel_e[m][l]], 1u << m);
+                atomicOr(&emask[sel_e[m][l]], 1ull << m);
             }
         }
         __syncwarp();
@@ -784,18 +784,18 @@ template <int K = TOPK> __global__ void __launch_bounds__(NEXP) k_router_plan(co
     if (M == 1) return;
     __syncthreads();
     // thread t = expert t: cnt tokens -> ceil(cnt / 8) slots (one when M <= 8); first slot = exclusive prefix over experts
-    const unsigned em = emask[t];
+    const unsigned long long em = emask[t];
     int nsl, exc;
     if (!dense)
     {
-        nsl = em != 0u;
+        nsl = em != 0ull;
         const unsigned wm = __ballot_sync(0xffffffffu, nsl);
         exc = __popc(wm & ((1u << l) - 1u));
         if (l == 0) wcount[w] = __popc(wm);
     }
     else
     {
-        const int cnt = __popc(em);
+        const int cnt = __popcll(em);
         nsl = (cnt + 7) >> 3;
         int scan = nsl;
         #pragma unroll
@@ -822,7 +822,7 @@ template <int K = TOPK> __global__ void __launch_bounds__(NEXP) k_router_plan(co
         }
         else
         {
-            const int cnt = __popc(em);
+            const int cnt = __popcll(em);
             for (int j = 0; j < nsl; ++j)
             {
                 P->slot_expert[slot0 + j] = t;
@@ -843,7 +843,7 @@ template <int K = TOPK> __global__ void __launch_bounds__(NEXP) k_router_plan(co
         const int m = i >> 3, k = i & 7;
         if constexpr (CUT)
             if (k >= K) continue;          // dropped route (GR8_MOE_TOPK): tok_* stay -1 from the init above
-        if (!(on >> m & 1u))                      // GR8_MTP_LASTROW: token outside the mask takes no route
+        if (!(on >> m & 1ull))                    // GR8_MTP_LASTROW: token outside the mask takes no route
         {
             P->tok_slot[m][k] = -1;
             P->tok_col[m][k] = 0;
@@ -852,7 +852,7 @@ template <int K = TOPK> __global__ void __launch_bounds__(NEXP) k_router_plan(co
             continue;
         }
         const int e = sel_e[m][k];
-        const int r = __popc(emask[e] & ((1u << m) - 1u));      // rank of token m among the expert's tokens
+        const int r = __popcll(emask[e] & ((1ull << m) - 1ull)); // rank of token m among the expert's tokens
         const int s2 = slot_of[e] + (dense ? r >> 3 : 0), col = dense ? (r & 7) : m;
         P->tok_slot[m][k] = s2;
         P->tok_col[m][k] = col;

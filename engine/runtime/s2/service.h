@@ -121,6 +121,11 @@ struct NativeHooks {
     s2::KStop kstop;                  // solo MTP rounds' draft count (GR8_MTP_KSTOP, GR8_MTP_LPLOG)
     s2::DflReuse dfl_reuse;           // GR8_DFL_REUSE
     s2::NgramSrc ngram;               // GR8_NGRAM: the n-gram table as a draft source (S5, #56)
+    s2::DspCfg dsp_cfg{};             // DSpine B=16 drafter (alone or tandem with DFlash2 + MTP)
+    std::function<bool(int)> dsp_ok;
+    std::function<int(int)> dsp_start;
+    std::function<s2::DspDrafts(const s2::DflReq&, const Sampling&)> dsp;
+    std::function<s2::DspBatchDrafts(const s2::DspBatchReq&, const Sampling*)> dsp_batch;
 };
 // what status.s2 shows of the pool (Service::write_status)
 struct PoolStatus {
@@ -469,11 +474,24 @@ public:
             h.settle = [&] { compute_check(g6svc_compute_settle(cmp_.get())); };
         if (pol_.o.grow)
             h.grown = [&](const Slot& s, const Run& r) { mod_.grown(s.key.slot, r); sessions_.grow(s.key.slot, r); };
-        h.terminal = [&](Key k,const s2::Stats& st) {
+        const bool dsp_on = native_.dsp_cfg.on && bool(native_.dsp);
+        h.terminal = [&, dsp_on](Key k,const s2::Stats& st) {
             const g6s2_stats x{st.rounds, st.tokens, st.drafted, st.mtp_rounds, st.switches, st.inserted, st.ngram_rounds,
                                st.ngram_drafted, st.ngram_acc, st.dfl_rounds, st.dfl_from, st.dfl_lo, st.dfl_warm, st.promoted,
                                nullptr, 0};
             g6svc_compute_terminal(cmp_.get(), k.slot, &x);
+            if (dsp_on && c_.rank == 0 && driver_) {
+                const s2::DspStats ds = driver_->dsp_stats(k.slot);
+                if (ds.pld_rounds > 0)
+                    fprintf(stderr, "# s2 dspine slot %u: %lld/%lld rounds on DSpine (toks=%lld drafted=%lld), %lld DFlash2, %lld MTP, switches=%lld, total_toks=%lld, pld=%lld(%lldtok)\n",
+                            k.slot, (long long)ds.dsp_rounds, (long long)st.rounds, (long long)ds.dsp_tokens, (long long)ds.dsp_drafted,
+                            (long long)st.dfl_rounds, (long long)st.mtp_rounds, (long long)st.switches, (long long)st.tokens,
+                            (long long)ds.pld_rounds, (long long)ds.pld_tokens);
+                else
+                    fprintf(stderr, "# s2 dspine slot %u: %lld/%lld rounds on DSpine (toks=%lld drafted=%lld), %lld DFlash2, %lld MTP, switches=%lld, total_toks=%lld\n",
+                            k.slot, (long long)ds.dsp_rounds, (long long)st.rounds, (long long)ds.dsp_tokens, (long long)ds.dsp_drafted,
+                            (long long)st.dfl_rounds, (long long)st.mtp_rounds, (long long)st.switches, (long long)st.tokens);
+            }
             sessions_.terminal(k,st);
             if (native_.draft_terminal) native_.draft_terminal(k);
         };
@@ -484,17 +502,36 @@ public:
             h.dfl = [&](Key, const s2::DflReq& r) { return dispatch_.dfl(r); };
             if (m.draft_lp) h.draft_lp = [&](int row) { return mod_.draft_lp(row); };
         }
+        if (dsp_on) {
+            require(native_.dsp_ok && native_.dsp_start, "DSpine needs dsp_ok, dsp_start and dsp");
+            if (!m.dfl || native_.dsp_cfg.conc_max >= 2) h.dfl_ok = [&](Key k) { return native_.dsp_ok(int(k.slot)); };
+            h.dsp_start = [&](Key k) { return native_.dsp_start(int(k.slot)); };
+            h.dsp = [&](Key, const s2::DflReq& r) { return native_.dsp(r, sessions_.at(unsigned(r.sess)).sampling); };
+            if (native_.dsp_batch) {
+                h.dsp_batch = [&](const s2::DspBatchReq& r) {
+                    Sampling smps[s2::DSP_BATCH_MAX]{};
+                    for (int i = 0; i < r.count && i < s2::DSP_BATCH_MAX; ++i)
+                        smps[i] = sessions_.at(unsigned(r.sess[i])).sampling;
+                    return native_.dsp_batch(r, smps);
+                };
+            }
+            if (!h.draft_lp && m.draft_lp) h.draft_lp = [&](int row) { return mod_.draft_lp(row); };
+        }
         // MTP only (no drafter): the confidence stops of round_all read the draft log-probabilities too (g6m4 sets kstop)
         const bool kstop_mtp = !m.dfl && (native_.kstop.mode || native_.kstop.b.mode || native_.kstop.log || knob::s2_shared_waterfill());
         if (kstop_mtp && m.draft_lp) h.draft_lp = [&](int row) { return mod_.draft_lp(row); };
         const DriverPool dp{pool().handle(), pol_.o.grow, pol_.o.make_room != nullptr, !reuse(),
                             c_.rank == 0};
         driver_ = std::make_unique<Driver>(c_.scheduler,std::move(h),dp);
-        if (m.dfl) {
-            driver_->dflash(native_.dfl_kv, native_.dfl_spec); driver_->dsel(native_.dsel); driver_->kstop(native_.kstop);
-            if (native_.dfl_verify_cap > 0.0) driver_->dfl_verify_cap(native_.dfl_verify_cap);
+        if (m.dfl || dsp_on) {
+            if (m.dfl) {
+                driver_->dflash(native_.dfl_kv, native_.dfl_spec);
+                if (native_.dfl_verify_cap > 0.0) driver_->dfl_verify_cap(native_.dfl_verify_cap);
+            }
+            driver_->dsel(native_.dsel); driver_->kstop(native_.kstop);
             driver_->dfl_reuse(native_.dfl_reuse);
             driver_->ngram(native_.ngram);
+            if (dsp_on) driver_->dspine(native_.dsp_cfg);
         }
         else if (kstop_mtp) {
             driver_->kstop(native_.kstop);

@@ -154,6 +154,7 @@ int main() {{
     (void)s2sess;
     (void)shared_waterfill;
     const std::vector<int> draft_rows{{1, 2, 3, 4}};
+    const int solo_max_m = MX;
     cudaGraphExec_t exec_d[NBK][2][MX + 1]{{}};
     int next_id = 1;
     auto capture_solo = [&](const std::function<void()>& body, cudaGraphExec_t* out, const char*, int) {{

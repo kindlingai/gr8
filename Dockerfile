@@ -161,9 +161,10 @@ ENV GR8_XGRAMMAR=/opt/xgrammar GR8_XGRAMMAR_LIB=/opt/xgrammar-lib/libxgrammar.a
 FROM engine-src-glm AS engine
 ARG TARGETARCH
 ARG GR8_WIDTHS=
+ARG GLM_MX=
 RUN --mount=type=cache,id=gr8-nvcc-fp8-${TARGETARCH},target=/var/cache/gr8-nvcc \
     touch "$GR8_NVCC_CACHE_DIR/.start" \
- && GR8_WIDTHS="$GR8_WIDTHS" GR8_TESTS=0 scripts/build.sh /out/bin \
+ && GR8_WIDTHS="$GR8_WIDTHS" GLM_MX="$GLM_MX" GR8_TESTS=0 scripts/build.sh /out/bin \
  && find "$GR8_NVCC_CACHE_DIR" -type f ! -newer "$GR8_NVCC_CACHE_DIR/.start" -delete \
  && find /out/bin -mindepth 1 -maxdepth 1 ! -name g6m4 ! -name m4sim -exec rm -rf {} +
 

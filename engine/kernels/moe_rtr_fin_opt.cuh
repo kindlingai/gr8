@@ -171,8 +171,8 @@ __device__ __forceinline__ void rtr_emit_tile(int ot, int t, int M, int lane, fl
 // (16 warps/CTA -> M <= 16 in 1 pass, M <= 32 in 2 passes, 0-ULP identical to stock / union-capped plan).
 __device__ __forceinline__ void rtr_plan_tail_16w(int M, glue::RoutePlan* __restrict__ P,
                                                   RouterScratch* __restrict__ rsc,
-                                                  unsigned keep, const unsigned* keep_dev,
-                                                  int cap, int cap_mode)
+                                                  unsigned long long keep, const unsigned long long* keep_dev,
+                                                  int cap, int cap_mode, const int* s2_ns = nullptr)
 {
     constexpr int WPC = 16;
     constexpr int BD = WPC * 32;
@@ -181,7 +181,7 @@ __device__ __forceinline__ void rtr_plan_tail_16w(int M, glue::RoutePlan* __rest
     constexpr int RW = glue::RW;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
 
-    __shared__ unsigned emask[NEXP];
+    __shared__ unsigned long long emask[NEXP];
     __shared__ int sel_e[glue::MMAX][TOPK];
     __shared__ float sel_w[glue::MMAX][TOPK];
     __shared__ int slot_of[NEXP];
@@ -192,15 +192,16 @@ __device__ __forceinline__ void rtr_plan_tail_16w(int M, glue::RoutePlan* __rest
     __shared__ int s_n_distinct;
 
     const bool dense = M > 8;
-    const unsigned on = keep_dev ? *keep_dev : keep ? keep : 0xffffffffu;
-    const unsigned m_bits = M >= 32 ? 0xffffffffu : ((1u << M) - 1u);
-    const unsigned active_mask = on & m_bits;
-    const bool do_cap = (cap > 0) && (M > 1) && (M * TOPK > cap);
+    const unsigned long long on = keep_dev ? *keep_dev : keep ? keep : ~0ull;
+    const unsigned long long m_bits = M >= 64 ? ~0ull : ((1ull << M) - 1ull);
+    const unsigned long long active_mask = on & m_bits;
+    const bool bypass = s2_ns && __ldcv(s2_ns) == 1 && M > 8;
+    const bool do_cap = !bypass && (cap > 0) && (M > 1) && (M * TOPK > cap);
     if (M > 1)
     {
         for (int i = tid; i < NEXP; i += BD)
         {
-            emask[i] = 0u;
+            emask[i] = 0ull;
             kept_exp[i] = 1;
         }
         __syncthreads();
@@ -208,7 +209,7 @@ __device__ __forceinline__ void rtr_plan_tail_16w(int M, glue::RoutePlan* __rest
 
     for (int m = warp; m < M; m += WPC)
     {
-        if (!(active_mask >> m & 1u))
+        if (!(active_mask >> m & 1ull))
         {
             if (M == 1)
             {
@@ -292,7 +293,7 @@ __device__ __forceinline__ void rtr_plan_tail_16w(int M, glue::RoutePlan* __rest
             }
             else
             {
-                atomicOr(&emask[sel_e[m][lane]], 1u << m);
+                atomicOr(&emask[sel_e[m][lane]], 1ull << m);
             }
         }
         __syncwarp();
@@ -303,10 +304,10 @@ __device__ __forceinline__ void rtr_plan_tail_16w(int M, glue::RoutePlan* __rest
     // Exact moe_union_cap::k_router_plan_capped union cap (all 512t participate in barriers, tid < 256 runs bitonic sort)
     if (do_cap)
     {
-        const unsigned em0 = tid < NEXP ? emask[tid] : 0u;
+        const unsigned long long em0 = tid < NEXP ? emask[tid] : 0ull;
         if (tid < NEXP)
         {
-            const unsigned wm0 = __ballot_sync(0xffffffffu, em0 != 0u);
+            const unsigned wm0 = __ballot_sync(0xffffffffu, em0 != 0ull);
             if (lane == 0) wcount[warp] = __popc(wm0);
         }
         __syncthreads();
@@ -391,12 +392,12 @@ __device__ __forceinline__ void rtr_plan_tail_16w(int M, glue::RoutePlan* __rest
             }
             if (tid < cap && bs_val[tid] > -INFINITY) kept_exp[bs_id[tid]] = 1;
             __syncthreads();
-            if (tid < NEXP && !kept_exp[tid]) emask[tid] = 0u;
+            if (tid < NEXP && !kept_exp[tid]) emask[tid] = 0ull;
             __syncthreads();
 
             for (int m = warp; m < M; m += WPC)
             {
-                if (!(active_mask >> m & 1u)) continue;
+                if (!(active_mask >> m & 1ull)) continue;
                 if (lane == 0)
                 {
                     int n_kept = 0;
@@ -443,18 +444,18 @@ __device__ __forceinline__ void rtr_plan_tail_16w(int M, glue::RoutePlan* __rest
         for (int g = 0; g < 8; ++g)
         {
             const int e = g * 32 + lane;
-            const unsigned em = emask[e];
+            const unsigned long long em = emask[e];
             int nsl, exc, tot;
             if (!dense)
             {
-                nsl = em != 0u;
+                nsl = em != 0ull;
                 const unsigned wm = __ballot_sync(0xffffffffu, nsl);
                 exc = __popc(wm & ((1u << lane) - 1u));
                 tot = __popc(wm);
             }
             else
             {
-                const int cnt = __popc(em);
+                const int cnt = __popcll(em);
                 nsl = (cnt + 7) >> 3;
                 int scan = nsl;
                 #pragma unroll
@@ -478,7 +479,7 @@ __device__ __forceinline__ void rtr_plan_tail_16w(int M, glue::RoutePlan* __rest
                 }
                 else
                 {
-                    const int cnt = __popc(em);
+                    const int cnt = __popcll(em);
                     for (int j = 0; j < nsl; ++j)
                     {
                         P->slot_expert[slot0 + j] = e;
@@ -498,7 +499,7 @@ __device__ __forceinline__ void rtr_plan_tail_16w(int M, glue::RoutePlan* __rest
     for (int i = tid; i < M * TOPK; i += BD)
     {
         const int m = i >> 3, k = i & 7;
-        if (!(active_mask >> m & 1u) || !kept_exp[sel_e[m][k]])
+        if (!(active_mask >> m & 1ull) || !kept_exp[sel_e[m][k]])
         {
             P->tok_slot[m][k] = -1;
             P->tok_col[m][k] = 0;
@@ -507,7 +508,7 @@ __device__ __forceinline__ void rtr_plan_tail_16w(int M, glue::RoutePlan* __rest
             continue;
         }
         const int e = sel_e[m][k];
-        const int rk = __popc(emask[e] & ((1u << m) - 1u));
+        const int rk = __popcll(emask[e] & ((1ull << m) - 1ull));
         const int s2 = slot_of[e] + (dense ? rk >> 3 : 0);
         const int col = dense ? (rk & 7) : m;
         P->tok_slot[m][k] = s2;
@@ -526,8 +527,8 @@ void k_rtr_plan_fused_sk1(const uint8_t* __restrict__ stream, const u32* __restr
                           const float* __restrict__ bias, int M,
                           float* __restrict__ logits, glue::RoutePlan* __restrict__ P,
                           RouterScratch* __restrict__ rsc,
-                          unsigned keep, const unsigned* keep_dev,
-                          int cap, int cap_mode)
+                          unsigned long long keep, const unsigned long long* keep_dev,
+                          int cap, int cap_mode, const int* s2_ns = nullptr)
 {
     constexpr int K = geom::HID, NG2 = K / 16, NGP = NG2 / 16, TS = K * 4;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -569,7 +570,7 @@ void k_rtr_plan_fused_sk1(const uint8_t* __restrict__ stream, const u32* __restr
     if (!s_last) return;
     if (tid == 0) rsc->done_cnt = 0u;
 
-    rtr_plan_tail_16w(M, P, rsc, keep, keep_dev, cap, cap_mode);
+    rtr_plan_tail_16w(M, P, rsc, keep, keep_dev, cap, cap_mode, s2_ns);
 }
 
 // ------------------------------------------------------------------------------------------------ Exact K1 Finalize
@@ -849,7 +850,7 @@ inline int fin_mode(int M)
     else if constexpr (g6nr::NR == 4 && g6nr::EB == 4)
     {
         // M <= 8: stock k1_tr3_fin (k_fin_5w did not win 5/5 at NR=4)
-        if (M >= 9 && M <= 32) return 2;           // k_fin_1w<4> (0-barrier software-pipelined for M=9..32)
+        if (M >= 9 && M <= G6_MX) return 2;        // k_fin_1w<4> (0-barrier software-pipelined for M=9..G6_MX)
     }
     return 0;
 }
@@ -877,8 +878,8 @@ inline cudaError_t setup(State& s)
 
 inline bool launch_router_plan(const State& s, const bind::Gv& rtr, const float* bias, int M,
                                float* logits, glue::RoutePlan* plan,
-                               unsigned keep, const unsigned* keep_dev, cudaStream_t st,
-                               int cap_override = -1, int cap_mode_override = -1)
+                               unsigned long long keep, const unsigned long long* keep_dev, cudaStream_t st,
+                               int cap_override = -1, int cap_mode_override = -1, const int* s2_ns = nullptr)
 {
     if (!s.on || !s.rsc || M < 1 || M > G6_MX || M > 32 || !bias || !logits || !plan) return false;
     const int mode = rtr_mode(M);
@@ -896,8 +897,8 @@ inline bool launch_router_plan(const State& s, const bind::Gv& rtr, const float*
 
     if (M <= 8)
     {
-        if (mode == 2) k_rtr_plan_fused_sk1<1, 4, true><<<16, 512, 0, st>>>(rtr.w, rtr.xfrag, bias, M, logits, plan, s.rsc, keep, keep_dev, cap, cap_mode);
-        else k_rtr_plan_fused_sk1<1, 4, false><<<16, 512, 0, st>>>(rtr.w, rtr.xfrag, bias, M, logits, plan, s.rsc, keep, keep_dev, cap, cap_mode);
+        if (mode == 2) k_rtr_plan_fused_sk1<1, 4, true><<<16, 512, 0, st>>>(rtr.w, rtr.xfrag, bias, M, logits, plan, s.rsc, keep, keep_dev, cap, cap_mode, s2_ns);
+        else k_rtr_plan_fused_sk1<1, 4, false><<<16, 512, 0, st>>>(rtr.w, rtr.xfrag, bias, M, logits, plan, s.rsc, keep, keep_dev, cap, cap_mode, s2_ns);
         return true;
     }
     if constexpr (G6_MX >= 16)
@@ -905,7 +906,7 @@ inline bool launch_router_plan(const State& s, const bind::Gv& rtr, const float*
         if (M <= 16)
         {
             constexpr bool EV16 = (g6nr::NR == 6 && g6nr::EB == 3);
-            k_rtr_plan_fused_sk1<2, 4, EV16><<<16, 512, 0, st>>>(rtr.w, rtr.xfrag, bias, M, logits, plan, s.rsc, keep, keep_dev, cap, cap_mode);
+            k_rtr_plan_fused_sk1<2, 4, EV16><<<16, 512, 0, st>>>(rtr.w, rtr.xfrag, bias, M, logits, plan, s.rsc, keep, keep_dev, cap, cap_mode, s2_ns);
             return true;
         }
     }
@@ -913,7 +914,7 @@ inline bool launch_router_plan(const State& s, const bind::Gv& rtr, const float*
     {
         if (M <= 24)
         {
-            k_rtr_plan_fused_sk1<3, 4, false><<<16, 512, 0, st>>>(rtr.w, rtr.xfrag, bias, M, logits, plan, s.rsc, keep, keep_dev, cap, cap_mode);
+            k_rtr_plan_fused_sk1<3, 4, false><<<16, 512, 0, st>>>(rtr.w, rtr.xfrag, bias, M, logits, plan, s.rsc, keep, keep_dev, cap, cap_mode, s2_ns);
             return true;
         }
     }
@@ -921,7 +922,7 @@ inline bool launch_router_plan(const State& s, const bind::Gv& rtr, const float*
     {
         if (M <= 32)
         {
-            k_rtr_plan_fused_sk1<4, 4, false><<<16, 512, 0, st>>>(rtr.w, rtr.xfrag, bias, M, logits, plan, s.rsc, keep, keep_dev, cap, cap_mode);
+            k_rtr_plan_fused_sk1<4, 4, false><<<16, 512, 0, st>>>(rtr.w, rtr.xfrag, bias, M, logits, plan, s.rsc, keep, keep_dev, cap, cap_mode, s2_ns);
             return true;
         }
     }
@@ -1007,7 +1008,7 @@ inline bool launch_mlp(const State& s, const bind::Layer& L, const bind::K1Ovl* 
 struct State { bool on = false; };
 inline cudaError_t setup(State&) { return cudaSuccess; }
 inline bool launch_router_plan(const State&, const bind::Gv&, const float*, int, float*, glue::RoutePlan*,
-                               unsigned, const unsigned*, cudaStream_t, int = -1, int = -1) { return false; }
+                               unsigned long long, const unsigned long long*, cudaStream_t, int = -1, int = -1, const int* = nullptr) { return false; }
 inline bool launch_mlp(const State&, const bind::Layer&, const bind::K1Ovl*, cudaStream_t) { return false; }
 
 #endif

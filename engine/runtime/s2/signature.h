@@ -64,7 +64,11 @@ struct SigInputs
     int idx_pipe_b = 0, idx_q_trig = 0, idx_pipe_qr = 0;
     bool reuse = false;
     bool vis_on = false;                // the vision tower loaded (the capability, not the knob)
-    std::string vis_id;                 // g6vis::file_id of the tower file
+    std::string vis_id;
+    bool dsp = false;
+    int dsp_k = 0;
+    int dsp_start = 0;
+    std::string dsp_id;
 };
 
 inline std::string runtime_signature(const SigInputs& in)
@@ -86,7 +90,7 @@ inline std::string runtime_signature(const SigInputs& in)
     c.ds_mtp = in.ds_mtp; c.sh_tc = in.sh_tc; c.l2hint = in.l2hint; c.fc2stg = in.fc2stg; c.fc1bstg = in.fc1bstg;
     c.c8_pack = in.c8_pack; c.sess_drafts = in.sess_drafts; c.pf_lanes = in.pf_lanes; c.tk_main = in.tk_main;
     c.tk_decode = in.tk_decode; c.idx_pipe_b = in.idx_pipe_b; c.idx_q_trig = in.idx_q_trig; c.idx_pipe_qr = in.idx_pipe_qr;
-    c.reuse = in.reuse; c.vis_on = in.vis_on; c.vis_id = in.vis_id.c_str();
+    c.reuse = in.reuse; c.vis_on = in.vis_on; c.vis_id = in.vis_id.c_str(); c.dsp = in.dsp; c.dsp_k = in.dsp_k; c.dsp_start = in.dsp_start; c.dsp_id = in.dsp_id.c_str();
     return g6sig_runtime(&c);
 }
 

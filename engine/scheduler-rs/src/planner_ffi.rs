@@ -10,6 +10,7 @@
 //! counts passed with them (null only with a count of 0), and a slot index is below the planner's slot count.
 #![allow(clippy::missing_safety_doc)]
 
+use crate::dsp_spec::{CDspCfg, CDspStats, DspBatchDrafts, DspBatchReq, DspDrafts};
 use crate::ngram::{NgramTable, NB};
 use crate::planner::{
     Batch, Cost, DSel, DSelTable, DflDrafts, DflReq, DflReuse, Engine, KStop, KStopB, NgramSrc, Res, Ring, Row, SessIn,
@@ -51,6 +52,9 @@ pub type EmitFn = unsafe extern "C" fn(*mut c_void, i32, *const i32, i32, i32, *
 pub type DflFn = unsafe extern "C" fn(*mut c_void, *const DflReq, *mut DflDrafts) -> i32;
 pub type DflStartFn = unsafe extern "C" fn(*mut c_void, i32, *mut i32) -> i32;
 pub type LpFn = unsafe extern "C" fn(*mut c_void, i32, *mut f32) -> i32;
+pub type DspFn = unsafe extern "C" fn(*mut c_void, *const DflReq, *mut DspDrafts) -> i32;
+pub type DspStartFn = unsafe extern "C" fn(*mut c_void, i32, *mut i32) -> i32;
+pub type DspBatchFn = unsafe extern "C" fn(*mut c_void, *const DspBatchReq, *mut DspBatchDrafts) -> i32;
 
 /// g6s2_hooks: each function returns 0, or nonzero when the C++ hook threw. has_*: the C++ Hooks member is set. The
 /// planner reads has_* as the C++ read the member. Where the C++ called an empty member, the function runs and fails
@@ -494,8 +498,58 @@ fn slot<E: Engine>(b: &Batch<E>, q: i32) -> Res<i32> {
 }
 
 /// the handle: the planner and its last refusal
+#[derive(Clone, Copy)]
+pub struct CombinedHooks {
+    pub base: CHooks,
+    pub dsp_ctx: *mut c_void,
+    pub dsp: Option<DspFn>,
+    pub dsp_start: Option<DspStartFn>,
+    pub has_dsp: bool,
+    pub has_dsp_start: bool,
+    pub dsp_batch_ctx: *mut c_void,
+    pub dsp_batch: Option<DspBatchFn>,
+    pub has_dsp_batch: bool,
+}
+
+impl Engine for CombinedHooks {
+    fn run(&self, s: &StepBuf, out: &mut [i32]) -> Res<()> { self.base.run(s, out) }
+    fn has_round(&self) -> bool { self.base.has_round() }
+    fn round(&self, q: i32, n: i64, base: i32, a: i32, k: i32) -> Res<()> { self.base.round(q, n, base, a, k) }
+    fn has_prompt(&self) -> bool { self.base.has_prompt() }
+    fn prompt(&self, q: i32, m: i32, pos0: i32) -> Res<()> { self.base.prompt(q, m, pos0) }
+    fn has_emit(&self) -> bool { self.base.has_emit() }
+    fn emit(&self, q: i32, toks: &[i32], row: i32) -> Res<bool> { self.base.emit(q, toks, row) }
+    fn has_dfl(&self) -> bool { self.base.has_dfl() }
+    fn dfl(&self, r: &DflReq) -> Res<DflDrafts> { self.base.dfl(r) }
+    fn has_dfl_start(&self) -> bool { self.base.has_dfl_start() }
+    fn dfl_start(&self, q: i32) -> Res<i32> { self.base.dfl_start(q) }
+    fn has_lp(&self) -> bool { self.base.has_lp() }
+    fn lp(&self, row: i32) -> Res<f32> { self.base.lp(row) }
+    fn has_dsp(&self) -> bool { self.has_dsp }
+    fn dsp(&self, r: &DflReq) -> Res<DspDrafts> {
+        let f = self.dsp.ok_or_else(missing)?;
+        let mut o = DspDrafts::default();
+        ok(unsafe { f(self.dsp_ctx, r, &mut o) })?;
+        Ok(o)
+    }
+    fn has_dsp_start(&self) -> bool { self.has_dsp_start }
+    fn dsp_start(&self, q: i32) -> Res<i32> {
+        let f = self.dsp_start.ok_or_else(missing)?;
+        let mut lo = 0;
+        ok(unsafe { f(self.dsp_ctx, q, &mut lo) })?;
+        Ok(lo)
+    }
+    fn has_dsp_batch(&self) -> bool { self.has_dsp_batch }
+    fn dsp_batch(&self, r: &DspBatchReq) -> Res<DspBatchDrafts> {
+        let f = self.dsp_batch.ok_or_else(missing)?;
+        let mut o = DspBatchDrafts::default();
+        ok(unsafe { f(self.dsp_batch_ctx, r, &mut o) })?;
+        Ok(o)
+    }
+}
+
 pub struct Planner {
-    b: Batch<CHooks>,
+    b: Batch<CombinedHooks>,
     err: CString,
 }
 
@@ -567,7 +621,8 @@ pub unsafe extern "C" fn g6s2_batch_new(
         flash: c.flash,
         flash_cost,
     };
-    let b = Batch::new(k, max_rows, slots as usize, par, fresh_spec, cost, *hooks);
+    let ch = CombinedHooks { base: *hooks, dsp_ctx: std::ptr::null_mut(), dsp: None, dsp_start: None, has_dsp: false, has_dsp_start: false, dsp_batch_ctx: std::ptr::null_mut(), dsp_batch: None, has_dsp_batch: false };
+    let b = Batch::new(k, max_rows, slots as usize, par, fresh_spec, cost, ch);
     Box::into_raw(Box::new(Planner { b, err: CString::default() }))
 }
 
@@ -964,6 +1019,11 @@ pub unsafe extern "C" fn g6s2_batch_learn(b: *const Planner, out: *mut CLearn) {
 
 /// Configure deterministic shared allocation before admitting sessions.
 #[no_mangle]
+pub unsafe extern "C" fn g6s2_batch_set_solo_engine(b: *mut Planner, on: bool) {
+    (*b).b.set_solo_engine(on);
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn g6s2_batch_waterfill(b: *mut Planner, on: bool, margin: f64, shared_only: bool) -> i32 {
     let p = &mut *b;
     let result = p.b.set_waterfill(on, margin);
@@ -976,5 +1036,57 @@ pub unsafe extern "C" fn g6s2_batch_waterfill(b: *mut Planner, on: bool, margin:
 pub unsafe extern "C" fn g6s2_batch_waterfill_lp(b: *const Planner, out: *mut f32) {
     for (q, row) in (*b).b.wf_lp.iter().enumerate() {
         std::ptr::copy_nonoverlapping(row.as_ptr(), out.add(q * 8), 8);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn g6s2_batch_dspine_hooks(
+    b: *mut Planner,
+    ctx: *mut c_void,
+    dsp: Option<DspFn>,
+    dsp_start: Option<DspStartFn>,
+    has_dsp: bool,
+    has_dsp_start: bool,
+) {
+    let e = &mut (*b).b.e;
+    e.dsp_ctx = ctx;
+    e.dsp = dsp;
+    e.dsp_start = dsp_start;
+    e.has_dsp = has_dsp;
+    e.has_dsp_start = has_dsp_start;
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn g6s2_batch_dspine_batch_hook(
+    b: *mut Planner,
+    ctx: *mut c_void,
+    dsp_batch: Option<DspBatchFn>,
+    has_dsp_batch: bool,
+) {
+    let e = &mut (*b).b.e;
+    e.dsp_batch_ctx = ctx;
+    e.dsp_batch = dsp_batch;
+    e.has_dsp_batch = has_dsp_batch;
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn g6s2_batch_dspine(b: *mut Planner, cfg: *const CDspCfg) {
+    (*b).b.dspine(&*cfg);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn g6s2_batch_dsel_rates3(b: *const Planner, rm: *mut f64, rd: *mut f64, rs: *mut f64) {
+    let (a, c, s) = (*b).b.dsel_rates3();
+    *rm = a;
+    *rd = c;
+    *rs = s;
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn g6s2_batch_dsp_stats(b: *const Planner, q: i32, out: *mut CDspStats) {
+    if in_range(&(*b).b, q) {
+        *out = (*b).b.dsp_stats(q);
+    } else {
+        *out = CDspStats::default();
     }
 }

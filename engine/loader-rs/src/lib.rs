@@ -25,6 +25,7 @@ pub mod codebook;
 pub mod compact;
 pub mod dflash2;
 pub mod dr3;
+pub mod dspine;
 pub mod ds41;
 pub mod embed_plan;
 pub mod ernie55;

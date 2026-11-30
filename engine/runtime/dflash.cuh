@@ -64,7 +64,7 @@ constexpr int NPH = NC + 1;                   // phases: phase p ends with the p
 constexpr int SPLIT = 16;                     // attention key splits per head
 constexpr float FEAT_SCALE = 1.f / 64.f;      // target residual -> fp16 features. fc is linear, and k_ctx_norm undoes it
 constexpr unsigned ERR = 0x64000000u;         // drafter fabric wait error word
-enum { C_ROWS, C_POS0, C_Q0, C_LO, C_N };     // device cells
+enum { C_ROWS, C_POS0, C_Q0, C_LO, C_FEAT0, C_N }; // device cells
 static_assert(B <= MX, "the verify step of a block carries B rows, within the row budget (MX = 8, or 32 under DEC_S2)");
 }
 
@@ -78,6 +78,7 @@ struct DflIn
     int lo;                           // lowest position written for this sequence (keys below are never read)
     int tok0;                         // bonus token
     int query;                        // read by the host only: 0 = the context-only graph (no block, no head, no DflOut)
+    int feat_row0;                    // first row in Dfl::feat to read (0 normally; 8 for 2nd chunk when tandem DSpine accepts > 8)
     glue::SampleRow srow[dfl::B];     // row r's sampling key (pos = q0 + r); row 0 unused
 };
 struct DflOut
@@ -98,7 +99,8 @@ struct Dfl
 {
     int rank = -1;
     bool sel = false;                 // DFlash2 selector walk (else argmax / gr8's sampler)
-    bool dedup = false;               // GR8_DFL_DEDUP: fused kv2 (M=2B), conv/silu xfrag, in-place k_walk
+    bool dedup = false;
+    int feat_cap = dfl::B;               // GR8_DFL_DEDUP: fused kv2 (M=2B), conv/silu xfrag, in-place k_walk
     float sel_alpha = 1.f;            // GR8_DFL_SEL_ALPHA: the walk's correction coefficient (draft tokens and lp only)
     int mask_id = 0;
     float theta = 1e6f, eps = 1e-5f;
@@ -175,7 +177,7 @@ __global__ void __launch_bounds__(128) k_in(InArgs a)
     if (t == 0)
     {
         *a.stepp = sh.step;
-        a.cell[C_ROWS] = sh.ctx_rows; a.cell[C_POS0] = sh.ctx_pos0; a.cell[C_Q0] = sh.q0; a.cell[C_LO] = sh.lo;
+        a.cell[C_ROWS] = sh.ctx_rows; a.cell[C_POS0] = sh.ctx_pos0; a.cell[C_Q0] = sh.q0; a.cell[C_LO] = sh.lo; a.cell[C_FEAT0] = sh.feat_row0;
     }
     if (t < B)
     {
@@ -202,6 +204,31 @@ __global__ void __launch_bounds__(256) k_tap_mhc(const float* streams, __half* f
     feat[((size_t)m * NT + s) * HID + c] = __float2half_rn((x[0] + x[HID] + x[2 * HID] + x[3 * HID]) * .25f * FEAT_SCALE);
 }
 #endif
+
+// Like bind::k_xfrag for M = B = 8, reading feat + cell[C_FEAT0] * NT * HID inside a captured graph.
+__global__ void __launch_bounds__(256) k_xfrag_feat(const __half* feat, const int* cell, u32* f16, u32* bf16)
+{
+    const int idx = blockIdx.x * 256 + threadIdx.x;
+    constexpr int K_ = NT * HID;
+    if (idx >= K_ / 16 * 8) return;
+    const int ks = idx >> 3, m = idx & 7;
+    const __half* row = feat + ((size_t)(cell[C_FEAT0] + m) * NT * HID) + ks * 16;
+    const uint4 lo = *reinterpret_cast<const uint4*>(row);
+    const uint4 hi = *reinterpret_cast<const uint4*>(row + 8);
+    const int o = (ks * 32 + m * 4) * 2;
+    if (f16)
+    {
+        uint4* d = reinterpret_cast<uint4*>(f16 + o);
+        d[0] = make_uint4(lo.x, hi.x, lo.y, hi.y);
+        d[1] = make_uint4(lo.z, hi.z, lo.w, hi.w);
+    }
+    if (bf16)
+    {
+        uint4* d = reinterpret_cast<uint4*>(bf16 + o);
+        d[0] = make_uint4(bind::h2_to_bf2(lo.x), bind::h2_to_bf2(hi.x), bind::h2_to_bf2(lo.y), bind::h2_to_bf2(hi.y));
+        d[1] = make_uint4(bind::h2_to_bf2(lo.z), bind::h2_to_bf2(hi.z), bind::h2_to_bf2(lo.w), bind::h2_to_bf2(hi.w));
+    }
+}
 
 // collective 0: every rank's [B][NFR] fp32 fc columns -> the full rows -> hidden_norm -> fp16. grid (RN_CL, B), block RN_T
 struct CtxArgs { g6::FabricDev f; const u64* stepp; int c; const __nv_bfloat16* w; __half* out; float eps; };
@@ -799,14 +826,15 @@ inline DflMeta dfl_read_meta(const Find& find)
 }
 // pf: the prompt-context taps (Dfl::pf_feat, WIN x NT x HID fp16: 151 MB, Flash 84 MB) for a driver that prefills
 inline void dfl_build(Dfl& D, const Model& main, const Find& find, const DflMeta& meta, const g6::FabricDev& f, u64* stepp, bool sel,
-                      cudaStream_t st, bool pf = false)
+                      cudaStream_t st, bool pf = false, int feat_cap = dfl::B)
 {
     using namespace dfl;
     if (meta.nr != g6nr::NR || meta.block != B || meta.layers != L || meta.window != WIN)
         die("dflash pack: built for " + std::to_string(meta.nr) + " ranks, block " + std::to_string(meta.block) + ", " +
             std::to_string(meta.layers) + " layers, window " + std::to_string(meta.window) + "; this engine needs " +
             std::to_string(g6nr::NR) + " ranks, block 8, " + std::to_string(L) + " layers, window 2048");
-    if (f.ncoll != NC || f.stride < (size_t)B * HID * 2 + 8) die("dflash fabric: wrong collective count or slot size");
+    if ((feat_cap <= B ? f.ncoll != NC : f.ncoll < NC) || f.stride < (size_t)B * HID * 2 + 8) die("dflash fabric: wrong collective count or slot size");
+    D.feat_cap = std::max(B, feat_cap);
     D.rank = main.rank; D.f = f; D.stepp = stepp; D.sel = sel;
     D.dedup = knob::dfl_dedup();
     if (D.dedup)
@@ -824,7 +852,7 @@ inline void dfl_build(Dfl& D, const Model& main, const Find& find, const DflMeta
     D.qpos = dmalloc<int>(B);
     D.srow = dmalloc<glue::SampleRow>(B);
     auto frag = [&](int k) { return dmalloc<u32>((size_t)k / 16 * 64); };
-    D.feat = dmalloc<__half>((size_t)B * NT * HID);
+    D.feat = dmalloc<__half>((size_t)std::max(B, feat_cap) * NT * HID);
     if (pf) D.pf_feat = dmalloc<__half>((size_t)WIN * NT * HID);
     D.xf_feat = frag(NT * HID); D.xb_feat = frag(NT * HID);
     D.fco = dmalloc<float>((size_t)B * NFR);
@@ -1272,7 +1300,8 @@ inline void dfl_phase(Dfl& D, int p, cudaStream_t st, bool query = true)
     if (p == 0)
     {
         dfl_in(D, st);
-        dfl_xfrag(D.feat, NT * HID, D.xf_feat, D.xb_feat, st);
+        if (D.feat_cap > B) dflk::k_xfrag_feat<<<(NT * HID / 16 * 8 + 255) / 256, 256, 0, st>>>(D.feat, D.cell, D.xf_feat, D.xb_feat);
+        else dfl_xfrag(D.feat, NT * HID, D.xf_feat, D.xb_feat, st);
         bind::launch(D.fc, st);
         if constexpr (!REP) k_put_publish<<<1, 128, 0, st>>>(reinterpret_cast<const uint4*>(D.fco), D.f, D.stepp, 0, (int)(dfl_payload(D, 0) / 16), D.tickets);
         return;

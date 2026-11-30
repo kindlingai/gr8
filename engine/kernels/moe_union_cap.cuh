@@ -54,15 +54,16 @@ __global__ void __launch_bounds__(glue::NEXP) k_router_plan_capped(
     glue::RoutePlan* __restrict__ P,
     int cap,
     int mode,
-    unsigned keep = 0u,
-    const unsigned* keep_dev = nullptr)
+    unsigned long long keep = 0ull,
+    const unsigned long long* keep_dev = nullptr,
+    const int* s2_ns = nullptr)
 {
     constexpr int NEXP = glue::NEXP;
     constexpr int TOPK = glue::TOPK;
     constexpr int MMAX = glue::MMAX;
     constexpr int RW = glue::RW;
 
-    __shared__ unsigned emask[NEXP];
+    __shared__ unsigned long long emask[NEXP];
     __shared__ int sel_e[MMAX][TOPK];
     __shared__ float sel_w[MMAX][TOPK];
     __shared__ int slot_of[NEXP];
@@ -75,11 +76,11 @@ __global__ void __launch_bounds__(glue::NEXP) k_router_plan_capped(
 
     const int t = threadIdx.x, w = t >> 5, l = t & 31;
     const bool dense = M > 8;
-    const unsigned on = keep_dev ? *keep_dev : keep ? keep : 0xffffffffu;
-    const unsigned m_bits = M >= 32 ? 0xffffffffu : ((1u << M) - 1u);
-    const unsigned active_mask = on & m_bits;
+    const unsigned long long on = keep_dev ? *keep_dev : keep ? keep : ~0ull;
+    const unsigned long long m_bits = M >= 64 ? ~0ull : ((1ull << M) - 1ull);
+    const unsigned long long active_mask = on & m_bits;
 
-    emask[t] = 0u;
+    emask[t] = 0ull;
     kept_exp[t] = 0;
 
     if (!dense)
@@ -110,7 +111,7 @@ __global__ void __launch_bounds__(glue::NEXP) k_router_plan_capped(
     // 1. Exact stock per-token top-8 selection & normalization
     for (int m = w; m < M; m += RW)
     {
-        if (!(active_mask >> m & 1u)) continue;
+        if (!(active_mask >> m & 1ull)) continue;
         float s[RW], key[RW];
         #pragma unroll
         for (int i = 0; i < RW; ++i)
@@ -183,16 +184,16 @@ __global__ void __launch_bounds__(glue::NEXP) k_router_plan_capped(
         {
             const float wv = sel_w[m][l] / sum * glue::ROUTE_SCALE;
             sel_w[m][l] = wv;
-            atomicOr(&emask[sel_e[m][l]], 1u << m);
+            atomicOr(&emask[sel_e[m][l]], 1ull << m);
         }
         __syncwarp();
     }
     __syncthreads();
 
     // 2. Count distinct experts in the batch union
-    const unsigned em0 = emask[t];
+    const unsigned long long em0 = emask[t];
     {
-        const unsigned wm0 = __ballot_sync(0xffffffffu, em0 != 0u);
+        const unsigned wm0 = __ballot_sync(0xffffffffu, em0 != 0ull);
         if (l == 0) wcount[w] = __popc(wm0);
     }
     __syncthreads();
@@ -205,8 +206,9 @@ __global__ void __launch_bounds__(glue::NEXP) k_router_plan_capped(
     }
     __syncthreads();
 
-    // 3. Cap union to at most `cap` distinct experts if exceeded
-    if (s_n_distinct <= cap)
+    // 3. Cap union to at most `cap` distinct experts if exceeded (bypass for solo M > 8 verify so B=16 DSpine stays 100% lossless)
+    const int eff_cap = (s2_ns && __ldcv(s2_ns) == 1 && M > 8) ? NEXP : cap;
+    if (s_n_distinct <= eff_cap)
     {
         kept_exp[t] = (em0 != 0u) ? 1 : 0;
         __syncthreads();
@@ -291,13 +293,13 @@ __global__ void __launch_bounds__(glue::NEXP) k_router_plan_capped(
         if (t < cap && bs_val[t] > -INFINITY) kept_exp[bs_id[t]] = 1;
         __syncthreads();
 
-        if (!kept_exp[t]) emask[t] = 0u;
+        if (!kept_exp[t]) emask[t] = 0ull;
         __syncthreads();
 
         // Renormalize surviving gate weights for truncated rows (untruncated rows stay 0-ULP exact)
         for (int m = w; m < M; m += RW)
         {
-            if (!(active_mask >> m & 1u)) continue;
+            if (!(active_mask >> m & 1ull)) continue;
             if (l == 0)
             {
                 int n_kept = 0;
@@ -337,18 +339,18 @@ __global__ void __launch_bounds__(glue::NEXP) k_router_plan_capped(
     }
 
     // 4. Prefix-sum kept experts into ascending RoutePlan slots (identical layout to stock k_router_plan)
-    const unsigned em = emask[t];
+    const unsigned long long em = emask[t];
     int nsl, exc;
     if (!dense)
     {
-        nsl = em != 0u;
+        nsl = em != 0ull;
         const unsigned wm = __ballot_sync(0xffffffffu, nsl);
         exc = __popc(wm & ((1u << l) - 1u));
         if (l == 0) wcount[w] = __popc(wm);
     }
     else
     {
-        const int cnt = __popc(em);
+        const int cnt = __popcll(em);
         nsl = (cnt + 7) >> 3;
         int scan = nsl;
         #pragma unroll
@@ -375,7 +377,7 @@ __global__ void __launch_bounds__(glue::NEXP) k_router_plan_capped(
         }
         else
         {
-            const int cnt = __popc(em);
+            const int cnt = __popcll(em);
             for (int j = 0; j < nsl; ++j)
             {
                 P->slot_expert[slot0 + j] = t;
@@ -397,7 +399,7 @@ __global__ void __launch_bounds__(glue::NEXP) k_router_plan_capped(
     for (int i = t; i < M * TOPK; i += NEXP)
     {
         const int m = i >> 3, k = i & 7;
-        if (!(active_mask >> m & 1u) || !kept_exp[sel_e[m][k]])
+        if (!(active_mask >> m & 1ull) || !kept_exp[sel_e[m][k]])
         {
             P->tok_slot[m][k] = -1;
             P->tok_col[m][k] = 0;
@@ -406,7 +408,7 @@ __global__ void __launch_bounds__(glue::NEXP) k_router_plan_capped(
             continue;
         }
         const int e = sel_e[m][k];
-        const int r = __popc(emask[e] & ((1u << m) - 1u));
+        const int r = __popcll(emask[e] & ((1ull << m) - 1ull));
         const int s2 = slot_of[e] + (dense ? r >> 3 : 0);
         const int col = dense ? (r & 7) : m;
         P->tok_slot[m][k] = s2;
@@ -420,7 +422,8 @@ __global__ void __launch_bounds__(glue::NEXP) k_router_plan_capped(
 
 inline bool launch_router_plan(const bind::Gv& rtr, const float* bias, int M,
                                float* logits, glue::RoutePlan* plan,
-                               unsigned keep, const unsigned* keep_dev, cudaStream_t st)
+                               unsigned long long keep, const unsigned long long* keep_dev, cudaStream_t st,
+                               const int* s2_ns = nullptr)
 {
     static const int cap = static_cast<int>(knob::moe_union_cap());
     if (cap <= 0) return false;
@@ -428,14 +431,14 @@ inline bool launch_router_plan(const bind::Gv& rtr, const float* bias, int M,
     if (M <= 1 && cap >= glue::TOPK) return false;
     static const int mode = static_cast<int>(knob::moe_union_mode());
     bind::launch(rtr, st);
-    k_router_plan_capped<<<1, glue::NEXP, 0, st>>>(logits, bias, M, plan, cap, mode, keep, keep_dev);
+    k_router_plan_capped<<<1, glue::NEXP, 0, st>>>(logits, bias, M, plan, cap, mode, keep, keep_dev, s2_ns);
     return true;
 }
 
 #else
 
 inline bool launch_router_plan(const bind::Gv&, const float*, int, float*, glue::RoutePlan*,
-                               unsigned, const unsigned*, cudaStream_t)
+                               unsigned long long, const unsigned long long*, cudaStream_t, const int* = nullptr)
 {
     return false;
 }

@@ -438,6 +438,13 @@ public:
                 drafts.insert(M);
             }
         }
+        if (knob::s2_dsp_conc() >= 2 && !knob::dsp_det_debug()) {
+            const int cmax = (int)knob::s2_dsp_conc_max_rows();
+            const int conc_lim = cmax > 0 ? std::min(cmax, g6rt::MX) : g6rt::MX;
+            for (int M = 1; M <= conc_lim; ++M) {
+                mains.insert({M, s2::row_class(K + 1)});
+            }
+        }
         for (const auto& mc : mains) require(mc.first <= g6rt::MX, "main step rows exceed G6_MX");
         for (int M : drafts) require(M <= g6rt::MX, "draft step rows exceed G6_MX");
         const auto t0 = std::chrono::steady_clock::now();

@@ -212,6 +212,7 @@ pub struct Driver {
     cp_rounds: Cell<u64>,
     active_decode: Cell<bool>, // the quantum in flight is a decode round
     busy: Cell<bool>,          // in apply or step
+    dsp_conc: Cell<bool>,      // GR8_S2_DSP_CONC: keep DSpine active across concurrent sessions
     err: Cell<&'static str>,
 }
 
@@ -301,6 +302,7 @@ impl Driver {
             cp_rounds: Cell::new(0),
             active_decode: Cell::new(false),
             busy: Cell::new(false),
+            dsp_conc: Cell::new(false),
             err: Cell::new(""),
         })
     }
@@ -653,7 +655,7 @@ impl Driver {
                 require(!self.initialized[i].get(), "duplicate prompt tail")?;
                 let dp = self.decode_prompt[i].get();
                 let mut dfl = false;
-                if self.h.has_dfl_ok && Self::live(s) == 1 && !dp {
+                if self.h.has_dfl_ok && (Self::live(s) == 1 || self.dsp_conc.get()) && !dp {
                     // SAFETY: as prefill
                     ok(unsafe { self.h.dfl_ok.ok_or_else(missing)?(self.h.ctx, &k, &mut dfl) })?;
                 }
@@ -703,10 +705,16 @@ impl Driver {
                     require(on, "scheduler/Batch active mismatch")?;
                     *o = k as i32;
                 }
-                if Self::live(s) > 1 {
+                if Self::live(s) > 1 && !self.dsp_conc.get() {
                     // another session is resident (perhaps still prefilling): the shared path
                     // SAFETY: the facade's trampoline
                     ok(unsafe { self.p.demote.ok_or_else(missing)?(self.p.ctx) })?;
+                } else if self.dsp_conc.get() {
+                    for key in &q.keys[..count] {
+                        if !self.decode_prompt[key.slot as usize].get() {
+                            self.q_call(self.p.promote, key.slot)?;
+                        }
+                    }
                 } else if count == 1 && !self.decode_prompt[q.keys[0].slot as usize].get() {
                     self.q_call(self.p.promote, q.keys[0].slot)?; // GR8_DFL_REUSE=2
                 }
@@ -866,6 +874,11 @@ pub unsafe extern "C" fn g6s2_driver_step(d: *const Driver, out: *mut Quantum) -
 #[no_mangle]
 pub unsafe extern "C" fn g6s2_driver_fail(d: *const Driver) {
     (*d).s().fail();
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn g6s2_driver_set_dsp_conc(d: *const Driver, on: bool) {
+    (*d).dsp_conc.set(on);
 }
 
 /// Scheduler::idle_boundary

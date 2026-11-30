@@ -43,6 +43,9 @@ struct DriverHooks {
     std::function<bool(Key)> dfl_ok;
     std::function<int(Key)> dfl_start;
     std::function<s2::DflDrafts(Key, const s2::DflReq&)> dfl;
+    std::function<int(Key)> dsp_start;
+    std::function<s2::DspDrafts(Key, const s2::DflReq&)> dsp;
+    std::function<s2::DspBatchDrafts(const s2::DspBatchReq&)> dsp_batch;
     // optional: row r's log-probability in the last draft or chain step (s2::Hooks::lp, GR8_MTP_KSTOP / GR8_MTP_LPLOG)
     std::function<float(int)> draft_lp;
     // One completion notification.
@@ -238,7 +241,15 @@ class Driver {
             });
         }
         static int32_t t_round(void* c, const int32_t* order, uint32_t n, bool* ran) noexcept {
-            Impl& m = of(c); return m.guard([&] { m.order.assign(order, order + n); *ran = m.batch.round(m.order); });
+            Impl& m = of(c);
+            return m.guard([&] {
+                unsigned live = 0;
+                for (const auto& s : m.view.slots())
+                    if (s.phase == Phase::Prefill || s.phase == Phase::Decode) ++live;
+                m.batch.set_solo_engine(live == 1);
+                m.order.assign(order, order + n);
+                *ran = m.batch.round(m.order);
+            });
         }
         static int32_t t_demote(void* c) noexcept { Impl& m = of(c); return m.guard([&] { m.batch.demote(); }); }
         static int32_t t_promote(void* c, int32_t q) noexcept { Impl& m = of(c); return m.guard([&] { m.batch.promote(q); }); }
@@ -316,6 +327,16 @@ public:
     // DFlash2 sessions verify up to kv drafts with the --spec-adaptive policy sl (s2_batch.h Batch::dflash)
     void dflash(int kv, const g6rt::SpecLen& sl) { m_->batch.dflash(kv, sl); }
     void dfl_verify_cap(double cap) { m_->batch.dfl_verify_cap(cap); }
+    s2::DspStats dsp_stats(unsigned slot) const { return m_->batch.dsp_stats(int(slot)); }
+    void dspine(const s2::DspCfg& cfg) {
+        auto& m = *m_;
+        m.batch.dspine_hooks(
+            m.hooks.dsp ? std::function<s2::DspDrafts(const s2::DflReq&)>([&m](const s2::DflReq& r) { return m.hooks.dsp(m.view.slots()[r.sess].key, r); }) : nullptr,
+            m.hooks.dsp_start ? std::function<int(int)>([&m](int q) { return m.hooks.dsp_start(m.view.slots()[q].key); }) : nullptr);
+        if (m.hooks.dsp_batch) m.batch.dspine_batch_hook(m.hooks.dsp_batch);
+        g6s2_driver_set_dsp_conc(m.rs.get(), cfg.on && cfg.conc_max >= 2 && bool(m.hooks.dsp_batch));
+        m.batch.dspine(cfg);
+    }
     void dsel(const s2::DSel& d) { m_->batch.dsel(d); }
     void kstop(const s2::KStop& k) { m_->batch.kstop(k); }
     void dfl_reuse(const s2::DflReuse& r) { m_->batch.dfl_reuse(r); }

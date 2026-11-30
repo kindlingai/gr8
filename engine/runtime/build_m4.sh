@@ -56,6 +56,16 @@ if [ "$ATTN_CU" = ../attn/flash_attn.cu ] || [ "$ATTN_CU" = ../attn/attn.cu ]; t
   nice -n 19 $NVCC -O2 -std=c++17 $GEN -c ../attn/kvchunks.cu -o $O/kvchunks.o; KVC="$O/kvchunks.o"
 fi
 nice -n 19 $GXX -O3 -std=c++20 $CPU -pthread -I/usr/local/cuda/include -c ../loader/devimage.cpp -o $O/devimage.o
+if [ "$WHAT" = dsp ]; then
+  nice -n 19 $NVCC -O3 -std=c++17 $GEN -c $ATTN_CU -o $O/attn.o
+  nice -n 19 $NVCC -O3 -std=c++17 $GEN -c $ATTN_BIND_CU -o $O/attn_bind.o
+  nice -n 19 $NVCC -O3 -std=c++17 $GEN -c $ATTN_OPS_CU -o $O/attn_ops.o
+  nice -n 19 $NVCC -O2 -std=c++17 $GEN -o $OUT/dfltest dfltest.cu $O/attn.o $O/attn_bind.o $O/attn_ops.o $KVC $O/g6pack.o $O/devimage.o -lcublas $KNOBS
+  nice -n 19 $NVCC -O2 -std=c++17 $GEN -o $OUT/dsptest dsptest.cu $O/attn.o $O/attn_bind.o $O/attn_ops.o $KVC $O/g6pack.o $O/devimage.o -lcublas $KNOBS
+  ls -la $OUT/dfltest $OUT/dsptest
+  cache_counts
+  exit 0
+fi
 if [ "$WHAT" = dfl ]; then
   nice -n 19 $NVCC -O3 -std=c++17 $GEN -c $ATTN_CU -o $O/attn.o
   nice -n 19 $NVCC -O3 -std=c++17 $GEN -c $ATTN_BIND_CU -o $O/attn_bind.o
@@ -115,6 +125,7 @@ wflags() {
         esac ;;
     esac
   fi
+  case ${GLM_MX:-} in '') ;; 32|40|48) [ "$ATTN_CU" = ../attn/attn.cu ] && f="$f -DG6_MX=$GLM_MX" ;; *) echo "GLM_MX=$GLM_MX: 32, 40 or 48" >&2 ;; esac
   case " ${F12_WIDTHS:-4} " in *" $1 "*) [ "$ATTN_CU" = ../attn/attn.cu ] && f="$f -DPF_F12" ;; esac   # PF_F12 (fat-CTA prefill fc1): TP4 by default; F12_WIDTHS="4 5" adds TP5; never in the Flash build
   echo "$f"
 }

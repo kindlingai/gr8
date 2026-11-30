@@ -14,6 +14,7 @@ pub mod control;
 pub mod cp_rows;
 pub mod cstd;
 pub mod driver;
+pub mod dsp_spec;
 pub mod ffi;
 pub mod flash_lend;
 pub mod flash_ring;
