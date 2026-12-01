@@ -465,8 +465,8 @@ __global__ __launch_bounds__(SH ? 288 : 256, 3) void k1_tr3_fin(K1Args A)
 // routed ones (the rest: blockIdx.x is offset by nsh * ups). Same units, same bodies, same scratch, so the same bytes.
 // PART 2 keeps the ctl bookkeeping (ctl[1], ctl[2]); PART 1 writes no ctl word and reads only ctl[0], which nothing
 // writes between the fork and the join (the finalize, after the join, advances it).
-template <bool E4, bool K2, int PART, int CB = TR3_MCG>
-__global__ __launch_bounds__(1024) void k1_tr3_fc1_ovl(K1Args A)
+template <bool E4, bool K2, int PART, int CB = TR3_MCG, int MAXT = 1024, int MINB = 1>
+__global__ __launch_bounds__(MAXT, MINB) void k1_tr3_fc1_ovl(K1Args A)
 {
     extern __shared__ __align__(16) u32 smem[];
     const int plan = A.ctl[0];
@@ -572,6 +572,35 @@ __global__ __launch_bounds__(MAXT, MINB) void k1_tr3_fc2_ovl_nt(K1Args A)
         tr3_fc2_any_nt<E4, K2, true, CB>(A, ss, b, ns, A.t_tab + 6 * e, nt, masks, smem);
     }
     if (PART == 2 && blockIdx.x == 0 && threadIdx.x == 0) A.ctl[2] = plan;
+}
+
+// Grid-stride routed fc2_nt (PART==2, M > 16, 0-ULP exact vs k1_tr3_fc2_ovl_nt): eliminates dead CTAs for M=24..48
+// across 75 MoE layers (GB10 Suite 12: -0.78ms @M=32 / -1.32ms @M=48 K2=0, -0.54ms @M=32 / -0.77ms @M=48 K2=1, STACK:0).
+template <bool E4, bool K2, int CB = TR3_MCG, int MAXT = 512, int MINB = 1>
+__global__ __launch_bounds__(MAXT, MINB) void k1_tr3_fc2_ovl_nt_gs(K1Args A)
+{
+    extern __shared__ __align__(16) u32 smem[];
+    const int plan = A.ctl[1];
+    const int ups = A.B * A.NS2;
+    const int sh_off = k1_nsh<true>(A) * ups;
+    const int live = A.n_slots_dev[plan] * ups;
+    const int s_ns2 = __ffs(A.NS2) - 1;
+    for (int u = static_cast<int>(blockIdx.x); u < live; u += static_cast<int>(gridDim.x))
+    {
+        const int cta = u + sh_off;
+        int e, masks[4], ss;
+        const int slot = cta / ups;
+        const int nt = k1_slot_nt<true>(A, plan, slot, e, masks, ss);
+        if (nt == 1) tr3_fc2_any<E4, K2, true, CB>(A, plan, cta + (ss - slot) * ups, A.t_tab + 6 * e, masks[0], smem);
+        else if (nt > 1)
+        {
+            const int ns = cta & (A.NS2 - 1), u_b = cta >> s_ns2;
+            const int b = ((g6nr::EB & (g6nr::EB - 1)) == 0) ? (u_b & (g6nr::EB - 1)) : (u_b % g6nr::EB);
+            tr3_fc2_any_nt<E4, K2, true, CB>(A, ss, b, ns, A.t_tab + 6 * e, nt, masks, smem);
+        }
+        if (u + static_cast<int>(gridDim.x) < live) __syncthreads();
+    }
+    if (blockIdx.x == 0 && threadIdx.x == 0) A.ctl[2] = plan;
 }
 
 // ------------------------------------------------------------------ TR3 fused fc1 + fc2: one persistent launch

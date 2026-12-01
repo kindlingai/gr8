@@ -1020,11 +1020,15 @@ inline bool launch_mlp(const State& s, const bind::Layer& L, const bind::K1Ovl* 
                     if (k.b1 <= 256) k1_tr3_fc1_ovl_nt_gs<true, K1_V(K2), K1_V(CB), 256, 2><<<(g1 < 384 ? g1 : 384), k.b1, k.sm1, st>>>(k.a);
                     else k1_tr3_fc1_ovl_nt<true, K1_V(K2), 2, K1_V(CB)><<<g1, k.b1, k.sm1, st>>>(k.a);
                     if (ovl->mode == 1)
-                        k1_tr3_fc2_ovl_nt<true, K1_V(K2), 2, K1_V(CB), 512, 1><<<g2, k.b2, k.sm2, st>>>(k.a);
+                    {
+                        if (k.a.M > 16) k1_tr3_fc2_ovl_nt_gs<true, K1_V(K2), K1_V(CB), 512, 1><<<(g2 < 384 ? g2 : 384), k.b2, k.sm2, st>>>(k.a);
+                        else k1_tr3_fc2_ovl_nt<true, K1_V(K2), 2, K1_V(CB), 512, 1><<<g2, k.b2, k.sm2, st>>>(k.a);
+                    }
                     return;
                 }
             }
-            k1_tr3_fc1_ovl<true, K1_V(K2), 2, K1_V(CB)><<<g1, k.b1, k.sm1, st>>>(k.a);
+            if (k.b1 <= 256) k1_tr3_fc1_ovl<true, K1_V(K2), 2, K1_V(CB), 256, 2><<<g1, k.b1, k.sm1, st>>>(k.a);
+            else k1_tr3_fc1_ovl<true, K1_V(K2), 2, K1_V(CB)><<<g1, k.b1, k.sm1, st>>>(k.a);
             if (ovl->mode == 1) k1_tr3_fc2_ovl<true, K1_V(K2), 2, K1_V(CB)><<<g2, k.b2, k.sm2, st>>>(k.a);
         });
         cudaStreamWaitEvent(st, ovl->join, 0);
