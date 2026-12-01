@@ -550,6 +550,8 @@ struct ChatReq {
     prompt_think_open: bool,
     /// `continue_final_message`: the reply goes on from the prompt's last assistant message
     cfm_on: bool,
+    /// `--dialect inkling` with thinking off prefilled `<|message_model|><|content_text|>`, so the reply starts inside text
+    ink_content_first: bool,
     admit: Admit,
 }
 
@@ -618,6 +620,7 @@ async fn chat_prepare(st: &'static State, body: &Map<String, Value>, raw: &[u8])
     let t0 = std::time::Instant::now();
     let kw_system = kw.clone();
     let mut images = Vec::new();
+    let mut ink_content_first = false;
     let text = if ds {
         let (agp, cfm) = dialect::ds_gen_flags(body)?;
         let (text, im) = dialect::ds_prompt(Some(&messages), tools.as_ref(), !th.off, ds_effort, agp, cfm)?;
@@ -632,10 +635,24 @@ async fn chat_prepare(st: &'static State, body: &Map<String, Value>, raw: &[u8])
         } else {
             st.tpl().render(Some(&messages), tools.as_ref(), kw)?
         };
-        // GLM renders its lowest effort with the think block open, and Inkling's effort line says it: only an hf
-        // template's open think block is closed here
+        // GLM renders its lowest effort with the think block open. HF/Qwen close an open `<think>` here, and Inkling
+        // prefills `<|message_model|><|content_text|>` (or an empty thinking block when tools are offered) so effort
+        // none / 0 cannot still open a hidden `<|content_thinking|>` block.
         if th.off && matches!(st.dialect, Dialect::Hf | Dialect::Qwen) {
             text = dialect::hf_thinking_off(text, agp_on);
+        } else if th.off && st.dialect == Dialect::Inkling && !cfm_on && !choice.is_forced() {
+            let allow_tools = tools.as_ref().and_then(Value::as_array).is_some_and(|a| !a.is_empty())
+                && !matches!(choice, ToolChoice::None);
+            let (t, cf) = dialect::ink_thinking_off(text, agp_on, allow_tools);
+            text = t;
+            ink_content_first = cf;
+        } else if th.off
+            && st.dialect == Dialect::Glm
+            && !images.is_empty()
+            && image_model(st) == crate::vision::Model::Glm53v
+            && !cfm_on
+        {
+            text = dialect::glm_thinking_off(text, agp_on);
         }
         text
     };
@@ -751,17 +768,26 @@ async fn chat_prepare(st: &'static State, body: &Map<String, Value>, raw: &[u8])
         }
         params.gen.images = std::sync::Arc::new(spans);
     }
-    Ok(ChatReq { tools, choice, force, prompt, params, budget, rf, thinking_off, prompt_think_open, cfm_on, admit })
+    Ok(ChatReq { tools, choice, force, prompt, params, budget, rf, thinking_off, prompt_think_open, cfm_on, ink_content_first, admit })
 }
 
 fn image_err(e: crate::vision::VisionError) -> ApiError {
     ApiError::bad(e.0, Some("messages"))
 }
 
-/// The image processor and image token of the served model: Qwen3-VL-Embedding (for embedding engines on HF/Qwen
-/// dialects), DeepSeek-V4.1, Inkling-2-Small, Qwen3.8, else GLM-5.3-Flash (an engine without a vision tower refuses
-/// images before any is used).
+/// The image processor and image token of the served model: uses the engine's advertised `hello.vision_model` when
+/// present (distinguishing `glm53v` from `glm5v` on the shared `glm` dialect), else falls back to the dialect.
 fn image_model(st: &State) -> crate::vision::Model {
+    if let Some(vm) = st.engine.vision_model() {
+        match vm.as_str() {
+            "glm53v" => return crate::vision::Model::Glm53v,
+            "glm5v" => return crate::vision::Model::Glm5v,
+            "ds41" => return crate::vision::Model::Ds41,
+            "ink2" => return crate::vision::Model::Ink2,
+            "qw38" => return crate::vision::Model::Qw38,
+            _ => {}
+        }
+    }
     if st.engine.embeddings() && matches!(st.dialect, Dialect::Hf | Dialect::Qwen) {
         return crate::vision::Model::Qwen3Vl;
     }
@@ -992,8 +1018,8 @@ async fn chat(st: &'static State, req: Request<Incoming>) -> Response<HttpBody> 
                 p
             }
         } else if st.dialect == Dialect::Inkling {
-            // the reply names its own blocks; only a continued message starts inside one (its text)
-            if cr.cfm_on {
+            // the reply names its own blocks; a continued message or thinking-off text prefill starts inside text
+            if cr.cfm_on || cr.ink_content_first {
                 p.content_first()
             } else {
                 p
@@ -1048,6 +1074,19 @@ async fn chat(st: &'static State, req: Request<Incoming>) -> Response<HttpBody> 
                 gen.thinking(end, None);
             } else {
                 gen.thinking(end, (limit > 0).then_some(Budget { limit, close: &st.tok.think_close }));
+            }
+            // GLM-5.3 vision beta checkpoints may hit EOS inside `<think>` without emitting `</think>`. If that
+            // happens on a multimodal request, inject `think_close` and run one continuation so clients receive a
+            // populated `content` reply; replies that close `</think>` naturally incur zero overhead.
+            if !thinking_off
+                && !cr.cfm_on
+                && cr.force.is_empty()
+                && st.dialect == Dialect::Glm
+                && !gen.params.gen.images.is_empty()
+                && image_model(st) == crate::vision::Model::Glm53v
+                && gen.params.gen.logprobs.is_none()
+            {
+                gen.close_think_on_eos(&st.tok.think_close);
             }
         }
     }
@@ -2926,6 +2965,7 @@ async fn tokenize(st: &'static State, req: Request<Incoming>) -> Response<HttpBo
                     _ => (st.tpl().resolve_thinking(&body, st.thinking)?, None, None),
                 };
                 let agp_on = truthy(Some(&agp));
+                let cfm_on = truthy(Some(&cfm));
                 let mut kw = build_template_kwargs(body.get("chat_template_kwargs"), agp, cfm, th.effort, None)?;
                 if let Some(en) = hf_enable {
                     kw.insert("enable_thinking".into(), Value::Bool(en));
@@ -2942,6 +2982,23 @@ async fn tokenize(st: &'static State, req: Request<Incoming>) -> Response<HttpBo
                 };
                 if th.off && matches!(st.dialect, Dialect::Hf | Dialect::Qwen) {
                     text = dialect::hf_thinking_off(text, agp_on);
+                } else if th.off && st.dialect == Dialect::Inkling && !cfm_on {
+                    // Only Inkling effort=none needs tool_choice to select the prefill opener; keep other dialects'
+                    // /tokenize validation unchanged. Note: like all dialects here, /tokenize renders raw messages
+                    // without response_format JSON-hint injection.
+                    let choice = ToolChoice::parse(tools.as_ref(), body.get("tool_choice"))?;
+                    if !choice.is_forced() {
+                        let allow_tools = tools.as_ref().and_then(Value::as_array).is_some_and(|a| !a.is_empty())
+                            && !matches!(choice, ToolChoice::None);
+                        text = dialect::ink_thinking_off(text, agp_on, allow_tools).0;
+                    }
+                } else if th.off
+                    && st.dialect == Dialect::Glm
+                    && !images.is_empty()
+                    && image_model(st) == crate::vision::Model::Glm53v
+                    && !cfm_on
+                {
+                    text = dialect::glm_thinking_off(text, agp_on);
                 }
                 let ids = st
                     .tok
@@ -3668,6 +3725,247 @@ mod http_tokenize_chat_tests {
         assert_eq!(status, 200);
         let sse_hidden = String::from_utf8(raw_hidden).unwrap();
         assert!(!sse_hidden.contains("\"logprobs\":{\"content\":["), "hidden reasoning leaked via logprobs: {sse_hidden}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn inkling_effort_none_prefills_content_and_streams_immediately() {
+        let tok = crate::tok::prefix_tests::fixture(true);
+        let dir = std::env::temp_dir().join(format!("g6front-ink-none-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        tok.tk.save(dir.join("tokenizer.json"), false).unwrap();
+        std::fs::write(
+            dir.join("chat_template.jinja"),
+            "{%- set eff = reasoning_effort if reasoning_effort is defined and reasoning_effort is not none else 0.9 -%}\
+             <|message_system|><|content_text|>Thinking effort level: {{ 0 if eff == 'none' else eff }}<|end_message|>\
+             {% for m in messages %}<|message_user|><|content_text|>\
+             {% if m.content is string %}{{ m.content }}{% else %}{% for p in m.content %}{{ p.text }}{% endfor %}{% endif %}\
+             <|end_message|>{% endfor %}",
+        )
+        .unwrap();
+        let template = crate::template::ChatTemplate::load(&dir, tok.eos_token.clone(), tok.pad_token.clone()).unwrap();
+        let grammars = crate::grammar::Grammars::load(&dir, tok.vocab_size).unwrap();
+        let reply: Vec<u32> = "ok".bytes().map(|b| tok.tk.token_to_id(&(b as char).to_string()).unwrap()).collect();
+        let (engine, gens) = fake_engine(reply).await;
+        let st: &'static State = Box::leak(Box::new(State {
+            tok,
+            template: Some(template),
+            dialect: Dialect::Inkling,
+            ds_effort: dialect::DS_DEFAULT_EFFORT,
+            ds_thinking_default: true,
+            forced_tool_thinking: false,
+            ink_effort: None,
+            engine,
+            served: vec!["inkling-2-mini".into()],
+            model_name: "inkling-2-mini".into(),
+            model_dir: dir.to_string_lossy().into_owned(),
+            reasoning_fields: &["reasoning_content"],
+            prompt_tokens_details: true,
+            max_model_len_override: 0,
+            default_max_tokens: 0,
+            share_tokens: 0,
+            clamp_max_tokens: false,
+            thinking: thinking::Defaults { effort: None, budget: sampling::Limit::Tokens(0), allow_off: true },
+            grammars,
+            emit_undeclared: true,
+            guard: guard::Config::default(),
+            penalties: sampling::Penalties::default(),
+            boost: None,
+            sequence: None,
+            started: now_secs(),
+            supervisor: None,
+            sessions: None,
+            voices_dir: crate::tts::default_voices_dir(),
+        }));
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (sock, peer) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req| route(st, req, peer));
+                    let _ = hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(sock), svc).await;
+                });
+            }
+        });
+        let json_ids = |v: &Value| -> Vec<u32> {
+            v.as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as u32).collect()
+        };
+        let base_prompt = "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>hi<|end_message|>";
+        let text_opener_ids = st.tok.aencode("<|message_model|><|content_text|>".into(), false).await.unwrap();
+        let think_opener_ids =
+            st.tok.aencode("<|message_model|><|content_thinking|><|end_message|>".into(), false).await.unwrap();
+        let expected_no_tools =
+            st.tok.aencode(format!("{base_prompt}<|message_model|><|content_text|>"), false).await.unwrap();
+        let expected_with_tools = st
+            .tok
+            .aencode(format!("{base_prompt}<|message_model|><|content_thinking|><|end_message|>"), false)
+            .await
+            .unwrap();
+        assert!(expected_no_tools.ends_with(&text_opener_ids));
+        assert!(expected_with_tools.ends_with(&think_opener_ids));
+        assert_ne!(expected_no_tools, expected_with_tools);
+
+        // 1. Streaming without tools + chat_template_kwargs effort=none: prompt ends with <|message_model|><|content_text|>
+        //    and raw text reply "ok" streams immediately as content with zero reasoning.
+        let (status, raw) = post_raw(
+            addr,
+            "/v1/chat/completions",
+            &json!({
+                "model": "inkling-2-mini",
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 8,
+                "stream": true,
+                "chat_template_kwargs": {"reasoning_effort": "none"}
+            }),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let sse = String::from_utf8(raw).unwrap();
+        assert!(sse.contains("\"content\":\"ok\""), "effort=none streaming failed to emit content: {sse}");
+        assert!(!sse.contains("\"reasoning_content\""), "effort=none leaked reasoning: {sse}");
+        let sent_ids_0 = json_ids(gens.lock().unwrap()[0].get("prompt").unwrap());
+        assert_eq!(sent_ids_0, expected_no_tools, "chat prompt must end with Inkling text opener");
+        // Verify /tokenize matches the prefilled prompt ID-for-ID (for requests without response_format hints)
+        let (tstatus, traw) = post_raw(
+            addr,
+            "/tokenize",
+            &json!({
+                "model": "inkling-2-mini",
+                "messages": [{"role": "user", "content": "hi"}],
+                "chat_template_kwargs": {"reasoning_effort": "none"}
+            }),
+        )
+        .await;
+        assert_eq!(tstatus, 200);
+        let tok_json: Value = serde_json::from_slice(&traw).unwrap();
+        assert_eq!(tok_json["count"].as_u64().unwrap() as usize, expected_no_tools.len());
+        assert_eq!(json_ids(&tok_json["tokens"]), expected_no_tools);
+
+        // 2. Non-streaming with top-level reasoning_effort=none and tools offered: prompt ends with empty thinking block
+        let tools_def = json!([{"type": "function", "function": {"name": "ping", "parameters": {}}}]);
+        let (status2, raw2) = post_raw(
+            addr,
+            "/v1/chat/completions",
+            &json!({
+                "model": "inkling-2-mini",
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": tools_def,
+                "max_tokens": 8,
+                "stream": false,
+                "reasoning_effort": "none"
+            }),
+        )
+        .await;
+        assert_eq!(status2, 200);
+        let resp2: Value = serde_json::from_slice(&raw2).unwrap();
+        assert_eq!(resp2["choices"][0]["message"]["content"], "ok");
+        assert!(resp2["choices"][0]["message"]["reasoning_content"].is_null());
+        let sent_ids_1 = json_ids(gens.lock().unwrap()[1].get("prompt").unwrap());
+        assert_eq!(sent_ids_1, expected_with_tools, "chat prompt with tools must end with empty thinking block");
+        let (tstatus2, traw2) = post_raw(
+            addr,
+            "/tokenize",
+            &json!({
+                "model": "inkling-2-mini",
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": tools_def,
+                "reasoning_effort": "none"
+            }),
+        )
+        .await;
+        assert_eq!(tstatus2, 200);
+        let tok_json2: Value = serde_json::from_slice(&traw2).unwrap();
+        assert_eq!(json_ids(&tok_json2["tokens"]), expected_with_tools);
+
+        // 3. Tools offered with tool_choice="none": selects the text opener rather than empty thinking block
+        let (tstatus3, traw3) = post_raw(
+            addr,
+            "/tokenize",
+            &json!({
+                "model": "inkling-2-mini",
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": tools_def,
+                "tool_choice": "none",
+                "reasoning_effort": "none"
+            }),
+        )
+        .await;
+        assert_eq!(tstatus3, 200);
+        let tok_json3: Value = serde_json::from_slice(&traw3).unwrap();
+        assert_eq!(json_ids(&tok_json3["tokens"]), expected_no_tools);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tokenize_non_inkling_leaves_tool_choice_unvalidated() {
+        let tok = crate::tok::prefix_tests::fixture(true);
+        let dir = std::env::temp_dir().join(format!("g6front-hf-tok-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        tok.tk.save(dir.join("tokenizer.json"), false).unwrap();
+        std::fs::write(
+            dir.join("chat_template.jinja"),
+            "{% for m in messages %}{{ m.role }}: {{ m.content }}\n{% endfor %}{% if add_generation_prompt %}assistant:{% endif %}",
+        )
+        .unwrap();
+        let template = crate::template::ChatTemplate::load(&dir, tok.eos_token.clone(), tok.pad_token.clone()).unwrap();
+        let grammars = crate::grammar::Grammars::load(&dir, tok.vocab_size).unwrap();
+        let (engine, _gens) = fake_engine(vec![]).await;
+        let st: &'static State = Box::leak(Box::new(State {
+            tok,
+            template: Some(template),
+            dialect: Dialect::Hf,
+            ds_effort: dialect::DS_DEFAULT_EFFORT,
+            ds_thinking_default: true,
+            forced_tool_thinking: false,
+            ink_effort: None,
+            engine,
+            served: vec!["hf-test".into()],
+            model_name: "hf-test".into(),
+            model_dir: dir.to_string_lossy().into_owned(),
+            reasoning_fields: &["reasoning_content"],
+            prompt_tokens_details: true,
+            max_model_len_override: 0,
+            default_max_tokens: 0,
+            share_tokens: 0,
+            clamp_max_tokens: false,
+            thinking: thinking::Defaults { effort: None, budget: sampling::Limit::Tokens(0), allow_off: true },
+            grammars,
+            emit_undeclared: true,
+            guard: guard::Config::default(),
+            penalties: sampling::Penalties::default(),
+            boost: None,
+            sequence: None,
+            started: now_secs(),
+            supervisor: None,
+            sessions: None,
+            voices_dir: crate::tts::default_voices_dir(),
+        }));
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (sock, peer) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req| route(st, req, peer));
+                    let _ = hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(sock), svc).await;
+                });
+            }
+        });
+        // Non-Inkling /tokenize must remain unchanged: tool_choice="required" without tools still previews tokens (200)
+        let (status, raw) = post_raw(
+            addr,
+            "/tokenize",
+            &json!({
+                "model": "hf-test",
+                "messages": [{"role": "user", "content": "hi"}],
+                "tool_choice": "required"
+            }),
+        )
+        .await;
+        assert_eq!(status, 200, "HF /tokenize should not reject tool_choice without tools: {}", String::from_utf8_lossy(&raw));
+        let tok_json: Value = serde_json::from_slice(&raw).unwrap();
+        assert!(tok_json["count"].as_u64().unwrap() > 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -519,6 +519,15 @@ pub fn hf_thinking_off(mut text: String, add_generation_prompt: bool) -> String 
     text
 }
 
+/// Close an unclosed generation-prompt `<think>` block when thinking is off on GLM-5.3 vision (`glm53v`),
+/// matching `...<|assistant|><think></think>` so both streaming and non-streaming replies emit `content` directly.
+pub fn glm_thinking_off(mut text: String, add_generation_prompt: bool) -> String {
+    if add_generation_prompt && pyjson::py_rstrip(&text).ends_with("<think>") {
+        text.push_str("</think>");
+    }
+    text
+}
+
 /// What a forced `tool_choice` puts at the start of the reply on `--dialect hf`: a standard JSON `<tool_call>` block.
 pub fn hf_forced_text(name: Option<&str>) -> String {
     match name {
@@ -707,6 +716,29 @@ pub fn resolve_inkling(
         Some(n) => (Limit::Tokens(n as u64), true),
     };
     Ok((Thinking { effort: None, budget, budget_explicit, off: false }, effort))
+}
+
+/// Prefill the non-thinking turn opener on `--dialect inkling` when thinking is turned off (`reasoning_effort: "none"`
+/// / `0` / `enable_thinking: false`). Inkling's template ends at `<|end_message|>`, so the model often opens a
+/// `<|content_thinking|>` block anyway even at effort 0; with `include_reasoning = false`, those hidden tokens inflate
+/// TTFT or exhaust `max_tokens` before any content is emitted.
+/// - Without tools (or `tool_choice: "none"`): append `<|message_model|><|content_text|>` directly so generation begins
+///   immediately inside the answer channel (caller sets `InkParser::content_first()`).
+/// - With tools offered (`tool_choice: "auto"`): append an empty thinking block
+///   `<|message_model|><|content_thinking|><|end_message|>` so the model can open either `<|content_text|>` or
+///   `<|content_invoke_tool_json|>` immediately without spending tokens thinking.
+/// Returns `(text, content_first)`.
+pub fn ink_thinking_off(mut text: String, add_generation_prompt: bool, allow_tools: bool) -> (String, bool) {
+    if !add_generation_prompt {
+        return (text, false);
+    }
+    if allow_tools {
+        text.push_str("<|message_model|><|content_thinking|><|end_message|>");
+        (text, false)
+    } else {
+        text.push_str("<|message_model|><|content_text|>");
+        (text, true)
+    }
 }
 
 /// What a forced `tool_choice` puts at the start of the reply on `--dialect inkling`: the start of a JSON tool-call
@@ -1127,6 +1159,15 @@ mod tests {
             "<|im_start|>assistant\n<think>\n\n</think>\n\n"
         );
         assert_eq!(hf_thinking_off("<|im_start|>assistant\n<think>".into(), false), "<|im_start|>assistant\n<think>");
+        assert_eq!(
+            glm_thinking_off("[gMASK]<sop><|user|><|begin_of_image|><|image|><|end_of_image|>hi<|assistant|><think>".into(), true),
+            "[gMASK]<sop><|user|><|begin_of_image|><|image|><|end_of_image|>hi<|assistant|><think></think>"
+        );
+        assert_eq!(
+            glm_thinking_off("<|assistant|><think></think>".into(), true),
+            "<|assistant|><think></think>"
+        );
+        assert_eq!(glm_thinking_off("<|assistant|><think>".into(), false), "<|assistant|><think>");
         assert_eq!(hf_forced_text(Some("foo")), "<tool_call>\n{\"name\": \"foo\", \"arguments\": ");
         assert_eq!(hf_forced_text(None), "<tool_call>\n{\"name\": \"");
     }
@@ -1321,5 +1362,20 @@ mod tests {
         assert_eq!(hy4_forced_text(Some("get_weather")), "<tool_calls:opensource><tool_call:opensource>get_weather");
         assert_eq!(hy4_served_names(Path::new("/models/Hy4-flash")), ["hy4-flash", "hy4", "Hy4-flash"]);
         assert_eq!(hy4_served_names(Path::new("/models/hy4/")), ["hy4-flash", "hy4"]);
+    }
+
+    #[test]
+    fn ink_thinking_off_prefills_content_or_empty_thinking_for_tools() {
+        let base = "<|message_user|><|content_text|>hi<|end_message|>";
+        assert_eq!(
+            ink_thinking_off(base.into(), true, false),
+            (format!("{base}<|message_model|><|content_text|>"), true)
+        );
+        assert_eq!(
+            ink_thinking_off(base.into(), true, true),
+            (format!("{base}<|message_model|><|content_thinking|><|end_message|>"), false)
+        );
+        assert_eq!(ink_thinking_off(base.into(), false, false), (base.to_string(), false));
+        assert_eq!(ink_thinking_off(base.into(), false, true), (base.to_string(), false));
     }
 }

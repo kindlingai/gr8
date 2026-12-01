@@ -24,6 +24,7 @@
 pub mod codebook;
 pub mod compact;
 pub mod dflash2;
+pub mod dr3;
 pub mod ds41;
 pub mod embed_plan;
 pub mod ernie55;
@@ -41,6 +42,7 @@ pub mod records;
 pub mod release;
 pub mod sha256;
 mod sys;
+pub mod tts_plan;
 pub mod v2plan;
 pub mod xxh64;
 
@@ -515,12 +517,22 @@ pub unsafe extern "C" fn g6l_release_plan(dense_dir: *const c_char, v2_dir: *con
     let r = (|| {
         let kvb_fp8 = kvb_fp8()?;
         let kvb_rot = kvb_rot();
-        if kvb_fp8 && kvb_rot { return Err("GR8_KV4_FOLD=1 cannot combine with GR8_KVB=fp8".into()); }
+        // Pre-transpose L*.kv_b.uk when prefill does not assemble QO/pair-owner BF16 copies from L*.kv_b.uk (PF_OWN < 3).
+        let kvb_uk_t = qo == 0 && gr8knobs::PF_OWN.get() < 3;
+        // On TP=2 non-QO, omit duplicate prefill copies (.mx.codes/.scales and raw BF16) of q_a, kv_a, idx.wq_b,
+        // idx.wk, idx.weights_proj, router.w and let prefill unpack the single full decode record (.gv) on the fly.
+        let gv_only = nr == 2 && qo == 0;
+        // Shard replicated decode GEMV records (.mx.gv) only when the split knob is explicitly enabled, so callers whose
+        // default is split-off (e.g. m4sim) still get full decode records when unset.
+        let qs_qa = !gv_only && nr > 1 && gr8knobs::QA_SPLIT.get().is_some_and(|v| v > 0);
+        let qs_iq = !gv_only && nr > 1 && gr8knobs::IDXQ_SPLIT.get() == Some(true);
+        let qs_mtp = nr > 1 && gr8knobs::MTP_SPLIT.get() == Some(true);
         let layout_path: Option<String> = cstr(layout);
         let layout = cstr(layout).map(|p| layout::Layout::read(&p)).transpose()?;
         let (img, table) = release::plan(&arg(dense_dir, "dense dir")?, &arg(v2_dir, "v2 dir")?, &arg(slices_dir, "slices dir")?,
                                          &arg(widths, "width manifest")?, nr as usize, rank as usize, layout.as_ref(),
-                                         release::Opts { qo: qo != 0, trellis: trellis != 0, kvb_fp8, kvb_rot })?;
+                                         release::Opts { qo: qo != 0, trellis: trellis != 0, kvb_fp8, kvb_rot, kvb_uk_t,
+                                                         qs_qa, qs_iq, qs_mtp, gv_only })?;
         let out = arg(out_manifest, "output manifest")?;
         std::fs::write(&out, img.manifest()).map_err(|e| format!("{out}: {e}"))?;
         if rank == 0 {
@@ -536,8 +548,50 @@ pub unsafe extern "C" fn g6l_release_plan(dense_dir: *const c_char, v2_dir: *con
                                 arg(widths, "width manifest")?);
         let lp = layout_path.clone().unwrap_or_default();
         let key_text = format!("release dense={de} v2={v2} slices={sl} widths={wd} nr={nr} rank={rank} qo={qo} trellis={trellis} \
-                                kvb_fp8={kvb_fp8} kvb_rot={kvb_rot} layout={lp:?}\n{}\n{}", img.manifest(),
+                                kvb_fp8={kvb_fp8} kvb_rot={kvb_rot} kvb_uk_t={kvb_uk_t} qs_qa={qs_qa} qs_iq={qs_iq} qs_mtp={qs_mtp} gv_only={gv_only} layout={lp:?}\n{}\n{}", img.manifest(),
                                gencache::source_identity(&[&de, &v2, &sl, &wd, &lp]));
+        img.cache = gencache::GenCache::from_env(&key_text);
+        Ok::<_, String>(img)
+    })();
+    match r {
+        Ok(img) => Box::into_raw(Box::new((img, t0))) as *mut c_void,
+        Err(e) => {
+            write_err(err, errlen, &e);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Plans the TP=1 trellis expert image of a Drama 3 (`fish_omni`) exlr8 release directory (src/dr3.rs).
+///
+/// # Safety
+/// `release_dir` and `manifest_name` must be valid NUL-terminated C strings; `layout` and `out_manifest` may be NULL or
+/// empty; `err` must hold `errlen` bytes when non-null.
+#[no_mangle]
+pub unsafe extern "C" fn g6l_dr3_plan(
+    release_dir: *const c_char,
+    manifest_name: *const c_char,
+    layout: *const c_char,
+    out_manifest: *const c_char,
+    err: *mut c_char,
+    errlen: usize,
+) -> *mut c_void {
+    let t0 = Instant::now();
+    let arg = |p: *const c_char, what: &str| cstr(p).ok_or_else(|| format!("g6l_dr3_plan: missing {what}"));
+    let r = (|| {
+        let dir = arg(release_dir, "release dir")?;
+        let man = arg(manifest_name, "manifest name")?;
+        let lp = cstr(layout);
+        let mut img = dr3::plan(&dir, &man, lp.as_deref())?;
+        if let Some(out) = cstr(out_manifest) {
+            std::fs::write(&out, img.manifest()).map_err(|e| format!("{out}: {e}"))?;
+        }
+        let lp_str = lp.unwrap_or_default();
+        let key_text = format!(
+            "dr3 dir={dir} manifest={man} layout={lp_str:?}\n{}\n{}",
+            img.manifest(),
+            gencache::source_identity(&[&dir, &man, &lp_str])
+        );
         img.cache = gencache::GenCache::from_env(&key_text);
         Ok::<_, String>(img)
     })();
@@ -1042,6 +1096,287 @@ pub unsafe extern "C" fn g6l_embed_decode_bf16(
 pub unsafe extern "C" fn g6l_embed_close(h: *mut c_void) {
     if !h.is_null() {
         drop(Box::from_raw(h as *mut embed_plan::EmbedRelease));
+    }
+}
+
+/// Opens a Drama 3 (`fish_omni`) TTS release directory for `g6tts`.
+/// `manifest_name` may be NULL or "" when experts are stored in dense `FP8_BLOCK` files (`dev-ref`).
+///
+/// # Safety
+/// `release_dir` must be a valid NUL-terminated C string; `manifest_name` may be NULL; `err` holds `errlen` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn g6l_tts_open(
+    release_dir: *const c_char,
+    manifest_name: *const c_char,
+    verify_checksums: i32,
+    err: *mut c_char,
+    errlen: usize,
+) -> *mut c_void {
+    if release_dir.is_null() {
+        write_err(err, errlen, "g6l_tts_open: null release_dir");
+        return std::ptr::null_mut();
+    }
+    let dir = match CStr::from_ptr(release_dir).to_str() {
+        Ok(s) => s,
+        Err(_) => {
+            write_err(err, errlen, "g6l_tts_open: non-UTF-8 release_dir");
+            return std::ptr::null_mut();
+        }
+    };
+    let manifest = cstr(manifest_name);
+    match tts_plan::TtsRelease::open(dir, manifest.as_deref(), verify_checksums != 0) {
+        Ok(rel) => Box::into_raw(Box::new(rel)) as *mut c_void,
+        Err(e) => {
+            write_err(err, errlen, &e);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Returns the discovered dense profile name (e.g. `"fish_omni"`).
+///
+/// # Safety
+/// `h` must come from `g6l_tts_open`.
+#[no_mangle]
+pub unsafe extern "C" fn g6l_tts_profile(h: *const c_void) -> *const c_char {
+    if h.is_null() {
+        return std::ptr::null();
+    }
+    let rel = &*(h as *const tts_plan::TtsRelease);
+    rel.embed.profile.as_ptr()
+}
+
+/// Returns the number of dense/vocab items discovered in the TTS release.
+///
+/// # Safety
+/// `h` must come from `g6l_tts_open`.
+#[no_mangle]
+pub unsafe extern "C" fn g6l_tts_dense_item_count(h: *const c_void) -> usize {
+    if h.is_null() {
+        return 0;
+    }
+    let rel = &*(h as *const tts_plan::TtsRelease);
+    rel.embed.items.len()
+}
+
+/// Populates `*out` with metadata for dense item `idx` (same struct as `g6l_embed_item_info`).
+///
+/// # Safety
+/// `h` must come from `g6l_tts_open`; `out` must be non-null.
+#[no_mangle]
+pub unsafe extern "C" fn g6l_tts_dense_item_info(h: *const c_void, idx: usize, out: *mut G6lEmbedItem) -> i32 {
+    if h.is_null() || out.is_null() {
+        return 1;
+    }
+    let rel = &*(h as *const tts_plan::TtsRelease);
+    g6l_embed_item_info(&rel.embed as *const embed_plan::EmbedRelease as *const c_void, idx, out)
+}
+
+/// Reads raw component `comp` of dense item `idx` via `pread`.
+///
+/// # Safety
+/// `h` must come from `g6l_tts_open`; `dst` must hold `dst_bytes` writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn g6l_tts_dense_read_component(
+    h: *const c_void,
+    idx: usize,
+    comp: usize,
+    dst: *mut c_void,
+    dst_bytes: usize,
+    err: *mut c_char,
+    errlen: usize,
+) -> i32 {
+    if h.is_null() {
+        return write_err(err, errlen, "g6l_tts_dense_read_component: null handle");
+    }
+    let rel = &*(h as *const tts_plan::TtsRelease);
+    g6l_embed_read_component(
+        &rel.embed as *const embed_plan::EmbedRelease as *const c_void,
+        idx,
+        comp,
+        dst,
+        dst_bytes,
+        err,
+        errlen,
+    )
+}
+
+/// Decodes dense matrix item `idx` into row-major BF16 bytes `[out, inp]`.
+///
+/// # Safety
+/// `h` must come from `g6l_tts_open`; `dst` must hold `out * inp * 2` writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn g6l_tts_dense_decode_bf16(
+    h: *const c_void,
+    idx: usize,
+    dst: *mut c_void,
+    dst_bytes: usize,
+    threads: u32,
+    err: *mut c_char,
+    errlen: usize,
+) -> i32 {
+    if h.is_null() {
+        return write_err(err, errlen, "g6l_tts_dense_decode_bf16: null handle");
+    }
+    let rel = &*(h as *const tts_plan::TtsRelease);
+    g6l_embed_decode_bf16(
+        &rel.embed as *const embed_plan::EmbedRelease as *const c_void,
+        idx,
+        dst,
+        dst_bytes,
+        threads,
+        err,
+        errlen,
+    )
+}
+
+/// Decodes dense matrix item `idx` into row-major FP16 bytes `[out, inp]`.
+///
+/// # Safety
+/// `h` must come from `g6l_tts_open`; `dst` must hold `out * inp * 2` writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn g6l_tts_dense_decode_f16(
+    h: *const c_void,
+    idx: usize,
+    dst: *mut c_void,
+    dst_bytes: usize,
+    threads: u32,
+    err: *mut c_char,
+    errlen: usize,
+) -> i32 {
+    if h.is_null() || (dst.is_null() && dst_bytes > 0) {
+        return write_err(err, errlen, "g6l_tts_dense_decode_f16: null argument");
+    }
+    let rel = &*(h as *const tts_plan::TtsRelease);
+    let buf = if dst_bytes == 0 {
+        &mut []
+    } else {
+        std::slice::from_raw_parts_mut(dst as *mut u8, dst_bytes)
+    };
+    match rel.embed.decode_f16(idx, buf, threads as usize) {
+        Ok(()) => 0,
+        Err(e) => write_err(err, errlen, &e),
+    }
+}
+
+/// Decodes dense matrix item `idx` into row-major FP32 bytes `[out, inp]`.
+///
+/// # Safety
+/// `h` must come from `g6l_tts_open`; `dst` must hold `out * inp * 4` writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn g6l_tts_dense_decode_f32(
+    h: *const c_void,
+    idx: usize,
+    dst: *mut c_void,
+    dst_bytes: usize,
+    threads: u32,
+    err: *mut c_char,
+    errlen: usize,
+) -> i32 {
+    if h.is_null() || (dst.is_null() && dst_bytes > 0) {
+        return write_err(err, errlen, "g6l_tts_dense_decode_f32: null argument");
+    }
+    let rel = &*(h as *const tts_plan::TtsRelease);
+    let buf = if dst_bytes == 0 {
+        &mut []
+    } else {
+        std::slice::from_raw_parts_mut(dst as *mut u8, dst_bytes)
+    };
+    match rel.embed.decode_f32(idx, buf, threads as usize) {
+        Ok(()) => 0,
+        Err(e) => write_err(err, errlen, &e),
+    }
+}
+
+/// Returns the expert store kind for `layer`: 0 = FP8_BLOCK dense records, 1 = trellis, -1 = none.
+///
+/// # Safety
+/// `h` must come from `g6l_tts_open`.
+#[no_mangle]
+pub unsafe extern "C" fn g6l_tts_expert_store(h: *const c_void, layer: u32) -> i32 {
+    if h.is_null() {
+        return -1;
+    }
+    let rel = &*(h as *const tts_plan::TtsRelease);
+    rel.expert_store(layer as usize)
+}
+
+/// Decodes expert `expert` (0..n_routed-1, or n_routed for shared) projection `proj` (0=gate, 1=up, 2=down)
+/// of `layer` to row-major FP16 `[out, inp]` bytes in `dst`.
+///
+/// # Safety
+/// `h` must come from `g6l_tts_open`; `dst` must hold `out * inp * 2` writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn g6l_tts_expert_decode_f16(
+    h: *const c_void,
+    layer: u32,
+    expert: u32,
+    proj: u32,
+    dst: *mut c_void,
+    dst_bytes: usize,
+    err: *mut c_char,
+    errlen: usize,
+) -> i32 {
+    if h.is_null() || (dst.is_null() && dst_bytes > 0) {
+        return write_err(err, errlen, "g6l_tts_expert_decode_f16: null argument");
+    }
+    let rel = &*(h as *const tts_plan::TtsRelease);
+    let buf = if dst_bytes == 0 {
+        &mut []
+    } else {
+        std::slice::from_raw_parts_mut(dst as *mut u8, dst_bytes)
+    };
+    match rel.expert_decode_f16(layer as usize, expert as usize, proj as usize, buf) {
+        Ok(()) => 0,
+        Err(e) => write_err(err, errlen, &e),
+    }
+}
+
+/// Reads raw FP8_BLOCK bytes (`fp8` U8 + `scale` F32) for a store-0 expert projection.
+///
+/// # Safety
+/// `h` must come from `g6l_tts_open`; `dst_fp8` and `dst_scale` must be writable buffers of exact component sizes.
+#[no_mangle]
+pub unsafe extern "C" fn g6l_tts_expert_read_fp8(
+    h: *const c_void,
+    layer: u32,
+    expert: u32,
+    proj: u32,
+    dst_fp8: *mut c_void,
+    fp8_bytes: usize,
+    dst_scale: *mut c_void,
+    scale_bytes: usize,
+    err: *mut c_char,
+    errlen: usize,
+) -> i32 {
+    if h.is_null() || (dst_fp8.is_null() && fp8_bytes > 0) || (dst_scale.is_null() && scale_bytes > 0) {
+        return write_err(err, errlen, "g6l_tts_expert_read_fp8: null argument");
+    }
+    let rel = &*(h as *const tts_plan::TtsRelease);
+    let b_fp8 = if fp8_bytes == 0 {
+        &mut []
+    } else {
+        std::slice::from_raw_parts_mut(dst_fp8 as *mut u8, fp8_bytes)
+    };
+    let b_sc = if scale_bytes == 0 {
+        &mut []
+    } else {
+        std::slice::from_raw_parts_mut(dst_scale as *mut u8, scale_bytes)
+    };
+    match rel.expert_read_fp8(layer as usize, expert as usize, proj as usize, b_fp8, b_sc) {
+        Ok(()) => 0,
+        Err(e) => write_err(err, errlen, &e),
+    }
+}
+
+/// Frees a handle returned by `g6l_tts_open`.
+///
+/// # Safety
+/// `h` must come from `g6l_tts_open` and must not be used again.
+#[no_mangle]
+pub unsafe extern "C" fn g6l_tts_close(h: *mut c_void) {
+    if !h.is_null() {
+        drop(Box::from_raw(h as *mut tts_plan::TtsRelease));
     }
 }
 

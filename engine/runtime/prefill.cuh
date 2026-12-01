@@ -56,9 +56,17 @@
 #include "dtr_find.h"
 #include "cp_pf_tail.h"
 #include "pf_slots.h"
+#if !G6_MODEL_FLASH && !G6_MODEL_DS41
+#include "comm_fp8.cuh"
+#endif
 
 namespace g6rt
 {
+
+#if !G6_MODEL_FLASH && !G6_MODEL_DS41
+static_assert(glue::RN_COLS % g6comm::BLK == 0, "comm_fp8: RN_COLS must be a multiple of 128");
+static_assert(glue::RN_T % 32 == 0, "comm_fp8: RN_T must be a multiple of warp size (32)");
+#endif
 
 __global__ void k_set_step(u64* cell, u64 v) { if (threadIdx.x == 0) *cell = v; }
 // row `row` of src [.][HID] fp16 -> dst row 0 (not used by the step itself; test helper). grid 1, block 256.
@@ -83,6 +91,12 @@ __global__ void __launch_bounds__(128) k_put_publish_n(const uint4* src, g6::Fab
 // any load. The table checks every value: nothing is left to check here.
 inline void pf_env_check()
 {
+    const bool comm_fp8 = knob::comm_fp8();
+#if G6_MODEL_FLASH || G6_MODEL_DS41
+    if (comm_fp8) die("GR8_COMM_FP8 is only supported on GLM-5.3");
+#else
+    (void)comm_fp8;
+#endif
     (void)knob::pf_draft_share();
     (void)knob::pf_qp_early();       // GR8_PF_OWN=4 (qp.cuh)
     (void)knob::pf_qp_warm();
@@ -104,6 +118,52 @@ inline int pf_draft_share()
 __host__ __device__ inline int pf_r0(int M, int p, int nr) { return p * M / nr; }          // first row of rank p
 __host__ __device__ inline int pf_rows(int M, int p, int nr) { return pf_r0(M, p + 1, nr) - pf_r0(M, p, nr); }
 __host__ __device__ inline size_t pf_ss(const g6::FabricDev& f) { return (f.stride / f.nr) & ~size_t(255); }
+
+#if !G6_MODEL_FLASH && !G6_MODEL_DS41
+inline bool pf_comm_ag_fp8() { return knob::comm_fp8(); }
+inline int pf_comm_ag_row_bytes() { return pf_comm_ag_fp8() ? g6comm::FP8_ROW : HID * 2; }
+
+// Same fixed-order cluster RMSNorm as glue::cluster_rms_store, writing block-128 E4M3 to out2_wire_row
+// and storing the exact register-dequantized FP16 locally to out_row so every rank holds bit-identical rows.
+__device__ __forceinline__ void pf_cluster_rms_store_fp8(const float (&x)[8], const __nv_bfloat16* w, float eps,
+                                                         __half* out_row, int col0, char* out2_wire_row)
+{
+    __shared__ float wsum[glue::RN_T / 32];
+    __shared__ float cta_ss;
+    float ss = 0.f;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) ss = fmaf(x[k], x[k], ss);
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+    if ((threadIdx.x & 31) == 0) wsum[threadIdx.x >> 5] = ss;
+    __syncthreads();
+    if (threadIdx.x == 0)
+    {
+        float t = 0.f;
+        #pragma unroll
+        for (int i = 0; i < glue::RN_T / 32; ++i) t += wsum[i];
+        cta_ss = t;
+    }
+    cooperative_groups::cluster_group cl = cooperative_groups::this_cluster();
+    cl.sync();
+    float tot = 0.f;
+    #pragma unroll
+    for (int r = 0; r < glue::RN_CL; ++r) tot += *cl.map_shared_rank(&cta_ss, r);
+    const float inv = rsqrtf(tot * (1.f / HID) + eps);
+    const uint4 wv = *reinterpret_cast<const uint4*>(w + col0);
+    float wf[8];
+    glue::bf16x8_to_f(wv, wf);
+    float y[8], yq[8];
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) y[k] = x[k] * inv * wf[k];
+    g6comm::store_fp8_row_blk(y, out2_wire_row, col0, yq);
+    *reinterpret_cast<uint4*>(out_row + col0) = g6comm::pack_fp16x8(yq);
+    cl.sync();   // peers may still be reading our cta_ss
+}
+#else
+inline bool pf_comm_ag_fp8() { return false; }
+inline int pf_comm_ag_row_bytes() { return HID * 2; }
+#endif
 
 // partial [M][6144] BF16 -> slice p of the send slot of collective c (rows of rank p at p * ss), then the doorbell.
 // grid PF_PUT, block 128.
@@ -170,6 +230,7 @@ struct RsNormArgs
     unsigned* ticket;             // of collective c + 1
     bool ag = true;               // false: no AG rows and no doorbell of c + 1 (GR8_PF_OWN sends records there instead)
     glue::SteerArgs steer{};
+    bool comm_ag = false;         // GR8_COMM_FP8=1: block-128 E4M3 all-gather rows (GLM-5.3)
 };
 // grid (RN_CL, max(rows, 1)), block RN_T: k_ar_add_norm on this rank's rows (same op order), the normed row also
 // into the send slot of collective c + 1 (row j of the rank at j * 6144), then the doorbell of c + 1
@@ -198,8 +259,18 @@ __global__ void __cluster_dims__(glue::RN_CL, 1, 1) __launch_bounds__(glue::RN_T
         x[4] += r1.x; x[5] += r1.y; x[6] += r1.z; x[7] += r1.w;
         r[0] = make_float4(x[0], x[1], x[2], x[3]);
         r[1] = make_float4(x[4], x[5], x[6], x[7]);
-        __half* ag = a.ag ? reinterpret_cast<__half*>(glue::send_slot(a.f, step, a.c + 1)) + (size_t)j * HID : nullptr;
-        glue::cluster_rms_store(x, a.w, a.eps, a.out + (size_t)m * HID, col0, ag);
+#if !G6_MODEL_FLASH && !G6_MODEL_DS41
+        if (a.ag && a.comm_ag)
+        {
+            char* agw = glue::send_slot(a.f, step, a.c + 1) + (size_t)j * g6comm::FP8_ROW;
+            pf_cluster_rms_store_fp8(x, a.w, a.eps, a.out + (size_t)m * HID, col0, agw);
+        }
+        else
+#endif
+        {
+            __half* ag = a.ag ? reinterpret_cast<__half*>(glue::send_slot(a.f, step, a.c + 1)) + (size_t)j * HID : nullptr;
+            glue::cluster_rms_store(x, a.w, a.eps, a.out + (size_t)m * HID, col0, ag);
+        }
     }
 #ifdef PF_RNPUB
     // rows < 1 launches one cluster with no stores and no cluster barrier: nothing to order, only its ticket
@@ -315,13 +386,26 @@ __global__ void __launch_bounds__(glue::RN_CL * glue::RN_T) k_rs_add_norm_w(RsNo
         uint4 wv = *reinterpret_cast<const uint4*>(a.w + col0);
         float wf[8];
         glue::bf16x8_to_f(wv, wf);
-        uint4 o;
-        o.x = pack_h2(x[0] * inv * wf[0], x[1] * inv * wf[1]);
-        o.y = pack_h2(x[2] * inv * wf[2], x[3] * inv * wf[3]);
-        o.z = pack_h2(x[4] * inv * wf[4], x[5] * inv * wf[5]);
-        o.w = pack_h2(x[6] * inv * wf[6], x[7] * inv * wf[7]);
-        *reinterpret_cast<uint4*>(a.out + (size_t)m * HID + col0) = o;
-        if (a.ag) *reinterpret_cast<uint4*>(reinterpret_cast<__half*>(glue::send_slot(a.f, step, a.c + 1)) + (size_t)j * HID + col0) = o;
+#if !G6_MODEL_FLASH && !G6_MODEL_DS41
+        if (a.ag && a.comm_ag)
+        {
+            float y[8], yq[8];
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) y[k] = x[k] * inv * wf[k];
+            g6comm::store_fp8_row_blk(y, glue::send_slot(a.f, step, a.c + 1) + (size_t)j * g6comm::FP8_ROW, col0, yq);
+            *reinterpret_cast<uint4*>(a.out + (size_t)m * HID + col0) = g6comm::pack_fp16x8(yq);
+        }
+        else
+#endif
+        {
+            uint4 o;
+            o.x = pack_h2(x[0] * inv * wf[0], x[1] * inv * wf[1]);
+            o.y = pack_h2(x[2] * inv * wf[2], x[3] * inv * wf[3]);
+            o.z = pack_h2(x[4] * inv * wf[4], x[5] * inv * wf[5]);
+            o.w = pack_h2(x[6] * inv * wf[6], x[7] * inv * wf[7]);
+            *reinterpret_cast<uint4*>(a.out + (size_t)m * HID + col0) = o;
+            if (a.ag) *reinterpret_cast<uint4*>(reinterpret_cast<__half*>(glue::send_slot(a.f, step, a.c + 1)) + (size_t)j * HID + col0) = o;
+        }
     }
     if (a.ag) glue::publish(a.f, a.c + 1, g6::coll_seq(step, a.c + 1, a.f.ncoll), a.ticket);
 }
@@ -347,8 +431,18 @@ __global__ void __cluster_dims__(glue::RN_CL, 1, 1) __launch_bounds__(glue::RN_T
         x[4] += r1.x; x[5] += r1.y; x[6] += r1.z; x[7] += r1.w;
         r[0] = make_float4(x[0], x[1], x[2], x[3]);
         r[1] = make_float4(x[4], x[5], x[6], x[7]);
-        __half* ag = reinterpret_cast<__half*>(glue::send_slot(a.f, step, a.c + 1)) + (size_t)j * HID;
-        glue::cluster_rms_store(x, a.w, a.eps, a.out + (size_t)m * HID, col0, ag);
+#if !G6_MODEL_FLASH && !G6_MODEL_DS41
+        if (a.comm_ag)
+        {
+            char* agw = glue::send_slot(a.f, step, a.c + 1) + (size_t)j * g6comm::FP8_ROW;
+            pf_cluster_rms_store_fp8(x, a.w, a.eps, a.out + (size_t)m * HID, col0, agw);
+        }
+        else
+#endif
+        {
+            __half* ag = reinterpret_cast<__half*>(glue::send_slot(a.f, step, a.c + 1)) + (size_t)j * HID;
+            glue::cluster_rms_store(x, a.w, a.eps, a.out + (size_t)m * HID, col0, ag);
+        }
     }
     glue::publish(a.f, a.c + 1, g6::coll_seq(step, a.c + 1, a.f.ncoll), a.ticket);
 }
@@ -388,6 +482,33 @@ inline void pf_ag(const g6::FabricDev& f, const u64* stepp, int c, int M, int ro
     k_wait_ag<<<1, 32, 0, st>>>(f, stepp, c, M, row_bytes);
     k_ag_copy<<<dim3(PF_AG, f.nr), 256, 0, st>>>(f, stepp, c, M, row_bytes, dst);
 }
+#if !G6_MODEL_FLASH && !G6_MODEL_DS41
+__global__ void __launch_bounds__(256) k_ag_copy_fp8(g6::FabricDev f, const u64* stepp, int c, int M, __half* dst)
+{
+    const int p = blockIdx.y;
+    if (p == f.rank) return;
+    const char* src = glue::peer_slot(f, *stepp, c, p);
+    __half* d = dst + (size_t)pf_r0(M, p, f.nr) * HID;
+    const int rows = pf_rows(M, p, f.nr);
+    const int hw = (blockIdx.x * 256 + threadIdx.x) >> 4;
+    const int lane16 = threadIdx.x & 15;
+    const int stride_hw = (gridDim.x * 256) >> 4;
+    const int total_blks = rows * g6comm::NBLK;
+    for (int b = hw; b < total_blks; b += stride_hw)
+    {
+        const int j = b / g6comm::NBLK;
+        const int col0 = (b % g6comm::NBLK) * g6comm::BLK + lane16 * 8;
+        float v[8];
+        g6comm::load_fp8_row_blk(src + (size_t)j * g6comm::FP8_ROW, col0, v);
+        *reinterpret_cast<uint4*>(d + (size_t)j * HID + col0) = g6comm::pack_fp16x8(v);
+    }
+}
+inline void pf_ag_fp8(const g6::FabricDev& f, const u64* stepp, int c, int M, __half* dst, cudaStream_t st)
+{
+    k_wait_ag<<<1, 32, 0, st>>>(f, stepp, c, M, g6comm::FP8_ROW);
+    k_ag_copy_fp8<<<dim3(PF_AG, f.nr), 256, 0, st>>>(f, stepp, c, M, dst);
+}
+#endif
 // GR8_PF_OWN record of one row: q_a_n [2048] | kv_a [576] | idx_k [128] | idx_w [32] fp16 (non-indexer layers carry
 // stale idx_k / idx_w columns, never read)
 constexpr int OWN_REC = (QA + KVA + IDXK + IDXW) * 2;
@@ -563,6 +684,11 @@ struct Prefill
     bool qp_built = false;            //   built with GR8_PF_OWN=4 (qp is then chosen per request, pf_qp_select)
     int qp_ctx = 0;                   //   largest prompt + gen that may run OWN=4: the QO key / RoPE table size
     uint16_t* part[2] = {nullptr, nullptr};
+    // image input (GR8_GLM53_VISION, glm53_vision_stage.cuh): a launch with image rows (vis_n > 0) embeds row r from
+    // vis_pool[vis_row[r]] when vis_row[r] >= 0; text-only launches keep vis_n == 0 and run k_embed_norm unchanged.
+    int* vis_row = nullptr;                   // [Mmax] device row map (-1 = text token)
+    const __nv_bfloat16* vis_pool = nullptr;  // [pool_rows][HID] shared across lanes of one quantum
+    int vis_n = 0;
     int *tok = nullptr, *pos = nullptr;
     void* scratch = nullptr;
     bindp::Scratch sc;
@@ -577,6 +703,8 @@ struct Prefill
     int* idx_keep = nullptr;                             // two-lane form: this lane's copy [Mmax][2048] of the last full-index
                                                          //   layer's list (the other lane overwrites the binding's own)
     int attn_rows = 0;                                   // set before build_prefill: attention in chunks of this many rows
+    bool pos_seq = false;                                // last pf_inputs() wrote strictly consecutive positions starting at pos0
+    int pos0 = -1;
     __half* attn_out = nullptr;                          //   (< Mmax: GR8_PF_ATTN_ROWS) -> this lane's attention output
     int* idx_all = nullptr;                              //   [Mmax][H*256] and index lists [Mmax][2048], chunks copied in
     std::string dump_dir;                                // GR8_PF_IDDUMP=<dir> (read at build, rank 0 only): after the
@@ -657,6 +785,7 @@ inline void build_prefill(Prefill& P, Model& m, const Find& find, int Mmax, cons
                 die("prefill fabric: c" + std::to_string(c) + "'s slots are smaller than one rank's records");
     }
     if (P.own && !P.rs) die("GR8_PF_OWN needs the reduce-scatter form (GR8_PF_RS=1)");
+    if (pf_comm_ag_fp8() && !P.rs) die("GR8_COMM_FP8 needs the reduce-scatter form (GR8_PF_RS=1)");
     if (P.ownix && (!P.own || !(share ? share->v2 : P.v2))) die("GR8_PF_OWN=2 needs GR8_PF_RS=1 and --pfv2");
     if (P.qo && (!P.own || P.ownix || !(share ? share->v2 : P.v2) || !P.qow || (int)P.qow->size() != m.nl))
         die("GR8_PF_OWN=3 needs GR8_PF_RS=1, --pfv2 and the full-head weights of every layer");
@@ -679,8 +808,6 @@ inline void build_prefill(Prefill& P, Model& m, const Find& find, int Mmax, cons
     P.part[1] = lend ? lend->part[1] : dmalloc<uint16_t>(n * HID);
     P.tok = dmalloc<int>(n);
     P.pos = dmalloc<int>(n);
-    P.scratch = lend ? lend->scratch : dmalloc<char>(bindp::scratch_bytes(Mmax));
-    P.sc = bindp::scratch_at(P.scratch, Mmax);
     if (cublasCreate(&P.blas) != CUBLAS_STATUS_SUCCESS) die("cublasCreate failed");
     if (const std::optional<int64_t> r = knob::pf_blas_rows())
     {
@@ -772,6 +899,20 @@ inline void build_prefill(Prefill& P, Model& m, const Find& find, int Mmax, cons
             t.sh_fp8 = 1;
             for (int i = 0; i < 6; ++i) t.sh_tr[i] = y.T.sh_tr[i];
         }
+    }
+    bool need_unp = false;
+    for (const bindp::Tensors& t : P.T)
+        if (bindp::needs_gv_unpack(t)) { need_unp = true; break; }
+    if (lend)
+    {
+        P.scratch = lend->scratch;
+        P.sc = lend->sc;
+        if (need_unp && !P.sc.unp_c0) die("borrowed prefill scratch lacks decode-record unpack buffers");
+    }
+    else
+    {
+        P.scratch = dmalloc<char>(bindp::scratch_bytes(Mmax, g6nr::EB, need_unp));
+        P.sc = bindp::scratch_at(P.scratch, Mmax, g6nr::EB, need_unp);
     }
     // the tensor-core states first: the QO states' key table is their key cache (pf_qo_table)
     if (share)
@@ -1123,6 +1264,8 @@ inline void pf_inputs(Prefill& P, int M, const int* tok, const int* pos)
 {
     if (P.perm)
     {
+        P.pos_seq = false;
+        P.pos0 = -1;
         const std::vector<int> o = pf_perm_order(M, P.f.nr);
         std::vector<int> t(M), p(M);
         for (int j = 0; j < M; ++j) { t[j] = tok[o[j]]; p[j] = pos[o[j]]; }
@@ -1131,11 +1274,22 @@ inline void pf_inputs(Prefill& P, int M, const int* tok, const int* pos)
         G6RT_CK(g6h2d::copy(P.ord, o.data(), M * sizeof(int)));
         return;
     }
+    P.pos_seq = M > 0;
+    P.pos0 = M > 0 ? pos[0] : -1;
+    for (int j = 1; j < M; ++j)
+        if (pos[j] != pos[j - 1] + 1) { P.pos_seq = false; break; }
     G6RT_CK(g6h2d::copy(P.tok, tok, M * sizeof(int)));     // pageable sources: pinned staging (h2d.h)
     G6RT_CK(g6h2d::copy(P.pos, pos, M * sizeof(int)));
 }
 inline void pf_embed(Model& m, Prefill& P, int M, cudaStream_t st)
 {
+    if (P.vis_n > 0)
+    {
+        glue::EmbedVisArgs a{P.tok, m.emb, m.layers[0].attn_norm, P.resid, P.x, glue::RMS_EPS,
+                             m.emb_i8, m.emb_scale, P.vis_row, P.vis_pool};
+        glue::k_embed_norm_vis<<<dim3(glue::RN_CL, M), glue::RN_T, 0, st>>>(a);
+        return;
+    }
     glue::EmbedArgs a{P.tok, m.emb, m.layers[0].attn_norm, P.resid, P.x, glue::RMS_EPS, m.emb_i8, m.emb_scale};
     glue::k_embed_norm<<<dim3(glue::RN_CL, M), glue::RN_T, 0, st>>>(a);
 }
@@ -1366,6 +1520,7 @@ inline void pf_attn_block_qo(Model& m, Prefill& P, int i, int M, int context, cu
     pf_mark(2, st);
     RsNormArgs a{P.f, P.stepp, 0, M, P.loop, P.resid, y.mlp_norm, P.x2, glue::RMS_EPS, P.tickets + 1};
     a.steer = pf_steer(m, P, i, true);
+    a.comm_ag = pf_comm_ag_fp8();
     k_own_add_norm<<<dim3(glue::RN_CL, Ro > 0 ? Ro : 1), glue::RN_T, 0, st>>>(a, P.qo_o);
     if (qp) Q.tick(st, i, 7);
     pf_mark(4, st);
@@ -1398,6 +1553,7 @@ inline void pf_attn_block(Model& m, Prefill& P, int i, int M, int context, cudaS
     const int H = b.heads, AR = P.attn_rows;
     const bool rix = P.ownix && y.indexer && i > 0;      // GR8_PF_OWN=2: IDs gathered into idx_all by the previous consume
     if (wait_attn) G6RT_CK(cudaStreamWaitEvent(st, wait_attn, 0));
+    int prev_ctx = 0;
     for (int c0 = 0; c0 < M; c0 += AR)
     {
         const int r = std::min(AR, M - c0);
@@ -1408,8 +1564,15 @@ inline void pf_attn_block(Model& m, Prefill& P, int i, int M, int context, cudaS
         else if (P.attn_out || P.ownix) { s.reuse_indices = P.idx_all + (size_t)c0 * 2048; s.reuse_rows = r; }
         else { s.reuse_indices = P.idx_keep ? P.idx_keep : m.layers[y.index_src].ab.args.indices; s.reuse_rows = M; }
         if (!P.pd_dir.empty() && P.pd_lay[i]) pf_pdump(m, P, i, s, st);
-        else if (P.v2) G6RT_CK(g6_attn_bind_prefill_run(P.av[i], &y.ab, &s, st));
+        else if (P.v2)
+        {
+            if (c0 > 0 && P.pos_seq && P.pos0 == context - M && prev_ctx > 0)
+                G6RT_CK(g6_attn_bind_prefill_run_cont(P.av[i], &y.ab, &s, prev_ctx, st));
+            else
+                G6RT_CK(g6_attn_bind_prefill_run(P.av[i], &y.ab, &s, st));
+        }
         else G6RT_CK(g6_attn_bind_run(&y.ab, &s, st));
+        prev_ctx = s.context;
         if (!P.attn_out && !P.ownix) continue;
         if (y.indexer && !rix)
             G6RT_CK(cudaMemcpyAsync(P.idx_all + (size_t)c0 * 2048, y.ab.args.indices, (size_t)r * 2048 * sizeof(int), cudaMemcpyDeviceToDevice, st));
@@ -1460,6 +1623,7 @@ inline void pf_consume_rs(Prefill& P, int c, int M, const __nv_bfloat16* w, __ha
     RsNormArgs a{P.f, P.stepp, cr, M, P.loop, P.resid, w, out, glue::RMS_EPS, P.tickets + cr + 1};
     a.ag = ag;
     a.steer = steer;
+    a.comm_ag = pf_comm_ag_fp8();
 #ifdef PF_RNWIDE
     k_rs_add_norm_w<<<rows > 0 ? rows : 1, glue::RN_CL * glue::RN_T, 0, st>>>(a);
 #else
@@ -1468,6 +1632,9 @@ inline void pf_consume_rs(Prefill& P, int c, int M, const __nv_bfloat16* w, __ha
 }
 inline void pf_consume_ag(Prefill& P, int c, int M, __half* out, cudaStream_t st)
 {
+#if !G6_MODEL_FLASH && !G6_MODEL_DS41
+    if (pf_comm_ag_fp8()) { pf_ag_fp8(P.f, P.stepp, 2 * c + 1, M, out, st); return; }
+#endif
     pf_ag(P.f, P.stepp, 2 * c + 1, M, HID * 2, reinterpret_cast<char*>(out), st);
 }
 inline void pf_consume(Prefill& P, int c, int M, const __nv_bfloat16* w, __half* out, cudaStream_t st,
@@ -1495,7 +1662,7 @@ inline void pf_consume(Prefill& P, int c, int M, const __nv_bfloat16* w, __half*
 }
 // ---- the consume of the MLP partial of layer i (collectives c2 / c3 in the RS form), GR8_PF_OWN aware
 inline bool pf_own_next(const Model& m, const Prefill& P, int i) { return P.own && i + 1 < m.nl; }
-inline int pf_x_row_bytes(const Model& m, const Prefill& P, int i) { return pf_own_next(m, P, i) ? (P.qo ? QO_REC : OWN_REC) : HID * 2; }
+inline int pf_x_row_bytes(const Model& m, const Prefill& P, int i) { return pf_own_next(m, P, i) ? (P.qo ? QO_REC : OWN_REC) : pf_comm_ag_row_bytes(); }
 inline OwnRec pf_own_rec(Prefill& P) { return OwnRec{P.q_a_n, P.kv_a, P.idx_k, P.idx_w}; }
 inline int pf_c3_common_row(bool has_ix) { return (KVA + (has_ix ? IDXK : 0)) * 2; }
 inline bool pf_c3_pair_only(const Prefill& P, int i, int nl, int M)
@@ -1660,7 +1827,8 @@ inline void pf_enqueue(Fab& fab, const Prefill& P, u64 ls0, int nl, int M)
     rs.skip = P.qo ? 0x1 : 0;            // GR8_PF_OWN=3: no collective 0 (nothing publishes it; the owner norms locally)
     rs.ss = pf_ss(P.f);
     for (int p = 0; p < nr; ++p) rs.bytes.push_back((uint32_t)(pf_rows(M, p, nr) * HID * 2));
-    const uint32_t mine = (uint32_t)(pf_rows(M, me, nr) * HID * 2);
+    const uint32_t mine = (uint32_t)(pf_rows(M, me, nr) * pf_comm_ag_row_bytes());
+    const uint32_t mine_fp32 = (uint32_t)(pf_rows(M, me, nr) * HID * 4);
     for (int i = 0; i < nl; ++i)
     {
         const bool c3_pair = pf_c3_pair_only(P, i, nl, M);
@@ -1669,7 +1837,7 @@ inline void pf_enqueue(Fab& fab, const Prefill& P, u64 ls0, int nl, int M)
         const uint32_t c3 = c3_pair ? (uint32_t)(c3_com + 16 + pf_rows(M, me, nr) * (QA * 2))
                           : (P.own && i < nl - 1 ? (uint32_t)(pf_rows(M, me, nr) * (P.qo ? QO_REC : OWN_REC)) : mine);
         std::vector<uint32_t> sizes{0, mine, 0, c3};
-        if (i == nl - 1) sizes.push_back(2 * mine);                  // c4: FP32 residual rows
+        if (i == nl - 1) sizes.push_back(mine_fp32);                 // c4: FP32 residual rows
         else if (P.ownix && P.ixl[i + 1]) sizes.push_back((uint32_t)(pf_rows(M, me, nr) * IX_ROW));   // c4: owner IDs
         typename Fab::Rs ri = rs;
         if (P.qp && P.qpl[i]) { ri.p2p.set(0); ri.peer = me ^ 2; }   // GR8_PF_OWN=4: c0 = O_c's partial, to c only

@@ -143,15 +143,39 @@ bench does not.
 
 ```bash
 python3 bench/bench.py --stages info,concurrency --record rec/
-python3 bench/gif.py rec/concurrency-c4.json --title "gr8 · GLM-5.3-Flash · 1x GB10 · 4 streams" --out c4.gif
+python3 bench/gif.py rec/concurrency-c4.json --engine gr8 --title "GLM-5.3-Flash · 1x GB10 · 4 streams" --out c4.gif
 python3 bench/gif.py rec/concurrency-c8.json --speed 2 --fps 8 --cols 36 --rows 10 --max-seconds 40 --hold 4
 ```
 
 `--grid CxR` sets the panes (default 1, 2x1, 2x2, 4x2 by the stream count), `--cols`/`--rows` or `--size WxH` the
 pane, `--font` and `--font-size` the font (a path, default JetBrains Mono if installed, else another monospace font,
 else Pillow's), `--light` the light theme, and `--batch` which batch of a concurrency file to draw. Frames use one
-fixed palette in kindlingai.dev's colors, and a frame stores only what changed from the one before. The tool prints
-the frame count and the file size.
+fixed palette in kindlingai.dev's colors (plus the logos' colors with `--intro` or `--engine tessera`), and a frame
+stores only what changed from the one before. The tool prints the frame count and the file size.
+
+Three options turn the GIF into a speed demonstration:
+
+```bash
+python3 bench/bench.py --stages info,concurrency --streams 1,2,4,8 --record rec/
+python3 bench/gif.py rec/ --concurrency 1,2,4,8 --engine tessera --intro --speed 2   # rec/concurrency-c1-2-4-8.gif
+```
+
+- `--concurrency 1,2,4,8` takes the `--record` directory and plays `concurrency-cN.json` for each count in turn
+  (two or more rising powers of two). The image is laid out for the last count and the first fills it; at each step
+  the panes shrink into their share while the new ones slide in beside them (from the right when the columns
+  double, from below when the rows do), so 1 becomes 2x1, then 2x2, then 4x2. A second header row draws each
+  count's total tok/s as a bar on one scale, the playing one climbing. `--cols`/`--rows`/`--size` set the pane at the
+  last count, and `--max-seconds` applies to each count.
+- `--engine gr8` or `--engine tessera` names the engine at the start of the header, Tessera's after its mark.
+- `--intro [kindling|tessera|both]` opens with the brand (about 2.5 s for one logo, 4.5 s for both): the Kindling
+  mark's brackets close in, its flame lights from the bottom and KINDLING AI wipes in; Tessera's tiles fly in and
+  build the tesseract (out of the Kindling lockup's own pixels with `both`), its letters close to their tracking and
+  its tagline types out. Then the recording wipes in. A bare `--intro` is `kindling`, or `both` with
+  `--engine tessera`; put it after the recording. The intro and the slides run at 25 frames a second whatever
+  `--fps` is.
+
+The logos are kindling-brand's terminal headers, copied to `bench/brand/` from its `logo/terminal/` (where
+`tools/build_ascii.py` draws them); copy them again when the brand changes.
 
 ## kindling.json
 

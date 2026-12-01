@@ -44,8 +44,18 @@ k_pair_add_norm(RsNormArgs a, const __nv_bfloat16* mine, int peer, bool mine_lo)
         x[4] += r1.x; x[5] += r1.y; x[6] += r1.z; x[7] += r1.w;
         r[0] = make_float4(x[0], x[1], x[2], x[3]);
         r[1] = make_float4(x[4], x[5], x[6], x[7]);
-        __half* ag = reinterpret_cast<__half*>(glue::send_slot(a.f, step, a.c + 1)) + (size_t)j * HID;
-        glue::cluster_rms_store(x, a.w, a.eps, a.out + (size_t)m * HID, col0, ag);
+#if !G6_MODEL_FLASH && !G6_MODEL_DS41
+        if (a.comm_ag)
+        {
+            char* agw = glue::send_slot(a.f, step, a.c + 1) + (size_t)j * g6comm::FP8_ROW;
+            pf_cluster_rms_store_fp8(x, a.w, a.eps, a.out + (size_t)m * HID, col0, agw);
+        }
+        else
+#endif
+        {
+            __half* ag = reinterpret_cast<__half*>(glue::send_slot(a.f, step, a.c + 1)) + (size_t)j * HID;
+            glue::cluster_rms_store(x, a.w, a.eps, a.out + (size_t)m * HID, col0, ag);
+        }
     }
     glue::publish(a.f, a.c + 1, g6::coll_seq(step, a.c + 1, a.f.ncoll), a.ticket);
 }
@@ -416,6 +426,7 @@ inline void pf_qp_norm(Prefill& P, int M, const __nv_bfloat16* w, __half* out, c
     k_wait_rs1<<<1, 32, 0, st>>>(P.f, P.stepp, 0, M, P.loop, cp);
     RsNormArgs a{P.f, P.stepp, 0, M, P.loop, P.resid, w, out, glue::RMS_EPS, P.tickets + 1};
     a.steer = steer;
+    a.comm_ag = pf_comm_ag_fp8();
     k_pair_add_norm<<<dim3(glue::RN_CL, rows > 0 ? rows : 1), glue::RN_T, 0, st>>>(a, P.qp_mine, cp, (P.f.rank >> 1) == pair_lo(P.qp_pend));
     P.qp_pend = -1;
 }

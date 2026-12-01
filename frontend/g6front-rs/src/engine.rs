@@ -159,9 +159,9 @@ impl Engine {
     pub fn vision(&self) -> bool {
         self.hello().is_some_and(|h| h.get("vision") == Some(&Value::Bool(true)))
     }
-    /// The engine's image geometry name from `vision.s2` (e.g. `"hy4"`, `"qw38"`, `"glm5v"`, `"ink2"`, `"ds41"`).
+    /// The engine's advertised image geometry (`hello.vision_model`, e.g. `"glm5v"`, `"glm53v"`, `"ds41"`, `"ink2"`, `"qw38"`, `"hy4"`).
     pub fn vision_model(&self) -> Option<String> {
-        self.hello().and_then(|h| h.get("vision_model").and_then(|v| v.as_str()).map(str::to_string))
+        self.hello().and_then(|h| h.get("vision_model").and_then(Value::as_str).map(str::to_string))
     }
     /// The engine applies `generate`'s insert rule (its hello says `"insert": true`).
     pub fn inserts(&self) -> bool {

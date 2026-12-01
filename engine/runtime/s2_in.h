@@ -12,7 +12,7 @@
 namespace g6rt
 {
 
-#if defined(G6_MODEL_DS41) && G6_MODEL_DS41
+#if (defined(G6_MODEL_DS41) && G6_MODEL_DS41) || (defined(G6_MODEL_INK2) && G6_MODEL_INK2)
 constexpr int S2N = 32;               // session slots: g6s2::MAX_SESSIONS
 #else
 constexpr int S2N = 8;

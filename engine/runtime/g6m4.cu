@@ -286,7 +286,6 @@ int main(int argc, char** argv)
         fprintf(stderr, "GR8_KV4_FOLD=1 is supported on GLM-5.3 only\n"); return 2;
 #else
         if (!release) { fprintf(stderr, "GR8_KV4_FOLD=1 requires --v2-dense (release boot) so loader-rs folds kv_b\n"); return 2; }
-        if (knob::kvb() == "fp8") { fprintf(stderr, "GR8_KV4_FOLD=1 cannot combine with GR8_KVB=fp8\n"); return 2; }
 #endif
     }
     if (eo.check_args) { fprintf(stderr, "g6m4: --check-args: the arguments pass the parse-time checks (no CUDA, no weights)\n"); return 0; }
@@ -432,6 +431,11 @@ int main(int argc, char** argv)
     // draft's copy when there is one), with GR8_DRAFT_HEAD_KS / _TPC. In the S2 runtime signature.
     const bool dfl_i4 = knob::dfl_head_i4();
     if (dfl_i4 && !dfl) die("GR8_DFL_HEAD_I4=1 needs --dflash-manifest");
+    // GR8_DFL_HEAD2=1 (dflash.cuh dfl_head2; default 0): two-stage 2-bit screen + MXFP8 rescore for the DFlash2 head
+    // (shares read-only screen weights with GR8_DRAFT_HEAD2 when active). Drafts only. In the S2 runtime signature.
+    const bool dfl_head2_on = knob::dfl_head2();
+    if (dfl_head2_on && !dfl) die("GR8_DFL_HEAD2=1 needs --dflash-manifest");
+    if (dfl_head2_on && dfl_i4) die("GR8_DFL_HEAD2=1 cannot be combined with GR8_DFL_HEAD_I4=1");
     // GR8_DFL_BODY_I4=1 (dflash.cuh dfl_body_i4; default 0): the DFlash2 drafter's body GEMVs read INT4 g32 copies of their
     // MXFP8 records. Drafts only; +382 MB per rank. In the S2 runtime signature
     const bool dfl_body_i4_on = knob::dfl_body_i4();
@@ -719,6 +723,24 @@ int main(int argc, char** argv)
     }
     host_reclaim(R, "after the pack");         // the loaders keep no page cache; this trims the heap they freed
     boot("pack loaded");
+    // Right-size the decode MoE/GEMV scratch to the widest decode step this run can execute (<= MX).
+    // bind::make_k1 checks M <= sc.rows, so any overshoot fails closed at boot.
+    int max_step_rows = 1;
+    for (int M : row_counts) max_step_rows = std::max(max_step_rows, M);
+    for (int M : draft_rows) max_step_rows = std::max(max_step_rows, M);
+    if (s2mode)
+    {
+        max_step_rows = std::max({max_step_rows, s2sess * (shared_depth + 1), plan.chunk, dfl ? dfl_k + 1 : 0});
+#if !G6_MODEL_DS41
+        if (kstop.solo) max_step_rows = std::max(max_step_rows, kstop.kmax + 1);
+        for (int M : s2::kstopb_widths(kstop.b, s2sess, mtp)) max_step_rows = std::max(max_step_rows, M);
+#endif
+    }
+#if G6_MODEL_FLASH
+    if (MP) max_step_rows = MX;
+#endif
+    max_step_rows = std::max(1, std::min(MX, max_step_rows));
+    m.scratch_rows = max_step_rows;
 #if G6_MODEL_FLASH
     if (mtp || dfl) m.kda_ring = std::max(mtp + 1, dfl ? dfl::B : 0);   // KDA state slots for the verify ring (DFlash2: B rows)
     if (s2mode) m.kda_sessions = s2sess;   // each S2 session its own ring (s2/flash_ring.h FlashSlots)
@@ -829,7 +851,7 @@ int main(int argc, char** argv)
     auto qs_enqueue = [&](unsigned long long step, int M) { if (fabg_on) fabg.enqueue_step(step, qs_sizes(m, M)); };
     // the same for a draft step (GR8_MTP_SPLIT); D is built further down, before any step
     Draft D;
-    auto qsd_enqueue = [&](unsigned long long step, int M) { if (fabdg_on) fabdg.enqueue_step(step, qs_sizes(D.d, M)); };
+    auto qsd_enqueue = [&](unsigned long long step, int M, bool solo_cache = false) { if (fabdg_on) fabdg.enqueue_step(step, qs_sizes(D.d, M, solo_cache)); };
 #if defined(G6_CP) && G6_CP
     if (cp_on)
         for (int c = 0; c < cp_colls.ncoll(); ++c)
@@ -941,6 +963,54 @@ int main(int argc, char** argv)
         }
     }
     if (s2mode && R == 0 && !vis_on) std::remove((s2dir + "/vision.s2").c_str());   // a stale one from an earlier boot
+#elif !G6_MODEL_DS41
+    // GLM-5.3 image input (GR8_GLM53_VISION=1 or GR8_GLM53_VISION_PATH, default off, opt-in): with --serve and
+    // --prefill, loads the 348-tensor BF16 Glm5Next vision tower + 6144-dim merger + row_break_embed (trained by
+    // exlr8-vproj) before the KV pool is sized. Every rank runs the tower on the same pixels (m.emb is whole on every
+    // rank). Rank 0 writes DIR/vision.s2 ("glm53v"), so the shim advertises `vision: true` and `vision_model: "glm53v"`.
+    g6rt::image_model() = g6rt::GLM53V_IMAGES;
+    Glm53Vision gvis;
+    bool vis_on = false;
+    std::string vis_id;   // the loaded tower file's id (vision_id.h: its size and header), in the S2 runtime signature
+    const auto& glm53_vpath_opt = knob::glm53_vision_path();
+    const bool glm53_vis_req = knob::glm53_vision() || (glm53_vpath_opt && !glm53_vpath_opt->empty());
+    if (s2mode && glm53_vis_req) {
+        std::string vpath;
+        if (glm53_vpath_opt && !glm53_vpath_opt->empty()) {
+            if (FILE* fv = fopen(glm53_vpath_opt->c_str(), "rb")) { fclose(fv); vpath = *glm53_vpath_opt; }
+            else die("GLM-5.3 vision: GR8_GLM53_VISION_PATH not readable: " + *glm53_vpath_opt);
+        } else if (release) {
+            for (const char* rel : {
+                     "/dense/vision-glm53-bf16.safetensors",
+                     "/dense/vision-glm53-part1-bf16.safetensors",
+                     "/dense/vision-bf16.safetensors",
+                     "/vision-glm53-bf16.safetensors",
+                     "/vision-glm53-part1-bf16.safetensors",
+                     "/vision-bf16.safetensors"}) {
+                const std::string c = v2src.dense + rel;
+                if (FILE* fv = fopen(c.c_str(), "rb")) { fclose(fv); vpath = c; break; }
+            }
+        }
+        if (vpath.empty())
+            fprintf(stderr, "# rank %d: glm53 vision off: no dense/vision-glm53-bf16.safetensors in --v2-dense (or set GR8_GLM53_VISION_PATH)\n", R);
+        else if (!MP)
+            fprintf(stderr, "# rank %d: glm53 vision off: image rows reach the model only through the prefill, and --prefill is 0\n", R);
+        else {
+            vis_id = g6vis::file_id(vpath);
+            if (vis_id.empty()) die("GLM-5.3 vision: cannot read the safetensors header of " + vpath);
+            const int pool_rows = MP * (two ? 2 : 1);
+            gvis.boot(vpath, pool_rows);
+            gvis.attach(P);
+            if (two) gvis.attach(P2);
+            vis_on = true;
+            g6rt::vision_flag() = true;
+            fprintf(stderr, "# rank %d: glm53 vision: tower %s, %.1f MiB on the device (weights, workspace, %d-row pool, staging)\n",
+                    R, vpath.c_str(), gvis.device_bytes() / (1024.0 * 1024.0), pool_rows);
+            if (R == 0)
+                if (FILE* fv = fopen((s2dir + "/vision.s2").c_str(), "w")) { fputs("glm53v\n", fv); fclose(fv); }
+        }
+    }
+    if (s2mode && R == 0 && !vis_on) std::remove((s2dir + "/vision.s2").c_str());   // a stale one from an earlier boot
 #endif
     u64 ls0b = 1;
     DraftPrefill DQ;
@@ -952,11 +1022,12 @@ int main(int argc, char** argv)
         fd = fabd.dev();
         G6RT_CK(cudaHostAlloc((void**)&in_d, sizeof(StepIn), cudaHostAllocMapped));
         G6RT_CK(cudaHostAlloc((void**)&out_d, sizeof(StepOut), cudaHostAllocMapped));
+        D.d.scratch_rows = max_step_rows;
 #if G6_MODEL_FLASH
         build_draft(D, m, find, cap, fd, dmalloc<u64>(1), st, MX);   // Flash draft prefill: decode draft steps (flash_prefill.cuh)
         D.d.graph = graph; D.d.in = in_d; D.d.out = out_d;
 #else
-        if (mtp_split) { D.d.qs.mode = 1; D.d.qs.iq = true; D.d.qs.eh = true; }   // GR8_MTP_SPLIT: eh_proj, q_a / kv_a / idx, idx_q
+        if (mtp_split) { D.d.qs.mode = mtp_last ? 2 : 1; D.d.qs.iq = true; D.d.qs.eh = true; }   // GR8_MTP_SPLIT: eh_proj, q_a (+ kv_a/idx when !mtp_last), idx_q
 #ifdef DEC_S2
         if (pool_pages != cap / 64) D.d.kv_pages = pool_pages;   // GR8_CAP_TOTAL: the drafter holds every session's tail
 #endif
@@ -996,6 +1067,7 @@ int main(int argc, char** argv)
         if (dfl_i4)
             dfl_head_i4(DF, D.d.dh_i4 ? D.d.dh_i4 : head_i4_records(m.head_t.lm_head, m.vn, dhead.ks, R, "GR8_DFL_HEAD_I4", st),
                         dhead.tpc, dhead.ks);
+        if (dfl_head2_on) dfl_head2(DF, m, D.d.dh2.codes ? &D.d.dh2 : nullptr, st);
         if (dfl_body_i4_on) dfl_body_i4(DF, st);
         if (dfl_alpha != 1.f && !DF.sel) die("GR8_DFL_SEL_ALPHA needs the selector walk");
         DF.sel_alpha = dfl_alpha;
@@ -2789,7 +2861,7 @@ int main(int argc, char** argv)
                 if (c || p) fprintf(stderr, "# rank %d: S2 extra error words: cp %08x cp_pf|qp %08x\n", R, c, p);
                 return c | p;
             },
-            [&](unsigned long long step, int rows) { qsd_enqueue(step, rows); }};
+            [&](unsigned long long step, int rows, bool solo_cache) { qsd_enqueue(step, rows, solo_cache); }};
         // GR8_RT_STORE: slot q's table as the attention reads it: the layers' own tables while it runs alone (solo), its
         // slot table in batched steps
         std::vector<int> rt_tab;
@@ -2905,6 +2977,7 @@ int main(int argc, char** argv)
                     rt_selstat(*rtt, {{P.idx_all, rt_ma}, {two ? P2.idx_all : nullptr, rt_mb}}, start / 64 * 64, s);
             };
         }
+        nx.vision = vis_on ? &gvis : nullptr;
         try
         {
             g6s2::NativeDispatch nd(nx, sc);
@@ -3535,6 +3608,7 @@ int main(int argc, char** argv)
             sig.dsel_model = dsel_model; sig.dsel_tab = dsel_tab.str(); sig.kstopb = s2::kstopb_sig(kstop.b);
             sig.cp_step = cp_step; sig.cp_seg = sc.cp_seg; sig.ctx_sp = g6_attn_ctx_sp(); sig.posidx = g6_attn_posidx();
             sig.steer_shared = steering_boot.loaded && steering_boot.scope == steering::Scope::Shared;
+            sig.vis_on = vis_on; sig.vis_id = vis_id;
             sig.knobs = knob::signature();
             bc.runtime_signature = g6s2::runtime_signature(sig);
             fprintf(stderr, "# rank %d: s2 below R %d rows, pool %u logical / %d physical pages, %d sessions, epoch %llu, control %s:%d\n", R,
@@ -4019,11 +4093,12 @@ int main(int argc, char** argv)
             auto rd = [&](const StepIn& di, bool chain, int s, double& ms) {
                 const int M = di.M;
                 *in_d = di;
-                const int frows = draft_solo_cache_only(D.d, M, chain) ? 1 : M;
+                const bool solo_cache = draft_solo_cache_only(D.d, M, chain);
+                const int frows = solo_cache ? 1 : M;
                 std::vector<uint32_t> sizes(3, (uint32_t)(frows * HID * 2));
                 sizes[2] = (uint32_t)glue::head_bytes(frows, nc);
                 fabd.enqueue_step(di.step, sizes);
-                qsd_enqueue(di.step, M);
+                qsd_enqueue(di.step, M, solo_cache);
                 const auto t0 = std::chrono::steady_clock::now();
                 if (graph) G6RT_CK(cudaGraphLaunch(exec_d[bucket_of(D.d, di.context)][chain][M], st));
                 else launch_draft_step(D, M, di.context, chain, st);

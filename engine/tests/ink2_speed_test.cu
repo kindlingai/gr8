@@ -168,7 +168,8 @@ static void check_attn_tc(const AttnCase& tc, bool bench)
     uint16_t* d_og = to_dev(std::vector<uint16_t>(ncell, 0));
     float* d_part = to_dev(std::vector<float>(static_cast<size_t>(M) * tc.nh_q * smax * (hd + 2), 0.0f));
     ink2::AttnCoreArgs a{d_q, d_r, d_gate, d_sink, d_qc, d_rc, d_rp, d_kv, d_ring, d_pages, d_pt, ink2::Rows{d_slot, d_pos, d_run0}, d_og, d_part,
-                         0, M, tc.nh_q, tc.q0, gqa, tc.kv0, nk, hd, rd, rel_win, tc.window, base, tc.global, max_pps, smax};
+                         0, M, tc.nh_q, tc.q0, gqa, tc.kv0, nk, hd, rd, rel_win, tc.window, base, tc.global, max_pps, smax,
+                         ink2::KV_BF16, ink2::ATTN_SPAN, ink2::kv_page_bytes(ink2::KV_BF16, nk, hd)};
     std::vector<uint16_t> ref(ncell), got(ncell);
     CK(cudaDeviceSynchronize());
     double t0 = now_ms();
