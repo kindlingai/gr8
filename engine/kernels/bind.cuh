@@ -908,8 +908,7 @@ inline void k1_ovl_fork(const K1& k, const K1Ovl& o, cudaStream_t st)
                 else k1_tr3_fc1_ovl_nt<true, K1_V(K2), 1, K1_V(CB)><<<g1_l, k.b1, k.sm1, o.side>>>(k.a);
                 if (o.mode == 1)
                 {
-                    if (k.a.M <= 16) k1_tr3_fc2_ovl_nt<true, K1_V(K2), 1, K1_V(CB), 512, 1><<<g2_l, k.b2, k.sm2, o.side>>>(k.a);
-                    else k1_tr3_fc2_ovl_nt<true, K1_V(K2), 1, K1_V(CB), 512, 2><<<g2_l, k.b2, k.sm2, o.side>>>(k.a);
+                    k1_tr3_fc2_ovl_nt<true, K1_V(K2), 1, K1_V(CB), 512, 1><<<g2_l, k.b2, k.sm2, o.side>>>(k.a);
                 }
                 return;
             }
@@ -928,13 +927,10 @@ inline void launch_k1_ovl(const K1& k, const K1Ovl& o, cudaStream_t st)
         {
             if (k.a.M > 8)
             {
-                if (k.b1 <= 256) k1_tr3_fc1_ovl_nt<true, K1_V(K2), 2, K1_V(CB), 256, 2><<<g1, k.b1, k.sm1, st>>>(k.a);
+                if (k.b1 <= 256) k1_tr3_fc1_ovl_nt_gs<true, K1_V(K2), K1_V(CB), 256, 2><<<(g1 < 384 ? g1 : 384), k.b1, k.sm1, st>>>(k.a);
                 else k1_tr3_fc1_ovl_nt<true, K1_V(K2), 2, K1_V(CB)><<<g1, k.b1, k.sm1, st>>>(k.a);
                 if (o.mode == 1)
-                {
-                    if (k.a.M <= 16) k1_tr3_fc2_ovl_nt<true, K1_V(K2), 2, K1_V(CB), 512, 1><<<g2, k.b2, k.sm2, st>>>(k.a);
-                    else k1_tr3_fc2_ovl_nt<true, K1_V(K2), 2, K1_V(CB), 512, 2><<<g2, k.b2, k.sm2, st>>>(k.a);
-                }
+                    k1_tr3_fc2_ovl_nt<true, K1_V(K2), 2, K1_V(CB), 512, 1><<<g2, k.b2, k.sm2, st>>>(k.a);
                 return;
             }
         }
@@ -1750,6 +1746,7 @@ inline cudaError_t init()
             {
                 set(reinterpret_cast<const void*>(k1_tr3_fc1_ovl_nt<true, K1_V(K2), 1, K1_V(CB), 256, 2>));
                 set(reinterpret_cast<const void*>(k1_tr3_fc1_ovl_nt<true, K1_V(K2), 2, K1_V(CB), 256, 2>));
+                set(reinterpret_cast<const void*>(k1_tr3_fc1_ovl_nt_gs<true, K1_V(K2), K1_V(CB), 256, 2>));
                 set(reinterpret_cast<const void*>(k1_tr3_fc1_ovl_nt<true, K1_V(K2), 1, K1_V(CB)>));
                 set(reinterpret_cast<const void*>(k1_tr3_fc1_ovl_nt<true, K1_V(K2), 2, K1_V(CB)>));
                 set(reinterpret_cast<const void*>(k1_tr3_fc2_ovl_nt<true, K1_V(K2), 1, K1_V(CB), 512, 1>));

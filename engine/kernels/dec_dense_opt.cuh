@@ -402,7 +402,7 @@ __device__ __forceinline__ void gv_fused_2pass_pfb1_body(const FGv& a, int bid, 
 }
 
 template <int NT>
-__global__ void __launch_bounds__(512, (NT == 3 || NT == 4) ? 2 : 1) k_gv_fused_1p(FGv a)
+__global__ void __launch_bounds__(512, 2) k_gv_fused_1p(FGv a)
 {
     __shared__ float4 red[16][32];
     gv_fused_body<NT, 1>(a, blockIdx.x, red);

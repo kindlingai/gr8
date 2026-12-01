@@ -295,13 +295,13 @@ template<class Input>
 __device__ __forceinline__ void append_kv_row(Input input,int row){
     auto a=resolve(input);if(!a.active)return;
     int t=threadIdx.x,pos=a.positions[row];FOR_ROW(a,input,row);CP_REMOTE_ROW(a,pos)int pg=page(a,pos);if(pg<0)return;
+#if G6_KV4
     __shared__ float v[512],sums[8],sc[4];
     float ss=0;
     for(int d=t;d<512;d+=256){float x=hfloat(a.kv_a,(int64_t)row*576+d);v[d]=x;ss=fmaf(x,x,ss);}
     ss=warp_sum(ss);if((t&31)==0)sums[t/32]=ss;__syncthreads();
     float total=0;for(int j=0;j<8;j++)total+=sums[j];float inv=rsqrtf(total/512+1e-5f);
     for(int d=t;d<512;d+=256)v[d]*=inv*bfloat(a.kv_norm,d);__syncthreads();
-#if G6_KV4
     // H x (warp 0), then INT4 per 32 dims with an FP16 scale amax / 7 (warp w: groups 2w and 2w + 1)
     __shared__ uint8_t code[512];
     if(t<32){float x[16];
@@ -319,10 +319,33 @@ __device__ __forceinline__ void append_kv_row(Input input,int row){
     __syncthreads();
     dst[t]=(uint8_t)(code[2*t]|(code[2*t+1]<<4));
 #else
-    if(t<4){float mx=0;for(int d=t*128;d<(t+1)*128;d++)mx=fmaxf(mx,fabsf(v[d]));sc[t]=fp8_scale(mx);}
+    // Reg-cached parallel-warp FP8 append (Suite 11 Part 2: 0-ULP exact, -0.10ms/78L, eliminates v[512] smem & 1 barrier)
+    __shared__ float sums[8],mx0[8],mx1[8],sc[4];
+    const int warp=t>>5,lane=t&31;
+    const float x0=hfloat(a.kv_a,(int64_t)row*576+t);
+    const float x1=hfloat(a.kv_a,(int64_t)row*576+t+256);
+    float ss=warp_sum(fmaf(x1,x1,fmaf(x0,x0,0.f)));
+    if(lane==0)sums[warp]=ss;
+    __syncthreads();
+    float total=0;
+    #pragma unroll
+    for(int j=0;j<8;j++)total+=sums[j];
+    const float inv=rsqrtf(total/512+1e-5f);
+    const float v0=x0*(inv*bfloat(a.kv_norm,t));
+    const float v1=x1*(inv*bfloat(a.kv_norm,t+256));
+    const float w0=warp_max(fabsf(v0)),w1=warp_max(fabsf(v1));
+    if(lane==0){mx0[warp]=w0;mx1[warp]=w1;}
+    __syncthreads();
+    if(t<4){
+        const float* arr=(t<2)?mx0:mx1;
+        const int o=(t&1)*4;
+        sc[t]=fp8_scale(fmaxf(fmaxf(arr[o],arr[o+1]),fmaxf(arr[o+2],arr[o+3])));
+    }
     __syncthreads();
     uint8_t* dst=(uint8_t*)a.mla_cache+((int64_t)pg*a.page_size+pos%a.page_size)*KV_BYTES;
-    for(int d=t;d<512;d+=256){if(!isfinite(v[d]))error(a,4);dst[d]=q4(v[d]/sc[d/128]);}
+    if(!isfinite(v0)||!isfinite(v1))error(a,4);
+    dst[t]=q4(v0/sc[t>>7]);
+    dst[t+256]=q4(v1/sc[2+(t>>7)]);
     if(t<4)((float*)(dst+512))[t]=sc[t];
 #endif
     if(t<32){float c,s;RCS(pos,t,c,s);float x=hfloat(a.kv_a,(int64_t)row*576+512+2*t),y=hfloat(a.kv_a,(int64_t)row*576+513+2*t);
@@ -535,19 +558,6 @@ __global__ void __launch_bounds__(256) merge_parts(Input input,const float* part
     __shared__ typename std::conditional<ROT,Kv4RotSmem,Kv4NoSmem>::type sm;
     auto a=resolve(input);if(!a.active)return;
     const int rowhead=blockIdx.x,t=threadIdx.x;
-    if constexpr(!ROT){
-        if(((((uintptr_t)parts)|((uintptr_t)out))&7u)==0u){
-            const float2* pb=reinterpret_cast<const float2*>(parts+(int64_t)rowhead*P*512)+t;
-            float2 pv[P];
-            #pragma unroll
-            for(int part=0;part<P;part++)pv[part]=__ldg(pb+part*256);
-            float sx=0.f,sy=0.f;
-            #pragma unroll
-            for(int part=0;part<P;part++){sx+=pv[part].x;sy+=pv[part].y;}
-            reinterpret_cast<float2*>(out+(int64_t)rowhead*512)[t]=make_float2(sx,sy);
-            return;
-        }
-    }
     for(int d=t;d<512;d+=256){float s=0;for(int part=0;part<P;part++)s+=parts[((int64_t)rowhead*P+part)*512+d];
         if constexpr(!ROT)out[(int64_t)rowhead*512+d]=s;else sm.v[d]=s;}
     if constexpr(ROT){
@@ -662,10 +672,24 @@ __global__ void __launch_bounds__(256,R==8?3:6) absorb_m2(Input input,int start,
     const int d0=blockIdx.x*8*R+w;
     __shared__ __align__(16) float qb[AVP_ROWS][192];
     float u[R][6];
-    #pragma unroll
-    for(int i=0;i<R;i++)
+    if constexpr(F8 && 8*R<=128){
+        // All d0+8*i (i=0..R-1) share identical d>>7 group -> hoist 6 uks loads (Suite 11 Part 3: 0-ULP exact)
+        const float* sp=a.uks+((int64_t)h*4+(d0>>7))*192+lane;
+        float sc[6];
         #pragma unroll
-        for(int m=0;m<6;m++)u[i][m]=wuk<F8>(a,h,d0+8*i,lane+32*m);
+        for(int m=0;m<6;m++)sc[m]=__ldg(sp+32*m);
+        #pragma unroll
+        for(int i=0;i<R;i++){
+            const uint8_t* up=((const uint8_t*)a.uk)+((int64_t)h*512+d0+8*i)*192+lane;
+            #pragma unroll
+            for(int m=0;m<6;m++)u[i][m]=kvb8(__ldg(up+32*m),sc[m]);
+        }
+    }else{
+        #pragma unroll
+        for(int i=0;i<R;i++)
+            #pragma unroll
+            for(int m=0;m<6;m++)u[i][m]=wuk<F8>(a,h,d0+8*i,lane+32*m);
+    }
     for(int c=0;c<n;c+=AVP_ROWS){const int nc=min(AVP_ROWS,n-c);
         if(c)__syncthreads();
         if(t<nc*24){const int row=t/24,k=(t%24)*8;   // 24 x 16 B per row, nc*24 <= 192 threads
@@ -1012,7 +1036,7 @@ static void launch_value_project_m(const G6Attn& a,Input input,Work& w,int start
     if(a.uvs)value_project_m<true><<<dim3(32,a.heads),256,0,st>>>(input,start,n,w.context);else value_project_m<<<dim3(32,a.heads),256,0,st>>>(input,start,n,w.context);}
 template<class Input>   // GR8_ATTN_QT (tests call it regardless of the build flag); q_b 16 B aligned
 static void launch_absorb_m2(const G6Attn& a,Input input,Work& w,int start,int n,cudaStream_t st){
-    if(a.uks)absorb_m2<1,true,true><<<dim3(64+1,a.heads),256,0,st>>>(input,start,n,w.q,w.rope);
+    if(a.uks)absorb_m2<2,true,true><<<dim3(64/2+1,a.heads),256,0,st>>>(input,start,n,w.q,w.rope);
     else absorb_m2<1,true><<<dim3(64+1,a.heads),256,0,st>>>(input,start,n,w.q,w.rope);
 }
 #if defined(DEC_AVP) && DEC_AVP
