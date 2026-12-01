@@ -8,6 +8,20 @@ knobs:
     values: "0|1"
     doc: >-
       Enable logical conversation handles and fork routes in the HTTP front end. 0 leaves existing routes and responses unchanged.
+  GR8_SSE_EARLY_HEADERS_MS:
+    scope: local
+    kind: int
+    default: "0"
+    values: "0.."
+    doc: >-
+      HTTP front end: a streaming request whose first event has not arrived after this many milliseconds gets its 200 and SSE headers at once, then an SSE comment every GR8_SSE_KEEPALIVE_MS until the first event. Clients with a time-to-headers or idle-body timeout then wait out a long prefill, and a client that leaves is noticed at the next comment. A refusal or error after the headers arrives as one SSE error event instead of an HTTP status. 0 keeps the headers until the first event.
+  GR8_SSE_KEEPALIVE_MS:
+    scope: local
+    kind: int
+    default: "15000"
+    values: "1.."
+    doc: >-
+      HTTP front end: milliseconds between SSE keepalive comments while a stream that got early headers (GR8_SSE_EARLY_HEADERS_MS) waits for its first event.
   GR8_KV4_FOLD:
     scope: agree
     kind: flag

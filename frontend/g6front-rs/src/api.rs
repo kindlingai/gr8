@@ -179,6 +179,48 @@ impl Sse {
     }
 }
 
+const SSE_KEEPALIVE: &[u8] = b": keepalive\n\n";
+
+/// A stream's first event, or `None` when `GR8_SSE_EARLY_HEADERS_MS` passed without one (`st.sse_early_headers`).
+///
+/// Giving up on `gen.next()` here is safe: before a stream's first step it only awaits the engine channel's `recv`
+/// (cancel safe) and handles each frame without awaiting, so `first_event_late` picks up where this stopped.
+async fn first_event(st: &State, gen: &mut Generation) -> Option<Result<Option<Step>, ApiError>> {
+    match st.sse_early_headers {
+        None => Some(gen.next().await),
+        Some(wait) => tokio::time::timeout(wait, gen.next()).await.ok(),
+    }
+}
+
+/// The first event of a stream whose headers already went out (`first_event` gave up): an SSE comment every
+/// `st.sse_keepalive` until it arrives. `None` = the client left (dropping `gen` then cancels the engine request) or
+/// the engine refused or failed, which is sent as one SSE error event, as PROTOCOL.md allows once the 200 is out.
+async fn first_event_late(st: &State, gen: &mut Generation, sse: &Sse) -> Option<Option<Step>> {
+    if sse.send(Bytes::from_static(SSE_KEEPALIVE)).await.is_err() {
+        return None;
+    }
+    let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + st.sse_keepalive, st.sse_keepalive);
+    loop {
+        tokio::select! {
+            r = gen.next() => {
+                return match r {
+                    Ok(pre) => Some(pre),
+                    Err(e) => {
+                        let _ = sse.send(e.sse()).await;
+                        None
+                    }
+                };
+            }
+            _ = sse.0.closed() => return None,
+            _ = tick.tick() => {
+                if sse.send(Bytes::from_static(SSE_KEEPALIVE)).await.is_err() {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
 // ---- JSON writing helpers ----------------------------------------------------------------------------------------
 
 /// Writes `"key":` (with a leading comma after the first key) and returns the buffer for the value.
@@ -1094,19 +1136,27 @@ async fn chat(st: &'static State, req: Request<Incoming>) -> Response<HttpBody> 
             }
             return e.response();
         }
-        let pre = match gen.next().await {
-            Ok(p) => p,
-            Err(e) => {
+        // with GR8_SSE_EARLY_HEADERS_MS set, a first event that is slow to come (a long prefill) no longer holds the
+        // headers: they go out after that wait, and the first event is awaited behind keepalive comments
+        let pre = match first_event(st, &mut gen).await {
+            Some(Ok(p)) => Some(p),
+            Some(Err(e)) => {
                 if let Some((id, created, _)) = &session {
                     st.sessions.as_ref().unwrap().abort(id, *created);
                 }
                 return e.response();
             }
+            None => None,
         };
-        if pre.as_ref().is_some_and(|s| !s.ids.is_empty()) {
-            if let Some((id, _, _)) = &session {
-                st.sessions.as_ref().unwrap().ready(id);
+        let ready = |st: &State, pre: &Option<Step>, session: &Option<(String, bool, Vec<Value>)>| {
+            if pre.as_ref().is_some_and(|s| !s.ids.is_empty()) {
+                if let Some((id, _, _)) = session {
+                    st.sessions.as_ref().unwrap().ready(id);
+                }
             }
+        };
+        if let Some(p) = &pre {
+            ready(st, p, &session);
         }
         let session_parser = session.as_ref().map(|_| new_parser());
         let (sse, mut resp) = Sse::open();
@@ -1115,9 +1165,24 @@ async fn chat(st: &'static State, req: Request<Incoming>) -> Response<HttpBody> 
                 resp.headers_mut().insert("x-session-id", v);
             }
         }
-        tokio::spawn(
-            async move { chat_stream(st, body, gen, parser, guard, rf, sse, pre, session, session_parser).await },
-        );
+        tokio::spawn(async move {
+            let pre = match pre {
+                Some(p) => p,
+                None => match first_event_late(st, &mut gen, &sse).await {
+                    Some(p) => {
+                        ready(st, &p, &session);
+                        p
+                    }
+                    None => {
+                        if let Some((id, created, _)) = &session {
+                            st.sessions.as_ref().unwrap().abort(id, *created);
+                        }
+                        return;
+                    }
+                },
+            };
+            chat_stream(st, body, gen, parser, guard, rf, sse, pre, session, session_parser).await
+        });
         return resp;
     }
     let created = now_secs();
@@ -1690,12 +1755,22 @@ async fn completions(st: &'static State, req: Request<Incoming>) -> Response<Htt
         if let Err(e) = gen.start(&st.engine) {
             return e.response();
         }
-        let pre = match gen.next().await {
-            Ok(p) => p,
-            Err(e) => return e.response(),
+        let pre = match first_event(st, &mut gen).await {
+            Some(Ok(p)) => Some(p),
+            Some(Err(e)) => return e.response(),
+            None => None,
         };
         let (sse, resp) = Sse::open();
-        tokio::spawn(async move { completions_stream(st, body, gen, sse, pre).await });
+        tokio::spawn(async move {
+            let pre = match pre {
+                Some(p) => p,
+                None => match first_event_late(st, &mut gen, &sse).await {
+                    Some(p) => p,
+                    None => return,
+                },
+            };
+            completions_stream(st, body, gen, sse, pre).await
+        });
         return resp;
     }
     let created = now_secs();
@@ -3319,6 +3394,16 @@ mod http_tokenize_chat_tests {
 
     /// A PROTOCOL.md engine that records each generate frame and answers it with `reply`, ending at `length`.
     async fn fake_engine(reply: Vec<u32>) -> (Arc<Engine>, Arc<Mutex<Vec<Value>>>) {
+        let (engine, gens, _cancels) = fake_engine_with(reply, Duration::ZERO).await;
+        (engine, gens)
+    }
+
+    /// `fake_engine` whose answer to each generate frame starts `delay` later (a long prefill), and which records the
+    /// id of every cancel frame as it arrives.
+    async fn fake_engine_with(
+        reply: Vec<u32>,
+        delay: Duration,
+    ) -> (Arc<Engine>, Arc<Mutex<Vec<Value>>>, Arc<Mutex<Vec<String>>>) {
         // /tmp, not temp_dir(): macOS runners have a long temp_dir and a socket path must fit SUN_LEN (104 bytes)
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3327,33 +3412,49 @@ mod http_tokenize_chat_tests {
         let listener = UnixListener::bind(&path).unwrap();
         let gens = Arc::new(Mutex::new(Vec::new()));
         let g2 = gens.clone();
+        let cancels = Arc::new(Mutex::new(Vec::new()));
+        let c2 = cancels.clone();
         tokio::spawn(async move {
             let (sock, _) = listener.accept().await.unwrap();
             let (rd, mut wr) = sock.into_split();
             wr.write_all(&frame(json!({"type": "hello", "version": 1, "max_model_len": 1 << 20}))).await.unwrap();
+            // replies go through a writer task so a delayed one does not stop this loop reading cancel frames
+            let (out, mut out_rx) = mpsc::unbounded_channel::<Vec<Vec<u8>>>();
+            tokio::spawn(async move {
+                while let Some(frames) = out_rx.recv().await {
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    for f in frames {
+                        if wr.write_all(&f).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            });
             let mut r = FrameReader::new(rd);
             while let Ok(Some(f)) = r.next().await {
                 let v: Value = serde_json::from_slice(&f).unwrap();
+                if v["type"] == "cancel" {
+                    c2.lock().unwrap().push(v["id"].as_str().unwrap_or_default().to_string());
+                    continue;
+                }
                 if v["type"] != "generate" {
                     continue;
                 }
                 g2.lock().unwrap().push(v.clone());
                 let n = (v["max_tokens"].as_u64().unwrap() as usize).min(reply.len());
                 let id = v["id"].clone();
-                if v["logprobs"].is_number() {
-                    let lps: Vec<Value> = reply[..n]
-                        .iter()
-                        .map(|&tid| json!({"lp": -0.25, "rank": 1, "top": [[tid, -0.25]]}))
-                        .collect();
-                    wr.write_all(&frame(json!({"type": "tokens", "id": id, "ids": &reply[..n], "logprobs": lps})))
-                        .await
-                        .unwrap();
+                let tokens = if v["logprobs"].is_number() {
+                    let lps: Vec<Value> =
+                        reply[..n].iter().map(|&tid| json!({"lp": -0.25, "rank": 1, "top": [[tid, -0.25]]})).collect();
+                    frame(json!({"type": "tokens", "id": id, "ids": &reply[..n], "logprobs": lps}))
                 } else {
-                    wr.write_all(&frame(json!({"type": "tokens", "id": id, "ids": &reply[..n]}))).await.unwrap();
-                }
+                    frame(json!({"type": "tokens", "id": id, "ids": &reply[..n]}))
+                };
                 let fin = json!({"type": "finish", "id": id, "reason": "length", "stop_id": null,
                                  "cached_tokens": 0, "completion_tokens": n});
-                wr.write_all(&frame(fin)).await.unwrap();
+                let _ = out.send(vec![tokens, frame(fin)]);
             }
         });
         let engine = Engine::new(path.to_string_lossy().into_owned());
@@ -3365,7 +3466,7 @@ mod http_tokenize_chat_tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(engine.ready(), "the fake engine did not connect");
-        (engine, gens)
+        (engine, gens, cancels)
     }
 
     /// One HTTP/1.1 POST with Connection: close; the status and the JSON body.
@@ -3460,6 +3561,8 @@ mod http_tokenize_chat_tests {
             supervisor: None,
             sessions: None,
             voices_dir: crate::tts::default_voices_dir(),
+            sse_early_headers: None,
+            sse_keepalive: Duration::from_secs(15),
         }));
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -3560,6 +3663,8 @@ mod http_tokenize_chat_tests {
             supervisor: None,
             sessions: Some(crate::sessions::Sessions::new(Duration::from_secs(60))),
             voices_dir: crate::tts::default_voices_dir(),
+            sse_early_headers: None,
+            sse_keepalive: Duration::from_secs(15),
         }));
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -3618,6 +3723,151 @@ mod http_tokenize_chat_tests {
         assert!(stream_text.contains("data: [DONE]"), "{stream_text}");
     }
 
+    /// A Qwen-dialect front end on a `fake_engine_with(delay)`, with the given early-headers settings.
+    async fn serve_sse(
+        tag: &str,
+        early: Option<Duration>,
+        keepalive: Duration,
+        delay: Duration,
+    ) -> (std::net::SocketAddr, Arc<Mutex<Vec<String>>>) {
+        let tok = crate::tok::prefix_tests::fixture(true);
+        let dir = std::env::temp_dir().join(format!("g6front-sse-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        tok.tk.save(dir.join("tokenizer.json"), false).unwrap();
+        std::fs::write(
+            dir.join("chat_template.jinja"),
+            "{% for m in messages %}{{ m.role }}: {{ m.content }}\n{% endfor %}{% if add_generation_prompt %}assistant:\n<think>\n\n</think>\n\n{% endif %}",
+        )
+        .unwrap();
+        let template = crate::template::ChatTemplate::load(&dir, tok.eos_token.clone(), tok.pad_token.clone()).unwrap();
+        let grammars = crate::grammar::Grammars::load(&dir, tok.vocab_size).unwrap();
+        let reply: Vec<u32> = "answer".bytes().map(|b| tok.tk.token_to_id(&(b as char).to_string()).unwrap()).collect();
+        let (engine, _gens, cancels) = fake_engine_with(reply, delay).await;
+        let st: &'static State = Box::leak(Box::new(State {
+            tok,
+            template: Some(template),
+            dialect: Dialect::Qwen,
+            ds_effort: dialect::DS_DEFAULT_EFFORT,
+            ds_thinking_default: true,
+            forced_tool_thinking: false,
+            ink_effort: None,
+            engine,
+            served: vec!["model".into()],
+            model_name: "model".into(),
+            model_dir: dir.to_string_lossy().into_owned(),
+            reasoning_fields: &["reasoning_content"],
+            prompt_tokens_details: true,
+            max_model_len_override: 0,
+            default_max_tokens: 0,
+            share_tokens: 0,
+            clamp_max_tokens: false,
+            thinking: thinking::Defaults { effort: None, budget: sampling::Limit::Tokens(0), allow_off: true },
+            grammars,
+            emit_undeclared: true,
+            guard: guard::Config::default(),
+            penalties: sampling::Penalties::default(),
+            boost: None,
+            sequence: None,
+            started: now_secs(),
+            supervisor: None,
+            sessions: None,
+            voices_dir: crate::tts::default_voices_dir(),
+            sse_early_headers: early,
+            sse_keepalive: keepalive,
+        }));
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (sock, peer) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req| route(st, req, peer));
+                    let _ = hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(sock), svc).await;
+                });
+            }
+        });
+        (addr, cancels)
+    }
+
+    /// Sends one streaming request; the time its first response bytes arrived, and the open socket.
+    async fn stream_first_bytes(addr: std::net::SocketAddr, path: &str, body: &Value) -> (Duration, Vec<u8>, TcpStream) {
+        let b = serde_json::to_vec(body).unwrap();
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let mut req = format!(
+            "POST {path} HTTP/1.1\r\nHost: test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            b.len()
+        )
+        .into_bytes();
+        req.extend_from_slice(&b);
+        let t0 = std::time::Instant::now();
+        s.write_all(&req).await.unwrap();
+        let mut buf = vec![0u8; 4096];
+        let n = s.read(&mut buf).await.unwrap();
+        buf.truncate(n);
+        (t0.elapsed(), buf, s)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn sse_early_headers_keep_a_slow_first_event_alive() {
+        let (addr, _) =
+            serve_sse("slow", Some(Duration::from_millis(100)), Duration::from_millis(150), Duration::from_millis(800))
+                .await;
+        let body = json!({"model": "model", "stream": true, "max_tokens": 6,
+                          "messages": [{"role": "user", "content": "hi"}]});
+        let (first, head, mut s) = stream_first_bytes(addr, "/v1/chat/completions", &body).await;
+        let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
+        assert!(head.starts_with("http/1.1 200"), "{head}");
+        assert!(head.contains("text/event-stream"), "{head}");
+        assert!(first >= Duration::from_millis(90) && first < Duration::from_millis(600), "headers at {first:?}");
+        let mut rest = Vec::new();
+        s.read_to_end(&mut rest).await.unwrap();
+        let all = format!("{head}{}", String::from_utf8_lossy(&rest));
+        assert!(all.matches(": keepalive").count() >= 3, "{all}");
+        assert!(all.contains("data: {") && all.contains("\"choices\""), "{all}");
+        assert!(all.contains("data: [DONE]"), "{all}");
+
+        // completions take the same path
+        let body = json!({"model": "model", "stream": true, "max_tokens": 6, "prompt": "hi"});
+        let (first, head, mut s) = stream_first_bytes(addr, "/v1/completions", &body).await;
+        assert!(first < Duration::from_millis(600), "headers at {first:?}");
+        let mut rest = Vec::new();
+        s.read_to_end(&mut rest).await.unwrap();
+        let all = format!("{}{}", String::from_utf8_lossy(&head), String::from_utf8_lossy(&rest));
+        assert!(all.contains(": keepalive") && all.contains("data: [DONE]"), "{all}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn sse_early_headers_leave_a_fast_first_event_unchanged() {
+        let (addr, _) =
+            serve_sse("fast", Some(Duration::from_millis(2000)), Duration::from_millis(100), Duration::ZERO).await;
+        let body = json!({"model": "model", "stream": true, "max_tokens": 6,
+                          "messages": [{"role": "user", "content": "hi"}]});
+        let (status, raw) = post_raw(addr, "/v1/chat/completions", &body).await;
+        let all = String::from_utf8_lossy(&raw);
+        assert_eq!(status, 200);
+        assert!(!all.contains("keepalive"), "{all}");
+        assert!(all.contains("data: [DONE]"), "{all}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn sse_early_headers_cancel_when_the_client_leaves_during_prefill() {
+        let (addr, cancels) =
+            serve_sse("leave", Some(Duration::from_millis(100)), Duration::from_millis(100), Duration::from_secs(5))
+                .await;
+        let body = json!({"model": "model", "stream": true, "max_tokens": 6,
+                          "messages": [{"role": "user", "content": "hi"}]});
+        let (_, head, s) = stream_first_bytes(addr, "/v1/chat/completions", &body).await;
+        assert!(String::from_utf8_lossy(&head).starts_with("HTTP/1.1 200"));
+        let left = std::time::Instant::now();
+        drop(s);
+        while cancels.lock().unwrap().is_empty() && left.elapsed() < Duration::from_secs(3) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // the engine is still "prefilling" (5 s): the cancel must come from the front end noticing the client left
+        assert_eq!(cancels.lock().unwrap().len(), 1, "no cancel within {:?}", left.elapsed());
+        assert!(left.elapsed() < Duration::from_secs(1), "cancel took {:?}", left.elapsed());
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn stream_logprobs_kept_when_thinking_off_and_hidden_reasoning_not_leaked() {
         let tok = crate::tok::prefix_tests::fixture(true);
@@ -3662,6 +3912,8 @@ mod http_tokenize_chat_tests {
             supervisor: None,
             sessions: None,
             voices_dir: crate::tts::default_voices_dir(),
+            sse_early_headers: None,
+            sse_keepalive: Duration::from_secs(15),
         }));
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -3762,6 +4014,8 @@ mod http_tokenize_chat_tests {
             supervisor: None,
             sessions: None,
             voices_dir: crate::tts::default_voices_dir(),
+            sse_early_headers: None,
+            sse_keepalive: Duration::from_secs(15),
         }));
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -3926,6 +4180,8 @@ mod http_tokenize_chat_tests {
             supervisor: None,
             sessions: None,
             voices_dir: crate::tts::default_voices_dir(),
+            sse_early_headers: None,
+            sse_keepalive: Duration::from_secs(15),
         }));
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -4018,6 +4274,8 @@ mod http_tokenize_chat_tests {
             supervisor: None,
             sessions: None,
             voices_dir: crate::tts::default_voices_dir(),
+            sse_early_headers: None,
+            sse_keepalive: Duration::from_secs(15),
         }));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -4162,6 +4420,8 @@ mod http_tokenize_chat_tests {
             supervisor: None,
             sessions: None,
             voices_dir: crate::tts::default_voices_dir(),
+            sse_early_headers: None,
+            sse_keepalive: Duration::from_secs(15),
         }));
         let l_off = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let addr_off = l_off.local_addr().unwrap();
@@ -4208,6 +4468,8 @@ mod http_tokenize_chat_tests {
             supervisor: None,
             sessions: None,
             voices_dir: crate::tts::default_voices_dir(),
+            sse_early_headers: None,
+            sse_keepalive: Duration::from_secs(15),
         }));
         let l = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let addr = l.local_addr().unwrap();
@@ -4388,6 +4650,8 @@ mod http_tokenize_chat_tests {
             supervisor: None,
             sessions: None,
             voices_dir: crate::tts::default_voices_dir(),
+            sse_early_headers: None,
+            sse_keepalive: Duration::from_secs(15),
         }));
         let l = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let addr = l.local_addr().unwrap();
@@ -4629,6 +4893,8 @@ mod http_tokenize_chat_tests {
             supervisor: None,
             sessions: None,
             voices_dir: voices_dir.clone(),
+            sse_early_headers: None,
+            sse_keepalive: Duration::from_secs(15),
         }));
         let l_off = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let addr_off = l_off.local_addr().unwrap();
@@ -4679,6 +4945,8 @@ mod http_tokenize_chat_tests {
             supervisor: None,
             sessions: None,
             voices_dir: voices_dir.clone(),
+            sse_early_headers: None,
+            sse_keepalive: Duration::from_secs(15),
         }));
         let l = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let addr = l.local_addr().unwrap();

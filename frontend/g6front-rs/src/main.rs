@@ -91,6 +91,11 @@ pub struct State {
     pub sessions: Option<sessions::Sessions>,
     /// Directory where uploaded TTS voices (`<name>.json`) are persisted (`$GR8_WORK_DIR/voices`).
     pub voices_dir: PathBuf,
+    /// `GR8_SSE_EARLY_HEADERS_MS`: how long a stream waits for its first event before its headers go out anyway;
+    /// None = until the first event (every refusal is then an HTTP status)
+    pub sse_early_headers: Option<std::time::Duration>,
+    /// `GR8_SSE_KEEPALIVE_MS`: the comment interval while such a stream waits
+    pub sse_keepalive: std::time::Duration,
 }
 
 struct Args {
@@ -533,6 +538,9 @@ async fn serve(args: Args) -> Result<(), String> {
         supervisor: args.supervisor,
         sessions: sessions_on.then(|| sessions::Sessions::new(std::time::Duration::from_secs(args.session_idle_seconds))),
         voices_dir: tts::default_voices_dir(),
+        sse_early_headers: (gr8knobs::SSE_EARLY_HEADERS_MS.get() > 0)
+            .then(|| std::time::Duration::from_millis(gr8knobs::SSE_EARLY_HEADERS_MS.get() as u64)),
+        sse_keepalive: std::time::Duration::from_millis(gr8knobs::SSE_KEEPALIVE_MS.get().max(1) as u64),
     }));
     engine.start();
     let addr: SocketAddr = format!("{}:{}", args.host, args.port)

@@ -77,6 +77,20 @@ On a GB10 (Grace) rank-0 node, tokenizer encode takes 12 ms at 8K tokens and 71 
 | `--undeclared-tool-calls` | `emit` | A call to a tool name the request did not declare. `text`: the call's text stays in `content` and the reply finishes `stop` (vLLM's glm47 parser). `emit`: it is a tool call like any other (`tool_calls`, `finish_reason: tool_calls`, streamed or not), so the client can answer it with its own unknown-tool error; the name must be an identifier (1-128 ASCII letters, digits, `_`, `-`, `.` or `:`, starting with a letter or `_`), the call arrives when the reply ends with it rather than as it is written (so prose after it keeps it prose), and the arguments are strings, having no schema. The rules that tell a call from prose about one are unchanged. `./gr8 glm53 up` passes `UNDECLARED_TOOL_CALLS` when it is `text`. |
 | `--log-level` | `INFO` | |
 
+## Streams that wait for a long prefill
+
+A streaming response starts once the engine answers something, so a refusal or error before the first event is an HTTP
+status (PROTOCOL.md). On a long prefill that holds the 200 and the SSE headers for minutes, which trips clients with a
+time-to-headers timeout (the OpenAI SDKs' `timeout`, and agent harnesses built on them, default to minutes) and leaves
+an abandoned request prefilling until its first event, when the front end first notices the client left.
+`GR8_SSE_EARLY_HEADERS_MS=N` (front end environment; default 0, off) sends the 200 and headers once a stream's first
+event has not arrived in N ms, then an SSE comment (`: keepalive`) every `GR8_SSE_KEEPALIVE_MS` (default 15,000)
+until it does. Comments are ignored by SSE clients and reset idle-body timeouts, and a client that leaves is noticed at
+the next one, which cancels the engine request. A refusal or error that comes after the early headers arrives as one
+SSE `data: {"error": ...}` event instead of an HTTP status, so pick N above the time the engine takes to refuse (a few
+seconds is plenty); every answer that comes within N ms is unchanged. Set it in the front end's environment (the
+container's or the launcher's), as `GR8_SESSIONS`; `EXTRA_ENV` reaches only the engine.
+
 ## DeepSeek thinking and forced tools
 
 With `--dialect ds41`, `--default-reasoning-effort none` disables thinking by default; named efforts or integers
