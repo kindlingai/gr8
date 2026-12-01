@@ -115,7 +115,11 @@ spec:
         initContainers:
           - name: model-loader-ready
             image: {{ .Values.modelLoader.image }}
-            command: [/bin/sh, -c, 'until model-loader -check unix:/var/lib/model-loader/model-loader.sock; do sleep 2; done']
+            # Bounded ready wait: poll every 5s for up to 5 minutes, then fail so
+            # Kubernetes restarts the init container with backoff instead of
+            # hanging the pod invisibly forever. model-loader >= 0.1.11 refetches
+            # after a peer drop, so a transient -check failure is normal.
+            command: [/bin/sh, -c, 'i=0; until model-loader -check unix:/var/lib/model-loader/model-loader.sock; do i=$((i+1)); [ "$i" -ge 60 ] && exit 1; sleep 5; done']
             securityContext:
               runAsUser: 1000
               runAsGroup: 1000
