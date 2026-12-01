@@ -340,7 +340,8 @@ __global__ void __launch_bounds__(D/2) context_pk3(Input input,int start,const f
    const float* sp=(const float*)((const uint8_t*)a.mla_cache+(int64_t)kr*ga::KV_BYTES+512)+d0/128;
    if constexpr(GROUPS==4){const float4 sv=*(const float4*)sp;scl[0][j]=sv.x;scl[1][j]=sv.y;scl[2][j]=sv.z;scl[3][j]=sv.w;}
    else if constexpr(GROUPS==2){const float2 sv=*(const float2*)sp;scl[0][j]=sv.x;scl[1][j]=sv.y;}
-   else{#pragma unroll
+   else{
+#pragma unroll
     for(int g=0;g<GROUPS;g++)scl[g][j]=sp[g];}
   }else{
    #pragma unroll
