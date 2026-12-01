@@ -90,6 +90,7 @@ inline void serve_hy4(Hy4Context c, const BootstrapConfig& bc, int chunk) {
 
     if (use_dfly) {
         h.dfl_kv = dfly_k;
+        h.dfl_multi = true;
         h.dispatch.dfl_ok = [&](int q) { return q >= 0 && q < slots; };
         h.dispatch.dfl_start = [&](int) -> int { return 0; };
         h.dispatch.dfl = [&](const s2::DflReq& r, const Sampling& samp) -> s2::DflDrafts {
@@ -131,8 +132,75 @@ inline void serve_hy4(Hy4Context c, const BootstrapConfig& bc, int chunk) {
             }
             return o;
         };
+        h.dfl_batch = [&](const s2::DflReq* reqs, const Sampling* samps, size_t n, s2::DflDrafts* out_arr) {
+            std::vector<hy4rt::Engine::DflyBatchItem> items;
+            std::vector<size_t> orig_idx;
+            std::vector<int> k_per;
+            std::vector<hy4rt::RowSample> sm_vec;
+            items.reserve(n);
+            orig_idx.reserve(n);
+            k_per.reserve(n);
+            sm_vec.reserve(n);
+            bool any_want_lp = false;
+            int K_batch = 0;
+
+            for (size_t i = 0; i < n; ++i) {
+                const s2::DflReq& r = reqs[i];
+                const int q = r.sess;
+                require(q >= 0 && q < slots, "hy4 dfl_batch: bad slot");
+                int snap_off = last_snap_off[size_t(q)];
+                auto& pv = pend[size_t(q)];
+                if (pv.active) {
+                    const int kept = r.rows;
+                    if (kept > 0 && kept < pv.rows) {
+                        c.engine.dfly_rollback_slot(q, pv.pos0, kept, pv.toks.data(), pv.saved_eng);
+                    }
+                    if (kept > 0) snap_off = std::min(kept - 1, c.engine.dfly_w_max - 1);
+                    last_snap_off[size_t(q)] = snap_off;
+                    pv.active = false;
+                }
+                out_arr[i] = s2::DflDrafts{};
+                if (!r.query) continue;
+                const int anchor = r.pos0 + r.rows;
+                const int k_i = std::min(dfly_k, std::max(0, c.engine.o.cap - anchor - 1));
+                out_arr[i].tok[0] = r.tok0;
+                out_arr[i].lp[0] = 0.0f;
+                if (k_i <= 0) continue;
+                items.push_back(hy4rt::Engine::DflyBatchItem{q, r.tok0, anchor, snap_off});
+                orig_idx.push_back(i);
+                k_per.push_back(k_i);
+                sm_vec.push_back(hy4rt::RowSample{samps[i].inv_temp, samps[i].top_p, samps[i].seed, uint32_t(anchor + 1)});
+                if (samps[i].inv_temp > 0.f) any_want_lp = true;
+                K_batch = std::max(K_batch, k_i);
+            }
+
+            if (items.empty() || K_batch <= 0) return;
+
+            std::vector<std::vector<hy4rt::RowOut>> dro;
+            auto all_drafts = c.engine.dfly_propose_batch(
+                items, K_batch,
+                any_want_lp ? sm_vec.data() : nullptr,
+                any_want_lp ? &dro : nullptr);
+
+            for (size_t b = 0; b < items.size(); ++b) {
+                const size_t oi = orig_idx[b];
+                const int ki = k_per[b];
+                const bool want_lp_b = (samps[oi].inv_temp > 0.f);
+                for (int t = 0; t < ki && t + 1 < s2::DFL_B; ++t) {
+                    const int tok = all_drafts[b][size_t(t)];
+                    out_arr[oi].tok[t + 1] = tok;
+                    float lp = 0.0f;
+                    if (want_lp_b && b < dro.size() && t < int(dro[b].size())) {
+                        for (const auto& cd : dro[b][size_t(t)].top) {
+                            if (cd.id == tok) { lp = cd.logit - dro[b][size_t(t)].lse; break; }
+                        }
+                    }
+                    out_arr[oi].lp[t + 1] = lp;
+                }
+            }
+        };
         if (c.rank == 0) {
-            std::fprintf(stderr, "# hy4 s2: built-in 0.85B DFly2 enabled (K=%d, kv=%s, mx8=%d)\n",
+            std::fprintf(stderr, "# hy4 s2: built-in 0.85B DFly2 enabled (K=%d, multi=1, kv=%s, mx8=%d)\n",
                          dfly_k, hy4rt::kv_fmt_name(c.engine.o.kv_fmt), c.engine.o.mx8_dense ? 1 : 0);
         }
     }

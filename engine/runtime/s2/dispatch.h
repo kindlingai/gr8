@@ -76,6 +76,8 @@ class Dispatch {
     uint64_t main_sequence_ = 0, draft_sequence_ = 0;
     int solo_ = -1;
     bool mode_dirty_ = false;
+    bool dfl_multi_ = false;
+    std::function<void(const s2::DflReq*, const Sampling*, size_t, s2::DflDrafts*)> dfl_batch_fn_;
     std::array<int, MAX_SESSIONS> source_{};
     std::array<bool, MAX_SESSIONS> have_main_{};
     std::array<g6rt::PrefixReuse, MAX_SESSIONS> rows_;   // prefix reuse: each session's written rows (main, draft, prefill)
@@ -263,11 +265,24 @@ public:
             }
         }
     }
+    void set_dfl_multi(bool on, std::function<void(const s2::DflReq*, const Sampling*, size_t, s2::DflDrafts*)> batch_fn = nullptr) {
+        dfl_multi_ = on;
+        dfl_batch_fn_ = std::move(batch_fn);
+    }
     bool dfl_ok(unsigned slot) const { return m_.o.dfl_ok && m_.dfl_ok(int(slot)); }
-    int dfl_start(unsigned slot) { require(int(slot) == solo_, "DFlash2 outside the solo path"); return m_.dfl_start(int(slot)); }
+    int dfl_start(unsigned slot) { require(dfl_multi_ || int(slot) == solo_, "DFlash2 outside the solo path"); return m_.dfl_start(int(slot)); }
     s2::DflDrafts dfl(const s2::DflReq& r) {
-        require(r.sess == solo_ && have_main_[r.sess], "DFlash2 step outside the solo path or before a target step");
+        require((dfl_multi_ || r.sess == solo_) && have_main_[r.sess], "DFlash2 step outside the solo path or before a target step");
         return m_.dfl(r, sessions_.at(unsigned(r.sess)).sampling);
+    }
+    void dfl_batch(const s2::DflReq* reqs, size_t n, s2::DflDrafts* out) {
+        require(dfl_multi_ && dfl_batch_fn_, "batched DFlash/DFly outside dfl_multi mode");
+        std::vector<Sampling> samps(n);
+        for (size_t i = 0; i < n; ++i) {
+            require(have_main_[reqs[i].sess], "DFlash/DFly batch step before a target step");
+            samps[i] = sessions_.at(unsigned(reqs[i].sess)).sampling;
+        }
+        dfl_batch_fn_(reqs, samps.data(), n, out);
     }
     void prefill(const Slot& s, const Payload& p, uint32_t first, uint32_t rows) {
         require(rows && first <= p.prompt.size() && uint64_t(first) + rows < p.prompt.size() &&

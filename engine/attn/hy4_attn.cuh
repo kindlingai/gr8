@@ -2543,8 +2543,12 @@ inline void attn_forward(cublasHandle_t blas, const AttnWeights& w, AttnScratch&
     mx8::linear_w(blas, sc.q_resid, w.q_b_proj, sc.q_raw, M, nh * geom::QK_HEAD, geom::QA, x8_scratch, qresid_x8, st);
 
     // Decide upfront whether this step qualifies for Expanded 256-dim FlashAttention (all 30 SWA layers + dense DSA)!
+    // Gate on max_seg_len >= 16 (not total M >= 16) so multi-stream verify batches (e.g. 8x6=48 rows) stay on Absorbed MLA
+    // instead of wastefully expanding 8x512 SWA KV tokens per layer for 6 query rows per segment.
+    int max_seg_len = 0;
+    for (int s = 0; s < nsegs; ++s) max_seg_len = std::max(max_seg_len, segs[s].len);
     const bool will_use_sparse = (w.is_dsa && max_pos_in_step >= geom::IDX_TOPK);
-    bool use_expanded_fa = (!will_use_sparse) && (M >= 16) && (nsegs > 0) &&
+    bool use_expanded_fa = (!will_use_sparse) && (max_seg_len >= 16) && (nsegs > 0) &&
                            w.w_uk.is_mx8() && w.w_uv.is_mx8() && (sc.max_M > 0);
     if (use_expanded_fa) {
         const size_t qf_el = static_cast<size_t>(sc.max_M) * sc.max_nh * geom::KVA;
@@ -2688,7 +2692,7 @@ inline void attn_forward(cublasHandle_t blas, const AttnWeights& w, AttnScratch&
     }
 
     // 4. Attention: Expanded 256-dim FA256 (MXFP8 W_uk/W_uv + fused gate) OR Absorbed MLA!
-    const bool can_prefill_tc = (!use_sparse_sel) && (M >= 16);
+    const bool can_prefill_tc = (!use_sparse_sel) && (max_seg_len >= 16);
     if (use_expanded_fa) {
         for (int s = 0; s < nsegs; ++s) {
             if (segs[s].len <= 0) continue;

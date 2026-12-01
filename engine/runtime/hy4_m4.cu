@@ -231,6 +231,21 @@ __global__ void k_hy4_dfly_argmax_merge_tp2(
     dst_id[0] = rem_wins ? rem.id : loc.id;
 }
 
+__global__ void k_hy4_dfly_argmax_merge_tp2_batch(
+    g6::FabricDev f, const unsigned long long* __restrict__ d_step, int c,
+    const hy4::dfly::DflyArgPair* __restrict__ local_pairs,
+    int* __restrict__ dst_ids, int dst_stride, int B) {
+    const int b = blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= B) return;
+    const int par = static_cast<int>((*d_step) & 1ULL);
+    const int peer = 1 - f.rank;
+    const hy4::dfly::DflyArgPair loc = local_pairs[b];
+    const hy4::dfly::DflyArgPair rem = reinterpret_cast<const hy4::dfly::DflyArgPair*>(
+        f.recv + g6::fab_recv_off(f, par, c, peer))[b];
+    const bool rem_wins = (rem.val > loc.val) || (rem.val == loc.val && rem.id < loc.id);
+    dst_ids[b * dst_stride] = rem_wins ? rem.id : loc.id;
+}
+
 struct Hy4Wire {
     g6::Fabric fab;
     g6::FabricDev f{};
@@ -284,9 +299,15 @@ struct Hy4Wire {
     }
 
     void begin_dfly(int W, int K, bool dev_argmax, cudaStream_t st) {
+        begin_dfly_batch(W, K, 1, dev_argmax, st);
+    }
+
+    void begin_dfly_batch(int M_dfly, int K, int B, bool dev_argmax, cudaStream_t st) {
         if (nr <= 1) return;
-        const uint32_t wire_part = static_cast<uint32_t>(((size_t(W) * geom::HID * 2 + 15) / 16) * 16);
-        const uint32_t wire_head = dev_argmax ? 16u : static_cast<uint32_t>(((head_rb + 7) / 8) * 8);
+        const uint32_t wire_part = static_cast<uint32_t>(((size_t(M_dfly) * geom::HID * 2 + 15) / 16) * 16);
+        const uint32_t wire_head = dev_argmax
+            ? static_cast<uint32_t>(size_t(B) * sizeof(hy4::dfly::DflyArgPair))
+            : static_cast<uint32_t>(((size_t(B) * head_rb + 7) / 8) * 8);
         std::vector<uint32_t> sizes(static_cast<size_t>(2 * hy4::dfly::NUM_LAYERS + K), wire_part);
         for (int k = 0; k < K; ++k) sizes[static_cast<size_t>(2 * hy4::dfly::NUM_LAYERS + k)] = wire_head;
         fab.enqueue_step(step, sizes);
@@ -323,6 +344,20 @@ struct Hy4Wire {
         Hy4ArWait a{f, 16, d_step, ink2::INK2_ERR_AR | (static_cast<unsigned>(c) << 8), c};
         k_hy4_ar_ring_wait<<<1, 32, 0, st>>>(a);
         k_hy4_dfly_argmax_merge_tp2<<<1, 1, 0, st>>>(f, d_step, c, local_pair, dst_id);
+    }
+
+    void dfly_argmax_tp2_batch(int c, int B, const hy4::dfly::DflyArgPair* local_pairs,
+                               int* dst_ids, int dst_stride, cudaStream_t st) const {
+        if (nr <= 1) return;
+        const size_t bytes = static_cast<size_t>(B) * sizeof(hy4::dfly::DflyArgPair);
+        const unsigned grid_send = static_cast<unsigned>((B + 255) / 256);
+        k_hy4_ar_send_dev<<<grid_send, 256, 0, st>>>(
+            f, d_step, c, reinterpret_cast<const uint4*>(local_pairs), static_cast<size_t>(B));
+        Hy4ArWait a{f, bytes, d_step, ink2::INK2_ERR_AR | (static_cast<unsigned>(c) << 8), c};
+        k_hy4_ar_ring_wait<<<1, 32, 0, st>>>(a);
+        const unsigned grid_m = static_cast<unsigned>((B + 31) / 32);
+        k_hy4_dfly_argmax_merge_tp2_batch<<<grid_m, 32, 0, st>>>(
+            f, d_step, c, local_pairs, dst_ids, dst_stride, B);
     }
 
     void gather_head(int c, int M, uint8_t* host_parts, size_t rb) const {
@@ -479,7 +514,8 @@ int main(int argc, char** argv) {
 
     Hy4Wire wire;
     const int ncoll = std::max(2 * geom::L_MAIN + 1, 2 * hy4::dfly::NUM_LAYERS + e.o.dfly_tokens);
-    wire.init(rank, G6_NR, o.max_rows, hy4rt::head_row_bytes(o.nc), ncoll, peers, port, proxy_cpu, split_csv(ips2));
+    const int wire_max_rows = std::max(o.max_rows, e.has_dfly ? (o.slots * e.dfly_w_max) : 0);
+    wire.init(rank, G6_NR, wire_max_rows, hy4rt::head_row_bytes(o.nc), ncoll, peers, port, proxy_cpu, split_csv(ips2));
     if (G6_NR > 1) {
         e.on_step_begin = [&](int M, bool skip_head) { wire.begin(M, skip_head, e.stream); };
         e.on_ar_norm_inject = [&](int c, int M, const __nv_bfloat16* post_ln) {
@@ -489,11 +525,17 @@ int main(int argc, char** argv) {
         e.on_step_end = [&]() { wire.end(e.stream); };
 
         e.on_dfly_begin = [&](int W, bool dev_argmax) { wire.begin_dfly(W, W - 1, dev_argmax, e.stream); };
+        e.on_dfly_begin_batch = [&](int M_dfly, int K, int B, bool dev_argmax) {
+            wire.begin_dfly_batch(M_dfly, K, B, dev_argmax, e.stream);
+        };
         e.on_dfly_ar_add = [&](int c, int W, const __nv_bfloat16* post_ln) {
             wire.ar_norm_add1_tp2(c, W, e.parts, post_ln, e.dfly_sc.h, e.stream);
         };
         e.on_dfly_argmax_tp2 = [&](int c, const hy4::dfly::DflyArgPair* lp, int* dst) {
             wire.dfly_argmax_tp2(c, lp, dst, e.stream);
+        };
+        e.on_dfly_argmax_tp2_batch = [&](int c, int B, const hy4::dfly::DflyArgPair* lp, int* dst, int stride) {
+            wire.dfly_argmax_tp2_batch(c, B, lp, dst, stride, e.stream);
         };
         e.on_dfly_head_gather = [&](int c, int M, uint8_t* hp, size_t rb) { wire.gather_head(c, M, hp, rb); };
         e.on_dfly_end = [&]() { wire.end(e.stream); };

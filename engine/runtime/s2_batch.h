@@ -178,6 +178,8 @@ struct Hooks
     std::function<int(int)> dfl_start;
     // optional: row r's log-probability in the last DRAFT or CHAIN step (StepOut::lp; Batch::kstop)
     std::function<float(int)> lp;
+    // optional: batched multi-stream drafter step across active slots (dfl_multi)
+    std::function<void(const DflReq*, size_t, DflDrafts*)> dfl_batch;
 };
 
 // Persistent driver state for the scheduler: stable slots 0..S2N_SLOTS-1, all calls at round boundaries.
@@ -521,6 +523,7 @@ public:
                                bool(hk.emit), bool(hk.dfl), bool(hk.dfl_start), bool(hk.lp)};
         b_.reset(g6s2_batch_new(K, max_rows, S2N_SLOTS, par_, fresh_spec_, &c, &hooks));
         if (!b_) throw std::runtime_error("s2: the planner holds at most 32 slots");
+        if (hk.dfl_batch) g6s2_batch_set_dfl_batch(b_.get(), t_dfl_batch);
         if (const auto& path = knob::s2_replay_log())
         {
             static std::atomic<int> made{0};   // m4sim builds a Batch per run: PATH.<pid>, then PATH.<pid>.1, ..
@@ -665,6 +668,10 @@ public:
         dkv_ = kv;
         const g6s2_spec_len c = to_c(sl);
         g6s2_batch_dflash(b(), kv, &c);
+    }
+    void dfl_multi(bool on)
+    {
+        g6s2_batch_set_dfl_multi(b(), on);
     }
     void dfl_verify_cap(double cap)
     {
@@ -838,6 +845,13 @@ private:
     {
         Glue& g = *static_cast<Glue*>(c);
         return g.guard([&] { *done = g.h.emit(q, t, k, row); });
+    }
+    static int32_t t_dfl_batch(void* c, const g6s2_dfl_req* reqs, size_t n, g6s2_dfl_drafts* out) noexcept
+    {
+        Glue& g = *static_cast<Glue*>(c);
+        return g.guard([&] {
+            g.h.dfl_batch(reinterpret_cast<const DflReq*>(reqs), n, reinterpret_cast<DflDrafts*>(out));
+        });
     }
     static int32_t t_dfl(void* c, const g6s2_dfl_req* r, g6s2_dfl_drafts* out) noexcept
     {

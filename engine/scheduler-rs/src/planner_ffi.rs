@@ -49,6 +49,7 @@ pub type RoundFn = unsafe extern "C" fn(*mut c_void, i32, i64, i32, i32, i32) ->
 pub type PromptFn = unsafe extern "C" fn(*mut c_void, i32, i32, i32) -> i32;
 pub type EmitFn = unsafe extern "C" fn(*mut c_void, i32, *const i32, i32, i32, *mut bool) -> i32;
 pub type DflFn = unsafe extern "C" fn(*mut c_void, *const DflReq, *mut DflDrafts) -> i32;
+pub type DflBatchFn = unsafe extern "C" fn(*mut c_void, *const DflReq, usize, *mut DflDrafts) -> i32;
 pub type DflStartFn = unsafe extern "C" fn(*mut c_void, i32, *mut i32) -> i32;
 pub type LpFn = unsafe extern "C" fn(*mut c_void, i32, *mut f32) -> i32;
 
@@ -83,6 +84,66 @@ fn ok(rc: i32) -> Res<()> {
 
 fn missing() -> Stop {
     Stop::Refused("s2: a hook the planner calls has no function".into())
+}
+
+pub struct HooksAdapter {
+    pub c: CHooks,
+    pub dfl_batch: Option<DflBatchFn>,
+}
+
+impl Engine for HooksAdapter {
+    fn run(&self, s: &StepBuf, out: &mut [i32]) -> Res<()> {
+        self.c.run(s, out)
+    }
+    fn has_round(&self) -> bool {
+        self.c.has_round()
+    }
+    fn round(&self, q: i32, n: i64, base: i32, a: i32, k: i32) -> Res<()> {
+        self.c.round(q, n, base, a, k)
+    }
+    fn has_prompt(&self) -> bool {
+        self.c.has_prompt()
+    }
+    fn prompt(&self, q: i32, m: i32, pos0: i32) -> Res<()> {
+        self.c.prompt(q, m, pos0)
+    }
+    fn has_emit(&self) -> bool {
+        self.c.has_emit()
+    }
+    fn emit(&self, q: i32, toks: &[i32], row: i32) -> Res<bool> {
+        self.c.emit(q, toks, row)
+    }
+    fn has_dfl(&self) -> bool {
+        self.c.has_dfl()
+    }
+    fn dfl(&self, r: &DflReq) -> Res<DflDrafts> {
+        self.c.dfl(r)
+    }
+    fn has_dfl_batch(&self) -> bool {
+        self.dfl_batch.is_some()
+    }
+    fn dfl_batch(&self, reqs: &[DflReq], out: &mut [DflDrafts]) -> Res<()> {
+        if let Some(f) = self.dfl_batch {
+            ok(unsafe { f(self.c.ctx, reqs.as_ptr(), reqs.len(), out.as_mut_ptr()) })
+        } else {
+            for (r, o) in reqs.iter().zip(out.iter_mut()) {
+                *o = self.c.dfl(r)?;
+            }
+            Ok(())
+        }
+    }
+    fn has_dfl_start(&self) -> bool {
+        self.c.has_dfl_start()
+    }
+    fn dfl_start(&self, q: i32) -> Res<i32> {
+        self.c.dfl_start(q)
+    }
+    fn has_lp(&self) -> bool {
+        self.c.has_lp()
+    }
+    fn lp(&self, row: i32) -> Res<f32> {
+        self.c.lp(row)
+    }
 }
 
 impl Engine for CHooks {
@@ -495,7 +556,7 @@ fn slot<E: Engine>(b: &Batch<E>, q: i32) -> Res<i32> {
 
 /// the handle: the planner and its last refusal
 pub struct Planner {
-    b: Batch<CHooks>,
+    b: Batch<HooksAdapter>,
     err: CString,
 }
 
@@ -567,7 +628,15 @@ pub unsafe extern "C" fn g6s2_batch_new(
         flash: c.flash,
         flash_cost,
     };
-    let b = Batch::new(k, max_rows, slots as usize, par, fresh_spec, cost, *hooks);
+    let b = Batch::new(
+        k,
+        max_rows,
+        slots as usize,
+        par,
+        fresh_spec,
+        cost,
+        HooksAdapter { c: *hooks, dfl_batch: None },
+    );
     Box::into_raw(Box::new(Planner { b, err: CString::default() }))
 }
 
@@ -692,6 +761,16 @@ pub unsafe extern "C" fn g6s2_batch_fresh_spec(b: *mut Planner, on: bool) {
 #[no_mangle]
 pub unsafe extern "C" fn g6s2_batch_dflash(b: *mut Planner, kv: i32, sl: *const CSpecLen) {
     (*b).b.dflash(kv, (&*sl).into())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn g6s2_batch_set_dfl_multi(b: *mut Planner, on: bool) {
+    (*b).b.set_dfl_multi(on)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn g6s2_batch_set_dfl_batch(b: *mut Planner, f: Option<DflBatchFn>) {
+    (*b).b.engine_mut().dfl_batch = f;
 }
 
 #[no_mangle]

@@ -111,6 +111,8 @@ struct NativeHooks {
     DispatchHooks dispatch;
     // DFlash2 (dispatch.dfl set): drafts a round verifies and the --spec-adaptive policy (s2_batch.h Batch::dflash)
     int dfl_kv = 7;
+    bool dfl_multi = false;
+    std::function<void(const s2::DflReq*, const Sampling*, size_t, s2::DflDrafts*)> dfl_batch;
     double dfl_verify_cap = 0.0;
     g6rt::SpecLen dfl_spec;
     s2::DSel dsel;                    // drafter choice (GR8_S2_DSEL)
@@ -482,6 +484,14 @@ public:
             h.dfl_ok = [&](Key k) { return dispatch_.dfl_ok(k.slot); };
             h.dfl_start = [&](Key k) { return dispatch_.dfl_start(k.slot); };
             h.dfl = [&](Key, const s2::DflReq& r) { return dispatch_.dfl(r); };
+            if (native_.dfl_multi) {
+                dispatch_.set_dfl_multi(true, native_.dfl_batch);
+                if (native_.dfl_batch) {
+                    h.dfl_batch = [&](const s2::DflReq* reqs, size_t n, s2::DflDrafts* out) {
+                        dispatch_.dfl_batch(reqs, n, out);
+                    };
+                }
+            }
             if (m.draft_lp) h.draft_lp = [&](int row) { return mod_.draft_lp(row); };
         }
         // MTP only (no drafter): the confidence stops of round_all read the draft log-probabilities too (g6m4 sets kstop)
@@ -492,6 +502,7 @@ public:
         driver_ = std::make_unique<Driver>(c_.scheduler,std::move(h),dp);
         if (m.dfl) {
             driver_->dflash(native_.dfl_kv, native_.dfl_spec); driver_->dsel(native_.dsel); driver_->kstop(native_.kstop);
+            if (native_.dfl_multi) driver_->dfl_multi(true);
             if (native_.dfl_verify_cap > 0.0) driver_->dfl_verify_cap(native_.dfl_verify_cap);
             driver_->dfl_reuse(native_.dfl_reuse);
             driver_->ngram(native_.ngram);
