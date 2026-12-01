@@ -196,6 +196,8 @@ struct Cfg
     float mtp_us = 60;                // GR8_MTP_L2PF_US: budget of a head-merge tail window, us at the pace
     bool front_on = false;            // GR8_MTP_L2PF 2: the draft's front (set once at boot, before any capture)
     Plan front;
+    bool dsp_front_on = false;        // GR8_MTP_L2PF 2 w/ --dspine: DSpine fc + L0 front for main head-merge tails
+    Plan dsp_front;
     cudaStream_t side = nullptr;
     cudaEvent_t fork = nullptr, join = nullptr;
     State* state = nullptr;
@@ -215,9 +217,12 @@ inline cudaError_t setup(const Cfg& in)
     const float mtp_us = c.mtp_us;
     const bool front_on = c.front_on;
     const Plan front = c.front;
+    const bool dsp_front_on = c.dsp_front_on;
+    const Plan dsp_front = c.dsp_front;
     c = in;
     c.side = side; c.fork = fork; c.join = join; c.state = state; c.prio = prio;
     c.mtp = mtp; c.mtp_us = mtp_us; c.front_on = front_on; c.front = front;
+    c.dsp_front_on = dsp_front_on; c.dsp_front = dsp_front;
     c.armed = c.pending = false;
     c.wave = c.wave < 1 ? 1 : c.wave > 32 ? 32 : c.wave;
     if (!(c.gbps > 0)) c.gbps = 175;

@@ -624,18 +624,58 @@ inline void launch(const Gv& g, cudaStream_t st)
 #ifdef DEC_SLOT
         if (g.slot.send)
         {
-            if (g.codec == INT4) { if constexpr (NTv == 1) go(gv_gemv_slot<Int4v, 1>, g.ld, g.slot); else if (b512) go(gv_gemv_slot_lb512<Int4v, NTv>, g.ld, g.slot); else go(gv_gemv_slot_lb<Int4v, NTv>, g.ld, g.slot); }
+            if (g.codec == INT4)
+            {
+                if constexpr (NTv == 1) go(gv_gemv_slot<Int4v, 1>, g.ld, g.slot);
+                else if (b512)
+                {
+                    if constexpr (NTv >= 3)
+                    {
+                        if (g.ks == 16 && ot >= 64)
+                        {
+                            const size_t dyn = static_cast<size_t>(NTv + 1) * 8 * 32 * sizeof(float4);
+                            cudaFuncAttributes fa{};
+                            if (cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(gv_gemv_slot_lb256_k16<Int4v, NTv>)) == cudaSuccess
+                                && dyn <= static_cast<size_t>(fa.maxDynamicSharedSizeBytes))
+                            {
+                                gv_gemv_slot_lb256_k16<Int4v, NTv><<<ot, 256, dyn, st>>>(g.w, g.xfrag, g.K, ot, g.M, g.ld, g.slot);
+                                return;
+                            }
+                        }
+                    }
+                    go(gv_gemv_slot_lb512<Int4v, NTv>, g.ld, g.slot);
+                }
+                else go(gv_gemv_slot_lb<Int4v, NTv>, g.ld, g.slot);
+            }
             else if (g.codec == BF16W) { if constexpr (NTv == 1) go(gv_gemv_slot<Bf16w, 1>, g.ld, g.slot); else if (b512) go(gv_gemv_slot_lb512<Bf16w, NTv>, g.ld, g.slot); else go(gv_gemv_slot_lb<Bf16w, NTv>, g.ld, g.slot); }
             else if (is_int8_codec(g.codec)) { const int grp = 1 << (g.codec - INT8_G16); if constexpr (NTv == 1) go(gv_gemv_slot_i8<1>, g.ld, g.slot, grp); else if (b512) go(gv_gemv_slot_i8_lb512<NTv>, g.ld, g.slot, grp); else go(gv_gemv_slot_i8_lb<NTv>, g.ld, g.slot, grp); }
             else { if constexpr (NTv == 1) go(gv_gemv_slot<Mxfp8, 1>, g.ld, g.slot); else if (b512) go(gv_gemv_slot_lb512<Mxfp8, NTv>, g.ld, g.slot); else go(gv_gemv_slot_lb<Mxfp8, NTv>, g.ld, g.slot); }
             return;
         }
 #endif
-        if (g.codec == INT4) { if constexpr (NTv == 1) go(gv_gemv<Int4v, 1>, g.y, g.ld, g.odt, g.rscale); else if (b512) go(gv_gemv_lb512<Int4v, NTv>, g.y, g.ld, g.odt, g.rscale); else go(gv_gemv_lb<Int4v, NTv>, g.y, g.ld, g.odt, g.rscale); }
-        else if (g.codec == MXFP8) { if constexpr (NTv == 1) go(gv_gemv<Mxfp8, 1>, g.y, g.ld, g.odt, g.rscale); else if (b512) go(gv_gemv_lb512<Mxfp8, NTv>, g.y, g.ld, g.odt, g.rscale); else go(gv_gemv_lb<Mxfp8, NTv>, g.y, g.ld, g.odt, g.rscale); }
-        else if (g.codec == FP8R) { if constexpr (NTv == 1) go(gv_gemv<Fp8r, 1>, g.y, g.ld, g.odt, g.rscale); else if (b512) go(gv_gemv_lb512<Fp8r, NTv>, g.y, g.ld, g.odt, g.rscale); else go(gv_gemv_lb<Fp8r, NTv>, g.y, g.ld, g.odt, g.rscale); }
+        auto try_k32 = [&](auto* kern) -> bool {
+            if (g.ks != 32 || g.tpc != 1) return false;
+            const size_t dyn = static_cast<size_t>(NTv + 1) * 16 * 32 * sizeof(float4);
+            cudaFuncAttributes fa{};
+            if (cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(kern)) != cudaSuccess) return false;
+            if (dyn > static_cast<size_t>(fa.maxDynamicSharedSizeBytes)) return false;
+            kern<<<ot, 512, dyn, st>>>(g.w, g.xfrag, g.K, ot, g.M, g.y, g.ld, g.odt, g.rscale);
+            return true;
+        };
+        auto try_k16_256 = [&](auto* kern) -> bool {
+            if (g.ks != 16 || ot < 64) return false;
+            const size_t dyn = static_cast<size_t>(NTv + 1) * 8 * 32 * sizeof(float4);
+            cudaFuncAttributes fa{};
+            if (cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(kern)) != cudaSuccess) return false;
+            if (dyn > static_cast<size_t>(fa.maxDynamicSharedSizeBytes)) return false;
+            kern<<<ot, 256, dyn, st>>>(g.w, g.xfrag, g.K, ot, g.M, g.y, g.ld, g.odt, g.rscale);
+            return true;
+        };
+        if (g.codec == INT4) { if constexpr (NTv == 1) go(gv_gemv<Int4v, 1>, g.y, g.ld, g.odt, g.rscale); else if (b512) { if constexpr (NTv >= 3) { if (try_k16_256(gv_gemv_lb256_k16<Int4v, NTv>)) return; } go(gv_gemv_lb512<Int4v, NTv>, g.y, g.ld, g.odt, g.rscale); } else { if constexpr (NTv >= 3) { if (try_k32(gv_gemv_lb512_k32<Int4v, NTv>)) return; } go(gv_gemv_lb<Int4v, NTv>, g.y, g.ld, g.odt, g.rscale); } }
+        else if (g.codec == MXFP8) { if constexpr (NTv == 1) go(gv_gemv<Mxfp8, 1>, g.y, g.ld, g.odt, g.rscale); else if (b512) go(gv_gemv_lb512<Mxfp8, NTv>, g.y, g.ld, g.odt, g.rscale); else { if constexpr (NTv >= 2) { if (try_k32(gv_gemv_lb512_k32<Mxfp8, NTv>)) return; } go(gv_gemv_lb<Mxfp8, NTv>, g.y, g.ld, g.odt, g.rscale); } }
+        else if (g.codec == FP8R) { if constexpr (NTv == 1) go(gv_gemv<Fp8r, 1>, g.y, g.ld, g.odt, g.rscale); else if (b512) go(gv_gemv_lb512<Fp8r, NTv>, g.y, g.ld, g.odt, g.rscale); else { if constexpr (NTv >= 2) { if (try_k32(gv_gemv_lb512_k32<Fp8r, NTv>)) return; } go(gv_gemv_lb<Fp8r, NTv>, g.y, g.ld, g.odt, g.rscale); } }
         else if (is_int8_codec(g.codec)) { const int grp = 1 << (g.codec - INT8_G16); if constexpr (NTv == 1) go(gv_gemv_i8<1>, g.y, g.ld, g.odt, grp); else if (b512) go(gv_gemv_i8_lb512<NTv>, g.y, g.ld, g.odt, grp); else go(gv_gemv_i8_lb<NTv>, g.y, g.ld, g.odt, grp); }
-        else { if constexpr (NTv == 1) go(gv_gemv<Bf16w, 1>, g.y, g.ld, g.odt, g.rscale); else if (b512) go(gv_gemv_lb512<Bf16w, NTv>, g.y, g.ld, g.odt, g.rscale); else go(gv_gemv_lb<Bf16w, NTv>, g.y, g.ld, g.odt, g.rscale); }
+        else { if constexpr (NTv == 1) go(gv_gemv<Bf16w, 1>, g.y, g.ld, g.odt, g.rscale); else if (b512) go(gv_gemv_lb512<Bf16w, NTv>, g.y, g.ld, g.odt, g.rscale); else { if constexpr (NTv >= 4) { if (try_k32(gv_gemv_lb512_k32<Bf16w, NTv>)) return; } go(gv_gemv_lb<Bf16w, NTv>, g.y, g.ld, g.odt, g.rscale); } }
     });
 }
 
@@ -782,7 +822,12 @@ inline void launch_k1_fc2(const K1& k, cudaStream_t st)
     k1_pick(k, [&](auto E4, auto K2, auto SH, auto CB) {
         if constexpr (g6mx::NT > 1)
         {
-            if (k.a.M > 8) { k1_tr3_fc2_nt<K1_V(E4), K1_V(K2), K1_V(SH), K1_V(CB)><<<k.g2, k.b2, k.sm2, st>>>(k.a); return; }
+            if (k.a.M > 8)
+            {
+                if (k.a.M <= 16) k1_tr3_fc2_nt<K1_V(E4), K1_V(K2), K1_V(SH), K1_V(CB), 512, 1><<<k.g2, k.b2, k.sm2, st>>>(k.a);
+                else k1_tr3_fc2_nt<K1_V(E4), K1_V(K2), K1_V(SH), K1_V(CB), 512, 2><<<k.g2, k.b2, k.sm2, st>>>(k.a);
+                return;
+            }
         }
         k1_tr3_fc2<K1_V(E4), K1_V(K2), K1_V(SH), K1_V(CB)><<<k.g2, k.b2, k.sm2, st>>>(k.a);
     });
@@ -857,9 +902,15 @@ inline void k1_ovl_fork(const K1& k, const K1Ovl& o, cudaStream_t st)
         {
             if (k.a.M > 8)
             {
-                if (k.b1 <= 256) k1_tr3_fc1_ovl_nt<true, K1_V(K2), 1, K1_V(CB), 256, 2><<<g1, k.b1, k.sm1, o.side>>>(k.a);
-                else k1_tr3_fc1_ovl_nt<true, K1_V(K2), 1, K1_V(CB)><<<g1, k.b1, k.sm1, o.side>>>(k.a);
-                if (o.mode == 1) k1_tr3_fc2_ovl_nt<true, K1_V(K2), 1, K1_V(CB)><<<g2, k.b2, k.sm2, o.side>>>(k.a);
+                const int nsh_l = (nsh + 3) >> 2;
+                const int g1_l = nsh_l * k.a.B * 2 * k.a.KS1, g2_l = nsh_l * k.a.B * k.a.NS2;
+                if (k.b1 <= 256) k1_tr3_fc1_ovl_nt<true, K1_V(K2), 1, K1_V(CB), 256, 2><<<g1_l, k.b1, k.sm1, o.side>>>(k.a);
+                else k1_tr3_fc1_ovl_nt<true, K1_V(K2), 1, K1_V(CB)><<<g1_l, k.b1, k.sm1, o.side>>>(k.a);
+                if (o.mode == 1)
+                {
+                    if (k.a.M <= 16) k1_tr3_fc2_ovl_nt<true, K1_V(K2), 1, K1_V(CB), 512, 1><<<g2_l, k.b2, k.sm2, o.side>>>(k.a);
+                    else k1_tr3_fc2_ovl_nt<true, K1_V(K2), 1, K1_V(CB), 512, 2><<<g2_l, k.b2, k.sm2, o.side>>>(k.a);
+                }
                 return;
             }
         }
@@ -879,7 +930,11 @@ inline void launch_k1_ovl(const K1& k, const K1Ovl& o, cudaStream_t st)
             {
                 if (k.b1 <= 256) k1_tr3_fc1_ovl_nt<true, K1_V(K2), 2, K1_V(CB), 256, 2><<<g1, k.b1, k.sm1, st>>>(k.a);
                 else k1_tr3_fc1_ovl_nt<true, K1_V(K2), 2, K1_V(CB)><<<g1, k.b1, k.sm1, st>>>(k.a);
-                if (o.mode == 1) k1_tr3_fc2_ovl_nt<true, K1_V(K2), 2, K1_V(CB)><<<g2, k.b2, k.sm2, st>>>(k.a);
+                if (o.mode == 1)
+                {
+                    if (k.a.M <= 16) k1_tr3_fc2_ovl_nt<true, K1_V(K2), 2, K1_V(CB), 512, 1><<<g2, k.b2, k.sm2, st>>>(k.a);
+                    else k1_tr3_fc2_ovl_nt<true, K1_V(K2), 2, K1_V(CB), 512, 2><<<g2, k.b2, k.sm2, st>>>(k.a);
+                }
                 return;
             }
         }
@@ -1682,7 +1737,8 @@ inline cudaError_t init()
         if constexpr (g6mx::NT > 1)
         {
             set(reinterpret_cast<const void*>(k1_tr3_fc1_nt<K1_V(E4), K1_V(K2), K1_V(SH), K1_V(CB)>));
-            set(reinterpret_cast<const void*>(k1_tr3_fc2_nt<K1_V(E4), K1_V(K2), K1_V(SH), K1_V(CB)>));
+            set(reinterpret_cast<const void*>(k1_tr3_fc2_nt<K1_V(E4), K1_V(K2), K1_V(SH), K1_V(CB), 512, 1>));
+            set(reinterpret_cast<const void*>(k1_tr3_fc2_nt<K1_V(E4), K1_V(K2), K1_V(SH), K1_V(CB), 512, 2>));
         }
         if constexpr (K1_V(SH))                                         // GR8_ROUTE_OVL (k1_ovl_fork / launch_k1_ovl)
         {
@@ -1696,8 +1752,10 @@ inline cudaError_t init()
                 set(reinterpret_cast<const void*>(k1_tr3_fc1_ovl_nt<true, K1_V(K2), 2, K1_V(CB), 256, 2>));
                 set(reinterpret_cast<const void*>(k1_tr3_fc1_ovl_nt<true, K1_V(K2), 1, K1_V(CB)>));
                 set(reinterpret_cast<const void*>(k1_tr3_fc1_ovl_nt<true, K1_V(K2), 2, K1_V(CB)>));
-                set(reinterpret_cast<const void*>(k1_tr3_fc2_ovl_nt<true, K1_V(K2), 1, K1_V(CB)>));
-                set(reinterpret_cast<const void*>(k1_tr3_fc2_ovl_nt<true, K1_V(K2), 2, K1_V(CB)>));
+                set(reinterpret_cast<const void*>(k1_tr3_fc2_ovl_nt<true, K1_V(K2), 1, K1_V(CB), 512, 1>));
+                set(reinterpret_cast<const void*>(k1_tr3_fc2_ovl_nt<true, K1_V(K2), 2, K1_V(CB), 512, 1>));
+                set(reinterpret_cast<const void*>(k1_tr3_fc2_ovl_nt<true, K1_V(K2), 1, K1_V(CB), 512, 2>));
+                set(reinterpret_cast<const void*>(k1_tr3_fc2_ovl_nt<true, K1_V(K2), 2, K1_V(CB), 512, 2>));
             }
             if constexpr (!K1_V(K2))                                    // GR8_TR3_WIDE4 fused kernels
             {
@@ -1711,6 +1769,36 @@ inline cudaError_t init()
             }
         }
     });
+    int max_smem = 48 * 1024, dev = 0;
+    if (cudaGetDevice(&dev) == cudaSuccess)
+        cudaDeviceGetAttribute(&max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+    for (int nt = 2; nt <= g6mx::NT; ++nt)
+    {
+        const size_t dyn32 = static_cast<size_t>(nt + 1) * 16 * 32 * sizeof(float4);
+        const size_t dyn16 = static_cast<size_t>(nt + 1) * 8 * 32 * sizeof(float4);
+        g6mx::nt_dispatch(nt, [&](auto N) {
+            constexpr int NTv = decltype(N)::value;
+            auto set_dyn = [&](const void* f, size_t d) {
+                if (d > static_cast<size_t>(max_smem)) return;
+                const cudaError_t e = cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(d));
+                if (err == cudaSuccess) err = e;
+            };
+            if constexpr (NTv >= 2)
+            {
+                set_dyn(reinterpret_cast<const void*>(gv_gemv_lb512_k32<Mxfp8, NTv>), dyn32);
+                set_dyn(reinterpret_cast<const void*>(gv_gemv_lb512_k32<Fp8r, NTv>), dyn32);
+            }
+            if constexpr (NTv >= 3)
+            {
+                set_dyn(reinterpret_cast<const void*>(gv_gemv_lb512_k32<Int4v, NTv>), dyn32);
+                set_dyn(reinterpret_cast<const void*>(gv_gemv_lb256_k16<Int4v, NTv>), dyn16);
+#ifdef DEC_SLOT
+                set_dyn(reinterpret_cast<const void*>(gv_gemv_slot_lb256_k16<Int4v, NTv>), dyn16);
+#endif
+            }
+            if constexpr (NTv >= 4) set_dyn(reinterpret_cast<const void*>(gv_gemv_lb512_k32<Bf16w, NTv>), dyn32);
+        });
+    }
     if (err != cudaSuccess) return err;
     return dtr::init();
 }

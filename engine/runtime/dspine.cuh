@@ -184,6 +184,8 @@ struct Dsp
     bind::Gv fc_fill[2];
     int nl = dsp::L;
     int fill_b = dsp::B;
+    bool l2pf_on = false;
+    std::vector<l2pf::Plan> l2p;
     cudaStream_t ref_st = nullptr;
     cudaEvent_t ref_fork = nullptr, ref_join = nullptr;
     DspLayer ly[dsp::L_MAX];
@@ -2481,12 +2483,34 @@ __global__ void __launch_bounds__(128) k_in_batch(BatchInArgs a)
     }
 }
 
-// Gather up to MB=32 verified target tap rows into dense feat_c[MB][NT*HID] (zero padded rows). grid (NT*HID/256, MB), block 256
-__global__ void __launch_bounds__(256) k_feat_gather_b(const __half* src, const int* ctx_src, const int* meta, __half* dst)
+// Fused gather + xfrag pack of verified target tap rows directly from D.feat -> xf_feat/xb_feat (0-ULP, eliminates 5.9 MB/step feat_c round-trip).
+// grid ((NT*HID/16*8+255)/256, mb_eff/8), block 256
+__global__ void __launch_bounds__(256) k_xfrag_feat_b(const __half* src, const int* ctx_src, const int* meta, int mb_eff, u32* f16, u32* bf16)
 {
-    const int r = blockIdx.y, c = blockIdx.x * 256 + threadIdx.x;
-    const size_t stride = (size_t)NT * HID;
-    dst[(size_t)r * stride + c] = (r < meta[4]) ? src[(size_t)ctx_src[r] * stride + c] : __float2half_rn(0.f);
+    constexpr int K_ = NT * HID;
+    const int idx = blockIdx.x * 256 + threadIdx.x;
+    const int ks = idx >> 3, row = idx & 7;
+    if (ks >= K_ / 16) return;
+    const int tile = blockIdx.y, grow = tile * 8 + row;
+    uint4 lo = make_uint4(0u, 0u, 0u, 0u), hi = lo;
+    if (grow < mb_eff && grow < meta[4])
+    {
+        const uint4* s = reinterpret_cast<const uint4*>(src + (size_t)ctx_src[grow] * K_ + ks * 16);
+        lo = s[0]; hi = s[1];
+    }
+    const size_t o = (size_t)tile * (K_ / 16) * 64 + ((size_t)ks * 32 + row * 4) * 2;
+    if (f16)
+    {
+        uint4* d = reinterpret_cast<uint4*>(f16 + o);
+        d[0] = make_uint4(lo.x, hi.x, lo.y, hi.y);
+        d[1] = make_uint4(lo.z, hi.z, lo.w, hi.w);
+    }
+    if (bf16)
+    {
+        uint4* d = reinterpret_cast<uint4*>(bf16 + o);
+        d[0] = make_uint4(bind::h2_to_bf2(lo.x), bind::h2_to_bf2(hi.x), bind::h2_to_bf2(lo.y), bind::h2_to_bf2(hi.y));
+        d[1] = make_uint4(bind::h2_to_bf2(lo.z), bind::h2_to_bf2(hi.z), bind::h2_to_bf2(lo.w), bind::h2_to_bf2(hi.w));
+    }
 }
 
 struct KvBatchCtxArgs
@@ -2700,21 +2724,23 @@ __global__ void __launch_bounds__(256) k_bridge_msg_batch(BridgeMsgBatchArgs a)
     }
 }
 
-// Batched LWR refinement kernels (up to KB_MAX=30 draft rows, N_PREDS_B=450 predecessors)
-// grid (CODE_R / 128, 16, 2), block 128
+// Batched LWR refinement kernels (single-pass weight streaming over NH*K draft rows, 0-ULP exact)
+// grid (CODE_R / 128, 16, grid_z), block 128
+template <int NH>
 __global__ void __launch_bounds__(128) k_ref_wt_pre_part_b(const __nv_bfloat16* wlast, const float* pre_inj,
                                                            const int* d_row, const int* meta, float* wt_part)
 {
-    __shared__ float s_pre[K][64];
-    const int t = threadIdx.x, r = blockIdx.x * 128 + t, sp = blockIdx.y, half = blockIdx.z;
+    constexpr int NR = NH * K;
+    __shared__ float s_pre[NR][64];
+    const int t = threadIdx.x, r = blockIdx.x * 128 + t, sp = blockIdx.y, blk = blockIdx.z;
     const int nd = meta[2];
     const int h0 = sp * (HID / 16), h1 = h0 + (HID / 16);
-    float acc[K] = {};
+    float acc[NR] = {};
     for (int hb = h0; hb < h1; hb += 64)
     {
-        for (int idx = t; idx < K * 64; idx += 128)
+        for (int idx = t; idx < NR * 64; idx += 128)
         {
-            const int m = idx >> 6, dh = idx & 63, d = half * K + m;
+            const int m = idx >> 6, dh = idx & 63, d = blk * NR + m;
             s_pre[m][dh] = (d < nd) ? pre_inj[(size_t)d_row[d] * HID + hb + dh] : 0.f;
         }
         __syncthreads();
@@ -2723,15 +2749,15 @@ __global__ void __launch_bounds__(128) k_ref_wt_pre_part_b(const __nv_bfloat16* 
         {
             const float wv = __bfloat162float(wlast[(size_t)(hb + dh) * CODE_R + r]);
             #pragma unroll
-            for (int m = 0; m < K; ++m) acc[m] += wv * s_pre[m][dh];
+            for (int m = 0; m < NR; ++m) acc[m] += wv * s_pre[m][dh];
         }
         __syncthreads();
     }
     #pragma unroll
-    for (int m = 0; m < K; ++m)
-        wt_part[((size_t)sp * KB_MAX + (half * K + m)) * CODE_R + r] = acc[m];
+    for (int m = 0; m < NR; ++m)
+        wt_part[((size_t)sp * KB_MAX + (blk * NR + m)) * CODE_R + r] = acc[m];
 }
-// grid (CODE_R / 128, KB_MAX), block 128
+// grid (CODE_R / 128, kb), block 128
 __global__ void __launch_bounds__(128) k_ref_wt_pre_red_b(const float* wt_part, float* wt_pre)
 {
     const int r = blockIdx.x * 128 + threadIdx.x, d = blockIdx.y;
@@ -2740,25 +2766,27 @@ __global__ void __launch_bounds__(128) k_ref_wt_pre_red_b(const float* wt_part, 
     for (int sp = 0; sp < 16; ++sp) s += wt_part[((size_t)sp * KB_MAX + d) * CODE_R + r];
     wt_pre[(size_t)d * CODE_R + r] = s;
 }
-// grid (CODE_R / 8, 2), block 256
+// grid (CODE_R / 8, grid_y), block 256
+template <int NH>
 __global__ void __launch_bounds__(256) k_ref_gq_recv_b(const __nv_bfloat16* gq, const __nv_bfloat16* gb,
                                                        const float* recv_last, const int* d_row, const int* meta, float* gq_recv)
 {
-    __shared__ float s_recv[K][64];
+    constexpr int NR = NH * K;
+    __shared__ float s_recv[NR][64];
     const int t = threadIdx.x, w = t >> 5, l = t & 31;
-    const int r = blockIdx.x * 8 + w, half = blockIdx.y, nd = meta[2];
-    float acc[K] = {};
+    const int r = blockIdx.x * 8 + w, blk = blockIdx.y, nd = meta[2];
+    float acc[NR] = {};
     for (int c0 = 0; c0 < CODE_C; c0 += 64)
     {
-        for (int idx = t; idx < K * 64; idx += 256)
+        for (int idx = t; idx < NR * 64; idx += 256)
         {
-            const int m = idx >> 6, ci = idx & 63, d = half * K + m;
+            const int m = idx >> 6, ci = idx & 63, d = blk * NR + m;
             s_recv[m][ci] = (d < nd) ? recv_last[(size_t)d_row[d] * CODE_C + c0 + ci] : 0.f;
         }
         __syncthreads();
         const float2 w_gq = __bfloat1622float2(reinterpret_cast<const __nv_bfloat162*>(gq + (size_t)r * CODE_C + c0)[l]);
         #pragma unroll
-        for (int m = 0; m < K; ++m)
+        for (int m = 0; m < NR; ++m)
         {
             const float2 rv = reinterpret_cast<const float2*>(s_recv[m])[l];
             acc[m] += w_gq.x * rv.x + w_gq.y * rv.y;
@@ -2767,12 +2795,12 @@ __global__ void __launch_bounds__(256) k_ref_gq_recv_b(const __nv_bfloat16* gq, 
     }
     const float b = __bfloat162float(gb[r]);
     #pragma unroll
-    for (int m = 0; m < K; ++m)
+    for (int m = 0; m < NR; ++m)
     {
         float v = acc[m];
         #pragma unroll
         for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-        if (l == 0) gq_recv[(size_t)(half * K + m) * CODE_R + r] = b + v;
+        if (l == 0) gq_recv[(size_t)(blk * NR + m) * CODE_R + r] = b + v;
     }
 }
 
@@ -3368,10 +3396,25 @@ inline void dsp_build(Dsp& D, const Model& main, const Find& find, const DspMeta
     if (shared_pf) { D.pf_feat = shared_pf; D.owns_pf = false; }
     else if (pf) { D.pf_feat = dmalloc<__half>((size_t)WIN * NT * HID); D.owns_pf = true; }
 
-    D.xf_feat = frag(NT * HID); D.xb_feat = frag(NT * HID);
+    auto need_bf = [&](const std::string& name) { return find(name).shape[2] != 528; };
+    const bool bf_feat = need_bf("D.fc.gv");
+    bool bf_ctxn = false, bf_x = false, bf_xc = false, bf_ao = false, bf_act = false, bf_br = false;
+    for (int j = 0; j < D.nl; ++j)
+    {
+        const std::string p_ = "D" + std::to_string(j) + ".";
+        const bool kv_bf = need_bf(p_ + "kv.gv"), q_bf = need_bf(p_ + "q.gv"), gu_bf = need_bf(p_ + "gu.gv");
+        bf_ctxn |= kv_bf;
+        bf_ao |= need_bf(p_ + "o.gv");
+        bf_act |= need_bf(p_ + "down.gv");
+        bf_br |= need_bf(p_ + "write.gv");
+        bf_x |= need_bf(p_ + "read.gv");
+        if (D.has_conv) { bf_x |= need_bf(p_ + "aconv.gv") || need_bf(p_ + "mconv.gv"); bf_xc |= q_bf || kv_bf || gu_bf; }
+        else bf_x |= q_bf || kv_bf || gu_bf;
+    }
+    D.xf_feat = frag(NT * HID); D.xb_feat = bf_feat ? frag(NT * HID) : nullptr;
     D.fco = dmalloc<float>((size_t)B * NFR);
     D.ctxn = dmalloc<__half>((size_t)B * HID);
-    D.xf_ctxn = frag(HID); D.xb_ctxn = frag(HID);
+    D.xf_ctxn = frag(HID); D.xb_ctxn = bf_ctxn ? frag(HID) : nullptr;
     D.kvc = dmalloc<__half>((size_t)D.nl * B * 2 * NKR * HD);
     D.kring = dmalloc<__half>((size_t)D.nrings * D.ring_lstride);
     D.vring = dmalloc<__half>((size_t)D.nrings * D.ring_lstride);
@@ -3381,22 +3424,22 @@ inline void dsp_build(Dsp& D, const Model& main, const Find& find, const DspMeta
     D.norm2_pre = dmalloc<float>(B);
     D.x = dmalloc<__half>((size_t)B * HID);
     D.x_br = dmalloc<__half>((size_t)B * HID);
-    D.xf_x = frag(HID); D.xb_x = frag(HID);
-    if (D.has_conv) { D.xc = dmalloc<__half>((size_t)B * HID); D.xf_xc = frag(HID); D.xb_xc = frag(HID); D.dlt_a = dmalloc<float>((size_t)B * CPO); D.dlt_m = dmalloc<float>((size_t)B * CPO); }
+    D.xf_x = frag(HID); D.xb_x = bf_x ? frag(HID) : nullptr;
+    if (D.has_conv) { D.xc = dmalloc<__half>((size_t)B * HID); D.xf_xc = frag(HID); D.xb_xc = bf_xc ? frag(HID) : nullptr; D.dlt_a = dmalloc<float>((size_t)B * CPO); D.dlt_m = dmalloc<float>((size_t)B * CPO); }
     D.q = dmalloc<__half>((size_t)B * NHR * HD);
     D.kvq = dmalloc<__half>((size_t)B * 2 * NKR * HD);
     D.qf = dmalloc<float>((size_t)B * NHR * HD);
     D.apart = dmalloc<float>((size_t)NHR * SPLIT * B * (HD + 4));
     D.ao = dmalloc<__half>((size_t)B * NHR * HD);
-    D.xf_ao = frag(NHR * HD); D.xb_ao = frag(NHR * HD);
+    D.xf_ao = frag(NHR * HD); D.xb_ao = bf_ao ? frag(NHR * HD) : nullptr;
     D.part = dmalloc<uint16_t>((size_t)B * HID);
     D.guo = dmalloc<__half>((size_t)B * 2 * NIR);
     D.act = dmalloc<__half>((size_t)B * NIR);
-    D.xf_act = frag(NIR); D.xb_act = frag(NIR);
+    D.xf_act = frag(NIR); D.xb_act = bf_act ? frag(NIR) : nullptr;
     D.br_read = dmalloc<float>((size_t)B * CODE_C);
     D.br_feat = dmalloc<float>((size_t)B * CODE_C);
     D.br_gm = dmalloc<__half>((size_t)B * CODE_R);
-    D.xf_br = frag(CODE_R); D.xb_br = frag(CODE_R);
+    D.xf_br = frag(CODE_R); D.xb_br = bf_br ? frag(CODE_R) : nullptr;
     D.br_delta = dmalloc<float>((size_t)B * HID);
     D.g_wlast = dmalloc<float>((size_t)CODE_R * CODE_R);
     D.g_wlast_bf = dmalloc<__nv_bfloat16>((size_t)CODE_R * CODE_R);
@@ -3510,10 +3553,10 @@ inline void dsp_build(Dsp& D, const Model& main, const Find& find, const DspMeta
         const int ftiles = g6mx::tiles(BF_H); // 4 for BF_H = 32
         auto ffrag = [&](int k) { return dmalloc<u32>((size_t)ftiles * (k / 16) * 64); };
         D.feat_fill = dmalloc<__half>((size_t)BF_H * NT * HID);
-        D.xf_feat_fill = ffrag(NT * HID); D.xb_feat_fill = ffrag(NT * HID);
+        D.xf_feat_fill = ffrag(NT * HID); D.xb_feat_fill = bf_feat ? ffrag(NT * HID) : nullptr;
         D.fco_fill = dmalloc<float>((size_t)BF * NFR);
         D.ctxn_fill = dmalloc<__half>((size_t)BF_H * HID);
-        D.xf_ctxn_fill = ffrag(HID); D.xb_ctxn_fill = ffrag(HID);
+        D.xf_ctxn_fill = ffrag(HID); D.xb_ctxn_fill = bf_ctxn ? ffrag(HID) : nullptr;
         D.kvc_fill = dmalloc<__half>((size_t)D.nl * BF_H * 2 * NKR * HD);
         auto gv_m = [&](const std::string& name, int tpc, int ks, int M_, const u32* xf, const u32* xb, void* y, int odt, int K_, int O_, bind::Gv& g) {
             const TensorRef t = find(name);
@@ -3584,10 +3627,10 @@ inline void dsp_build(Dsp& D, const Model& main, const Find& find, const DspMeta
         const int btiles = g6mx::tiles(MB); // 4 for MB=32
         auto bfrag = [&](int k) { return dmalloc<u32>((size_t)btiles * (k / 16) * 64); };
         B_.feat_c = dmalloc<__half>((size_t)MB * NT * HID);
-        B_.xf_feat = bfrag(NT * HID); B_.xb_feat = bfrag(NT * HID);
+        B_.xf_feat = bfrag(NT * HID); B_.xb_feat = bf_feat ? bfrag(NT * HID) : nullptr;
         B_.fco = dmalloc<float>((size_t)MB * NFR);
         B_.ctxn = dmalloc<__half>((size_t)MB * HID);
-        B_.xf_ctxn = bfrag(HID); B_.xb_ctxn = bfrag(HID);
+        B_.xf_ctxn = bfrag(HID); B_.xb_ctxn = bf_ctxn ? bfrag(HID) : nullptr;
         B_.kvc = dmalloc<__half>((size_t)D.nl * MB * 2 * NKR * HD);
         B_.resid = dmalloc<float>((size_t)MB * HID);
         B_.pre_inj = dmalloc<float>((size_t)MB * HID);
@@ -3595,11 +3638,11 @@ inline void dsp_build(Dsp& D, const Model& main, const Find& find, const DspMeta
         B_.norm2_pre = dmalloc<float>(MB);
         B_.x = dmalloc<__half>((size_t)MB * HID);
         B_.x_br = dmalloc<__half>((size_t)MB * HID);
-        B_.xf_x = bfrag(HID); B_.xb_x = bfrag(HID);
+        B_.xf_x = bfrag(HID); B_.xb_x = bf_x ? bfrag(HID) : nullptr;
         if (D.has_conv)
         {
             B_.xc = dmalloc<__half>((size_t)MB * HID);
-            B_.xf_xc = bfrag(HID); B_.xb_xc = bfrag(HID);
+            B_.xf_xc = bfrag(HID); B_.xb_xc = bf_xc ? bfrag(HID) : nullptr;
             B_.dlt_a = dmalloc<float>((size_t)MB * CPO);
             B_.dlt_m = dmalloc<float>((size_t)MB * CPO);
         }
@@ -3608,15 +3651,15 @@ inline void dsp_build(Dsp& D, const Model& main, const Find& find, const DspMeta
         B_.qf = dmalloc<float>((size_t)MB * NHR * HD);
         B_.apart = dmalloc<float>((size_t)NHR * SPLIT * MB * (HD + 4));
         B_.ao = dmalloc<__half>((size_t)MB * NHR * HD);
-        B_.xf_ao = bfrag(NHR * HD); B_.xb_ao = bfrag(NHR * HD);
+        B_.xf_ao = bfrag(NHR * HD); B_.xb_ao = bf_ao ? bfrag(NHR * HD) : nullptr;
         B_.part = dmalloc<uint16_t>((size_t)MB * HID);
         B_.guo = dmalloc<__half>((size_t)MB * 2 * NIR);
         B_.act = dmalloc<__half>((size_t)MB * NIR);
-        B_.xf_act = bfrag(NIR); B_.xb_act = bfrag(NIR);
+        B_.xf_act = bfrag(NIR); B_.xb_act = bf_act ? bfrag(NIR) : nullptr;
         B_.br_read = dmalloc<float>((size_t)MB * CODE_C);
         B_.br_feat = dmalloc<float>((size_t)MB * CODE_C);
         B_.br_gm = dmalloc<__half>((size_t)MB * CODE_R);
-        B_.xf_br = bfrag(CODE_R); B_.xb_br = bfrag(CODE_R);
+        B_.xf_br = bfrag(CODE_R); B_.xb_br = bf_br ? bfrag(CODE_R) : nullptr;
         B_.br_delta = dmalloc<float>((size_t)MB * HID);
         B_.xf_head = bfrag(HID);
         B_.hlog = dmalloc<float>((size_t)MB * D.vn);
@@ -3799,6 +3842,58 @@ inline void dsp_body_i4(Dsp& D, cudaStream_t st, int mode = 1)
             D.rank, mode, tag, i4 / 1e6, mx / 1e6);
 }
 
+inline void dsp_l2pf_init(Dsp& D)
+{
+    if (D.l2pf_on || D.nl <= 0) return;
+    // Internal DSpine RDMA wait TMA L2PF plans (active when GR8_L2PF!=0 && GR8_DSP_FUSE_WAIT=0)
+    D.l2p.assign(2 * D.nl + 1, l2pf::Plan{});
+    for (const bind::Gv* g : {&D.ly[0].kvc, &D.ly[0].o})
+        if (g->on) D.l2p[0].add(l2pf::T_EH, g->w, bind::gv_bytes(*g));
+    for (int j = 0; j < D.nl; ++j)
+    {
+        l2pf::Plan& pa = D.l2p[1 + 2 * j];
+        if (D.has_conv && D.ly[j].mc.on) pa.add(l2pf::T_EH, D.ly[j].mc.w, bind::gv_bytes(D.ly[j].mc));
+        if (D.ly[j].gu.on) pa.add(l2pf::T_EH, D.ly[j].gu.w, bind::gv_bytes(D.ly[j].gu));
+        if (D.ly[j].down.on) pa.add(l2pf::T_EH, D.ly[j].down.w, bind::gv_bytes(D.ly[j].down));
+
+        l2pf::Plan& pm = D.l2p[2 + 2 * j];
+        if (D.ly[j].read.on) pm.add(l2pf::T_EH, D.ly[j].read.w, bind::gv_bytes(D.ly[j].read));
+        if (D.ly[j].write.on) pm.add(l2pf::T_EH, D.ly[j].write.w, bind::gv_bytes(D.ly[j].write));
+        if (j + 1 < D.nl)
+        {
+            if (D.has_conv && D.ly[j + 1].ac.on) pm.add(l2pf::T_XIN, D.ly[j + 1].ac.w, bind::gv_bytes(D.ly[j + 1].ac));
+            if (D.ly[j + 1].q.on) pm.add(l2pf::T_XIN, D.ly[j + 1].q.w, bind::gv_bytes(D.ly[j + 1].q));
+            if (D.ly[j + 1].kv.on) pm.add(l2pf::T_XIN, D.ly[j + 1].kv.w, bind::gv_bytes(D.ly[j + 1].kv));
+        }
+        else if (D.head.lm_head.on)
+        {
+            pm.add(l2pf::T_XIN, D.head.lm_head.w, bind::gv_bytes(D.head.lm_head));
+        }
+    }
+    D.l2pf_on = true;
+}
+
+inline void l2pf_set_dsp_front(Dsp& D)
+{
+    l2pf::Plan P;
+    if (D.fc.on) P.add(l2pf::T_EH, D.fc.w, bind::gv_bytes(D.fc));
+    if (D.nl > 0)
+    {
+        for (const bind::Gv* g : {&D.ly[0].kvc, &D.ly[0].q, &D.ly[0].kv})
+            if (g->on) P.add(l2pf::T_XIN, g->w, bind::gv_bytes(*g));
+    }
+    l2pf::Cfg& c = l2pf::cfg();
+    c.dsp_front = P;
+    c.dsp_front_on = true;
+    dsp_l2pf_init(D);
+    size_t n = 0;
+    for (int t = 0; t < l2pf::NTG; ++t)
+        for (int k = 0; k < 4; ++k) n += P.n[t][k];
+    if (D.rank == 0)
+        fprintf(stderr, "# rank 0: GR8_MTP_L2PF=%d: main head-merge tails prefetch DSpine front (%.1f MB: fc %.1f, L0), <= %.0f us (internal_l2pf=%d)\n",
+                c.mtp, n / 1e6, D.fc.on ? bind::gv_bytes(D.fc) / 1e6 : 0.0, c.mtp_us, (!D.fuse_wait && D.l2pf_on && c.win) ? 1 : 0);
+}
+
 // ---------------------------------------------------------------- phases & steps
 namespace dspk {
 // E6: Cross-rank serving-path draft + K agreement check over fabf collective 0 (16 bytes).
@@ -3879,8 +3974,19 @@ inline void dsp_put(Dsp& D, int c, cudaStream_t st, bool slotted = false)
     k_put_publish<<<16, 128, 0, st>>>(reinterpret_cast<const uint4*>(D.part), D.f, D.stepp, c, dsp::B * (HID * 2 / 16), D.tickets + c);
 }
 
-inline void dsp_wait(Dsp& D, int c, size_t bytes, cudaStream_t st)
+inline void dsp_l2pf_win(const Dsp& D, int c, size_t bytes, cudaStream_t st, float us_budget = 0.f)
 {
+    const l2pf::Cfg& g = l2pf::cfg();
+    if (D.fuse_wait || !D.l2pf_on || !g.armed || c < 0 || c >= (int)D.l2p.size()) return;
+    l2pf::Stop s;
+    s.f = D.f; s.c = c; s.payload = bytes; s.stepp = D.stepp;
+    const float us = us_budget > 0.f ? us_budget : g.us[l2pf::W_M];
+    l2pf::window_us(us, l2pf::T_EH, 140 + c, D.l2p[c], s, st);
+}
+
+inline void dsp_wait(Dsp& D, int c, size_t bytes, cudaStream_t st, float us_budget = 0.f)
+{
+    dsp_l2pf_win(D, c, bytes, st, us_budget);
     glue::k_wait_peers<<<1, 32, 0, st>>>(D.f, D.stepp, c, bytes, dsp::ERR);
 }
 
@@ -3932,7 +4038,9 @@ inline void dsp_attn_pre(Dsp& D, int j, cudaStream_t st)
 {
     using namespace dsp;
     DspLayer& y = D.ly[j];
+#ifndef DEC_SLOT
     if (j == 0) dsp_xfrag(D.x, HID, D.xf_x, D.xb_x, st);
+#endif
     if (D.has_conv)
     {
         bind::launch(y.ac, st);
@@ -4076,8 +4184,11 @@ inline void dsp_phase(Dsp& D, int p, cudaStream_t st, bool query = true)
         if (query)
         {
             // R2v4 bit-exact RDMA overlap #1: hoist Layer 0 embed + conv + q/kv/q_rope under Collective 0 flight
-            glue::k_embed_norm<<<dim3(glue::RN_CL, B), glue::RN_T, 0, st>>>(
-                glue::EmbedArgs{D.emb_rows ? D.emb_rows : D.tok, D.emb, D.ly[0].in_norm, D.resid, D.x, D.eps});
+            glue::EmbedArgs ea{D.emb_rows ? D.emb_rows : D.tok, D.emb, D.ly[0].in_norm, D.resid, D.x, D.eps};
+#ifdef DEC_SLOT
+            ea.M = B; ea.xf16 = D.xf_x; ea.xbf16 = D.xb_x;
+#endif
+            glue::k_embed_norm<<<dim3(glue::RN_CL, B), glue::RN_T, 0, st>>>(ea);
             dsp_attn_pre(D, 0, st);
         }
         return;
@@ -4191,7 +4302,10 @@ inline void dsp_phase(Dsp& D, int p, cudaStream_t st, bool query = true)
 
 inline void dsp_step(Dsp& D, cudaStream_t st, bool query = true)
 {
+    const bool do_l2pf = query && !D.fuse_wait && D.l2pf_on && l2pf::cfg().win != 0;
+    if (do_l2pf) l2pf::arm();
     for (int p = 0; p < (query ? (2 * D.nl + 4) : 2); ++p) dsp_phase(D, p, st, query);
+    if (do_l2pf) l2pf::join(st);
 }
 
 // ---------------------------------------------------------------- GR8_S2_DSP_CONC: dual-tier (B32 / B48) batched forward step
@@ -4242,7 +4356,9 @@ inline void dsp_batch_attn_pre(Dsp& D, int j, cudaStream_t st, int mb_eff = dsp:
     using namespace dsp;
     DspBatch& B_ = D.b;
     DspBatchLayer& yb = B_.ly[j];
+#ifndef DEC_SLOT
     if (j == 0) dsp_xfrag_m(B_.x, mb_eff, HID, B_.xf_x, B_.xb_x, st);
+#endif
     if (D.has_conv)
     {
         dsp_launch_m(yb.ac, mb_eff, st);
@@ -4336,6 +4452,8 @@ inline void dsp_batch_step(Dsp& D, cudaStream_t st, bool query = true, int mb_ef
 {
     using namespace dsp;
     DspBatch& B_ = D.b;
+    const bool do_l2pf = query && !D.fuse_wait && D.l2pf_on && l2pf::cfg().win != 0;
+    if (do_l2pf) l2pf::arm();
     const int kb = (mb_eff / 16) * K;
     const int npb = (mb_eff / 16) * N_PREDS;
     // Phase 0: unpack DspBatchIn + gather verified tap rows + fc + publish c=0
@@ -4345,14 +4463,17 @@ inline void dsp_batch_step(Dsp& D, cudaStream_t st, bool query = true, int mb_ef
         B_.tok, B_.qpos, B_.row_ring, B_.row_q0, B_.row_lo, B_.row_loc,
         B_.is_anchor, B_.row_valid, B_.srow,
         B_.d_row, B_.d_is_first, B_.d_tok0, B_.d_pred0, B_.p_didx, B_.p_k, D.mask_id});
-    dspk::k_feat_gather_b<<<dim3(NT * HID / 256, mb_eff), 256, 0, st>>>(D.feat, B_.ctx_src, B_.meta, B_.feat_c);
-    dsp_xfrag_m(B_.feat_c, mb_eff, NT * HID, B_.xf_feat, B_.xb_feat, st);
+    dspk::k_xfrag_feat_b<<<dim3((NT * HID / 16 * 8 + 255) / 256, (mb_eff + 7) / 8), 256, 0, st>>>(
+        D.feat, B_.ctx_src, B_.meta, mb_eff, B_.xf_feat, B_.xb_feat);
     dsp_launch_m(B_.fc, mb_eff, st);
     k_put_publish<<<8, 128, 0, st>>>(reinterpret_cast<const uint4*>(B_.fco), D.f, D.stepp, 0, (int)(dsp_batch_payload(D, 0, mb_eff) / 16), D.tickets);
     if (query)
     {
-        glue::k_embed_norm<<<dim3(glue::RN_CL, mb_eff), glue::RN_T, 0, st>>>(
-            glue::EmbedArgs{B_.tok, D.emb, D.ly[0].in_norm, B_.resid, B_.x, D.eps});
+        glue::EmbedArgs ea{B_.tok, D.emb, D.ly[0].in_norm, B_.resid, B_.x, D.eps};
+#ifdef DEC_SLOT
+        ea.M = mb_eff; ea.xf16 = B_.xf_x; ea.xbf16 = B_.xb_x;
+#endif
+        glue::k_embed_norm<<<dim3(glue::RN_CL, mb_eff), glue::RN_T, 0, st>>>(ea);
         dsp_batch_attn_pre(D, 0, st, mb_eff);
     }
     // Phase 1: wait c=0 -> ctx_norm -> kvc + kv store
@@ -4409,9 +4530,34 @@ inline void dsp_batch_step(Dsp& D, cudaStream_t st, bool query = true, int mb_ef
         D.full_lp > 0.f || D.bb_blend > 0.f, B_.d_row, B_.meta);
     if (D.refine)
     {
-        dspk::k_ref_wt_pre_part_b<<<dim3(CODE_R / 128, 16, kb / K), 128, 0, st>>>(D.br_wlast, B_.pre_inj, B_.d_row, B_.meta, B_.wt_part);
-        dspk::k_ref_wt_pre_red_b<<<dim3(CODE_R / 128, kb), 128, 0, st>>>(B_.wt_part, B_.wt_pre);
-        dspk::k_ref_gq_recv_b<<<dim3(CODE_R / 8, kb / K), 256, 0, st>>>(D.br_gq, D.br_gb, B_.br_feat, B_.d_row, B_.meta, B_.gq_recv);
+        const int nh = kb / K;
+        bool launched_b = false;
+        if constexpr (KB_MAX >= 2 * K)
+        {
+            if (nh == 2)
+            {
+                dspk::k_ref_wt_pre_part_b<2><<<dim3(CODE_R / 128, 16), 128, 0, st>>>(D.br_wlast, B_.pre_inj, B_.d_row, B_.meta, B_.wt_part);
+                dspk::k_ref_wt_pre_red_b<<<dim3(CODE_R / 128, kb), 128, 0, st>>>(B_.wt_part, B_.wt_pre);
+                dspk::k_ref_gq_recv_b<2><<<CODE_R / 8, 256, 0, st>>>(D.br_gq, D.br_gb, B_.br_feat, B_.d_row, B_.meta, B_.gq_recv);
+                launched_b = true;
+            }
+        }
+        if constexpr (KB_MAX >= 3 * K)
+        {
+            if (nh == 3)
+            {
+                dspk::k_ref_wt_pre_part_b<3><<<dim3(CODE_R / 128, 16), 128, 0, st>>>(D.br_wlast, B_.pre_inj, B_.d_row, B_.meta, B_.wt_part);
+                dspk::k_ref_wt_pre_red_b<<<dim3(CODE_R / 128, kb), 128, 0, st>>>(B_.wt_part, B_.wt_pre);
+                dspk::k_ref_gq_recv_b<3><<<CODE_R / 8, 256, 0, st>>>(D.br_gq, D.br_gb, B_.br_feat, B_.d_row, B_.meta, B_.gq_recv);
+                launched_b = true;
+            }
+        }
+        if (!launched_b)
+        {
+            dspk::k_ref_wt_pre_part_b<1><<<dim3(CODE_R / 128, 16, nh), 128, 0, st>>>(D.br_wlast, B_.pre_inj, B_.d_row, B_.meta, B_.wt_part);
+            dspk::k_ref_wt_pre_red_b<<<dim3(CODE_R / 128, kb), 128, 0, st>>>(B_.wt_part, B_.wt_pre);
+            dspk::k_ref_gq_recv_b<1><<<dim3(CODE_R / 8, nh), 256, 0, st>>>(D.br_gq, D.br_gb, B_.br_feat, B_.d_row, B_.meta, B_.gq_recv);
+        }
     }
     const size_t wbt = dsp_batch_payload(D, 2 * D.nl + 1, mb_eff);
     if (!D.fuse_wait) dsp_wait(D, 2 * D.nl + 1, wbt, st);
@@ -4453,6 +4599,7 @@ inline void dsp_batch_step(Dsp& D, cudaStream_t st, bool query = true, int mb_ef
         B_.cand_l, (D.full_lp > 0.f || D.bb_blend > 0.f) ? B_.lse_tail : nullptr,
         D.full_lp, D.lp_temp, D.disagree_pen, D.bb_blend, D.ent_w, D.markov_w,
         B_.srow, B_.out, D.refine, npb});
+    if (do_l2pf) l2pf::join(st);
 }
 
 
@@ -4491,8 +4638,11 @@ inline void dsp_post_step(Dsp& D, cudaStream_t st, bool query = true)
     dsp_in(D, st);
     dsp_post_kv(D, st);
     if (!query) return;
-    glue::k_embed_norm<<<dim3(glue::RN_CL, B), glue::RN_T, 0, st>>>(
-        glue::EmbedArgs{D.emb_rows ? D.emb_rows : D.tok, D.emb, D.ly[0].in_norm, D.resid, D.x, D.eps});
+    glue::EmbedArgs ea{D.emb_rows ? D.emb_rows : D.tok, D.emb, D.ly[0].in_norm, D.resid, D.x, D.eps};
+#ifdef DEC_SLOT
+    ea.M = B; ea.xf16 = D.xf_x; ea.xbf16 = D.xb_x;
+#endif
+    glue::k_embed_norm<<<dim3(glue::RN_CL, B), glue::RN_T, 0, st>>>(ea);
     dsp_attn(D, 0, st);
     for (int j = 0; j < D.nl; ++j)
     {

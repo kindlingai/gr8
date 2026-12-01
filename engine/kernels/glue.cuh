@@ -298,7 +298,7 @@ __device__ __forceinline__ void cluster_rms_store(const float (&x)[8], const __n
     o.y = pack_h2(x[2] * inv * wf[2], x[3] * inv * wf[3]);
     o.z = pack_h2(x[4] * inv * wf[4], x[5] * inv * wf[5]);
     o.w = pack_h2(x[6] * inv * wf[6], x[7] * inv * wf[7]);
-    *reinterpret_cast<uint4*>(out_row + col0) = o;
+    if (out_row) *reinterpret_cast<uint4*>(out_row + col0) = o;
     if (out2_row) *reinterpret_cast<uint4*>(out2_row + col0) = o;      // same bytes (prefill RS: the all-gather slot)
 #ifdef DEC_SLOT
     if (o_ret) *o_ret = o;
@@ -332,6 +332,38 @@ __device__ __forceinline__ void cluster_project_add_rms_store(
 
 // ---------------------------------------------------------------- embedding (+ first input RMSNorm)
 
+__device__ __forceinline__ u32 h2w_to_bf2(u32 w)
+{
+    const float2 f = __half22float2(as_h2(w));
+    return pack_bf2(f.x, f.y);
+}
+
+#ifdef DEC_SLOT
+// This thread's 8 normed halves o (columns col0..col0+7, col0 % 8 == 0) of row m -> fragment table words
+// [((ks * 32 + m * 4 + c) * 2 + r)], ks = col0 / 16, r = col0 / 8 % 2: threads 2j (r = 0) and 2j+1 (r = 1) hold the two
+// halves of one k16 step and swap words, then store the two 16-byte quads k_xfrag stores. Rows 8 t .. 8 t + 7 are the
+// tile t table (KSH * 16 uint4 after tile t - 1's). The CTAs of row M-1 also write the rest of its tile (rows M..8 t + 7)
+// as zero. All threads of the warp call it.
+__device__ __forceinline__ void frag_store(const uint4& o, int col0, int m, int M, u32* f16, u32* bf16)
+{
+    const bool odd = threadIdx.x & 1;
+    const u32 pa = __shfl_xor_sync(0xffffffffu, odd ? o.x : o.z, 1);
+    const u32 pb = __shfl_xor_sync(0xffffffffu, odd ? o.y : o.w, 1);
+    const uint4 q = odd ? make_uint4(pa, o.z, pb, o.w) : make_uint4(o.x, pa, o.y, pb);
+    const int tile = m >> 3, mr = m & 7;
+    const size_t i = (size_t)tile * KSH * 16 + (size_t)(col0 >> 4) * 16 + odd;   // uint4 index of (tile, ks, row 0, this half)
+    if (f16) reinterpret_cast<uint4*>(f16)[i + mr * 2] = q;
+    if (bf16)
+        reinterpret_cast<uint4*>(bf16)[i + mr * 2] = make_uint4(h2w_to_bf2(q.x), h2w_to_bf2(q.y), h2w_to_bf2(q.z), h2w_to_bf2(q.w));
+    if (m == M - 1)
+        for (int z = mr + 1; z < 8; ++z)
+        {
+            if (f16) reinterpret_cast<uint4*>(f16)[i + z * 2] = make_uint4(0u, 0u, 0u, 0u);
+            if (bf16) reinterpret_cast<uint4*>(bf16)[i + z * 2] = make_uint4(0u, 0u, 0u, 0u);
+        }
+}
+#endif
+
 struct EmbedArgs
 {
     const int* tok;               // [M] token ids, device memory (written by the previous step's sampler)
@@ -342,6 +374,11 @@ struct EmbedArgs
     float eps;
     const int8_t* emb_i8 = nullptr;   // [VOCAB][6144] symmetric per-row INT8 embedding (TP=2)
     const float* emb_scale = nullptr; // [VOCAB] per-row scale
+#ifdef DEC_SLOT
+    int M = 0;
+    u32* xf16 = nullptr;
+    u32* xbf16 = nullptr;
+#endif
 };
 
 // grid (RN_CL, M), block RN_T
@@ -366,7 +403,14 @@ __global__ void __cluster_dims__(RN_CL, 1, 1) __launch_bounds__(RN_T) k_embed_no
     float4* r = reinterpret_cast<float4*>(a.resid + (size_t)m * HID + col0);
     r[0] = make_float4(x[0], x[1], x[2], x[3]);
     r[1] = make_float4(x[4], x[5], x[6], x[7]);
+#ifdef DEC_SLOT
+    uint4 o;
+    __half* out_row = a.out ? (a.out + (size_t)m * HID) : nullptr;
+    cluster_rms_store(x, a.w, a.eps, out_row, col0, nullptr, &o);
+    if (a.xf16 || a.xbf16) frag_store(o, col0, m, a.M, a.xf16, a.xbf16);
+#else
     cluster_rms_store(x, a.w, a.eps, a.out + (size_t)m * HID, col0);
+#endif
 }
 
 // ---------------------------------------------------------------- all-reduce consume + residual + RMSNorm
@@ -388,38 +432,6 @@ struct ArNormArgs
 #endif
     unsigned wait_code = 0;       // non-zero: fuse wait_peers(c, M*HID*2, wait_code) into k_ar_add_norm
 };
-
-__device__ __forceinline__ u32 h2w_to_bf2(u32 w)
-{
-    const float2 f = __half22float2(as_h2(w));
-    return pack_bf2(f.x, f.y);
-}
-
-#ifdef DEC_SLOT
-// This thread's 8 normed halves o (columns col0..col0+7, col0 % 8 == 0) of row m -> fragment table words
-// [((ks * 32 + m * 4 + c) * 2 + r)], ks = col0 / 16, r = col0 / 8 % 2: threads 2j (r = 0) and 2j+1 (r = 1) hold the two
-// halves of one k16 step and swap words, then store the two 16-byte quads k_xfrag stores. Rows 8 t .. 8 t + 7 are the
-// tile t table (KSH * 16 uint4 after tile t - 1's). The CTAs of row M-1 also write the rest of its tile (rows M..8 t + 7)
-// as zero. All threads of the warp call it.
-__device__ __forceinline__ void frag_store(const uint4& o, int col0, int m, int M, u32* f16, u32* bf16)
-{
-    const bool odd = threadIdx.x & 1;
-    const u32 pa = __shfl_xor_sync(0xffffffffu, odd ? o.x : o.z, 1);
-    const u32 pb = __shfl_xor_sync(0xffffffffu, odd ? o.y : o.w, 1);
-    const uint4 q = odd ? make_uint4(pa, o.z, pb, o.w) : make_uint4(o.x, pa, o.y, pb);
-    const int tile = m >> 3, mr = m & 7;
-    const size_t i = (size_t)tile * KSH * 16 + (size_t)(col0 >> 4) * 16 + odd;   // uint4 index of (tile, ks, row 0, this half)
-    reinterpret_cast<uint4*>(f16)[i + mr * 2] = q;
-    if (bf16)
-        reinterpret_cast<uint4*>(bf16)[i + mr * 2] = make_uint4(h2w_to_bf2(q.x), h2w_to_bf2(q.y), h2w_to_bf2(q.z), h2w_to_bf2(q.w));
-    if (m == M - 1)
-        for (int z = mr + 1; z < 8; ++z)
-        {
-            reinterpret_cast<uint4*>(f16)[i + z * 2] = make_uint4(0u, 0u, 0u, 0u);
-            if (bf16) reinterpret_cast<uint4*>(bf16)[i + z * 2] = make_uint4(0u, 0u, 0u, 0u);
-        }
-}
-#endif
 
 // grid (RN_CL, M), block RN_T. Slot payload = M x 6144 BF16 row-major.
 // When a.wait_code != 0, cluster rank 0 spins on peer tails and syncs the cluster, then other CTAs perform a single
@@ -474,9 +486,10 @@ __global__ void __cluster_dims__(RN_CL, 1, 1) __launch_bounds__(RN_T) k_ar_add_n
     const bool steer = steer_on(a.steer, m);
 #ifdef DEC_SLOT
     uint4 o;
+    __half* out_row = a.out ? (a.out + (size_t)m * HID) : nullptr;
     if (steer)
         cluster_project_add_rms_store(x, a.steer, m, col0, r, a.w, a.eps,
-                                      a.out + (size_t)m * HID, nullptr, &o);
+                                      out_row, nullptr, &o);
     else
     {
         const float4 r0 = r[0], r1 = r[1];
@@ -484,9 +497,9 @@ __global__ void __cluster_dims__(RN_CL, 1, 1) __launch_bounds__(RN_T) k_ar_add_n
         x[4] += r1.x; x[5] += r1.y; x[6] += r1.z; x[7] += r1.w;
         r[0] = make_float4(x[0], x[1], x[2], x[3]);
         r[1] = make_float4(x[4], x[5], x[6], x[7]);
-        cluster_rms_store(x, a.w, a.eps, a.out + (size_t)m * HID, col0, nullptr, &o);
+        cluster_rms_store(x, a.w, a.eps, out_row, col0, nullptr, &o);
     }
-    if (a.xf16) frag_store(o, col0, m, a.M, a.xf16, a.xbf16);
+    if (a.xf16 || a.xbf16) frag_store(o, col0, m, a.M, a.xf16, a.xbf16);
 #else
     if (steer)
         cluster_project_add_rms_store(x, a.steer, m, col0, r, a.w, a.eps, a.out + (size_t)m * HID);

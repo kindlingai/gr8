@@ -1416,6 +1416,17 @@ inline void launch_embed(Model& m, int M, cudaStream_t st)
     if(m.ds41) { ds41_unit(m,ds41::U_EMBED,0,M,st); return; }
 #endif
     glue::EmbedArgs a{m.tok, m.emb, m.layers[0].attn_norm, m.resid, m.x, glue::RMS_EPS, m.emb_i8, m.emb_scale};
+#ifdef DEC_SLOT
+    const bind::Layer& b0 = layer_for(m, 0, M);
+    if (b0.xf_x.on)
+    {
+        a.M = M;
+        a.out = nullptr;   // L0 x_in reads xf_x directly; m.x is never read before L77 final_norm
+        a.xf16 = b0.xf_x.f16;
+        a.xbf16 = (m.qs.mode == 2 && dec_dense_opt::xin_eligible(m.ddo, 0, b0, m.layers[0].indexer))
+                  ? nullptr : b0.xf_x.bf16;
+    }
+#endif
     glue::k_embed_norm<<<dim3(glue::RN_CL, M), glue::RN_T, 0, st>>>(a);
 }
 
@@ -1573,11 +1584,13 @@ inline void l2pf_window(Model& m, int w, int from, int i, int M, const g6::Fabri
 inline void l2pf_tail(Model& m, int M, cudaStream_t st)
 {
     const l2pf::Cfg& g = l2pf::cfg();
-    if (!g.armed || !(g.mtp & 2) || !g.front_on) return;
+    const bool draft = l2pf_is_draft(m);
+    const bool use_dsp = !draft && g.dsp_front_on;
+    if (!g.armed || !(g.mtp & 2) || (!use_dsp && !g.front_on)) return;
     l2pf::Stop s;
     s.f = m.f; s.c = 2 * m.nl; s.stepp = m.stepp;
     s.hrows = m.srow; s.htk = m.tk; s.hm = M; s.hnc = m.nc;        // as head_args: the merge waits for head_wait_bytes
-    l2pf::window_us(g.mtp_us, l2pf::T_EH, L2PF_TAIL_ID + (l2pf_is_draft(m) ? 1 : 0), g.front, s, st);
+    l2pf::window_us(g.mtp_us, l2pf::T_EH, L2PF_TAIL_ID + (draft ? 1 : 0), use_dsp ? g.dsp_front : g.front, s, st);
 }
 
 // GR8_ATTN_POSIDX (attn.cu use_posidx, E1): layer i's attention call in this step takes the positional index (an indexer
@@ -1793,7 +1806,7 @@ inline void launch_attn_cp(Model& m, int i, int M, int context, int phase, cudaS
         {
             dmark(DP_OTHER, st);
 #ifdef DEC_SLOT
-            if (i == 0)
+            if (i == 0 && l2pf_is_draft(m))
             {
                 bind::Xfrag xf = b.xf_x;
                 if (m.qs.mode == 2 && dec_dense_opt::xin_eligible(m.ddo, i, b, y.indexer)) xf.bf16 = nullptr;
@@ -1940,11 +1953,11 @@ inline void launch_attn_block(Model& m, int i, int M, int context, cudaStream_t 
     {
         dmark(DP_OTHER, st);
 #ifdef DEC_SLOT
-        if (i == 0)
+        if (i == 0 && l2pf_is_draft(m))
         {
             bind::Xfrag xf = b.xf_x;
             if (m.qs.mode == 2 && dec_dense_opt::xin_eligible(m.ddo, i, b, y.indexer)) xf.bf16 = nullptr;
-            bind::launch(xf, st);      // later layers: the fragment tables come from launch_consume(2i-1)
+            bind::launch(xf, st);      // main L0: fused into launch_embed; later layers: launch_consume(2i-1)
         }
 #else
         bind::launch(b.xf_x, st);
@@ -1998,11 +2011,38 @@ inline void launch_consume(Model& m, int c, int M, const __nv_bfloat16* w, __hal
         (c % 2 == 0 || m.steering_scope == steering::Scope::Full || !m.layers[i].moe))
         a.steer = decode_steer(m, i);
 #ifdef DEC_SLOT
-    // fold: the normed rows also go into the fragment tables the next kernel reads (xf_x2 of this layer, xf_x of the
-    // next; after the last layer the head's xf_h still runs)
-    const bind::Xfrag* xf = c % 2 == 0 ? &layer_for(m, c / 2, M).xf_x2 : c / 2 + 1 < m.nl ? &layer_for(m, c / 2 + 1, M).xf_x : nullptr;
-    a.xf16 = xf ? xf->f16 : nullptr;
-    a.xbf16 = xf ? xf->bf16 : nullptr;
+    // fold: write ONLY the fragment tables actually read by the next block (0-ULP, eliminates ~91 MB/step dead writes at M=48):
+    //   c%2==0: dense trellis MLP (xf_x2.on==0) reads io.x2 directly; Trellis MoE (k1.sh) reads io.x2 + router reads xb_x2 only.
+    //   c%2==1: dec_dense_opt::launch_xin (qs.mode==2) converts xf_x->bf16 in registers and never reads xb_x.
+    if (c % 2 == 0)
+    {
+        const bind::Layer& lb = layer_for(m, i, M);
+        if (lb.xf_x2.on)
+        {
+            a.xf16 = (lb.k1.on && lb.k1.sh) ? nullptr : lb.xf_x2.f16;
+            a.xbf16 = lb.xf_x2.bf16;
+        }
+    }
+    else if (i + 1 < m.nl)
+    {
+        const bind::Layer& lb = layer_for(m, i + 1, M);
+        if (lb.xf_x.on)
+        {
+            a.out = nullptr;   // L1..L76 x_in reads xf_x directly; m.x is never read before L77 final_norm
+            a.xf16 = lb.xf_x.f16;
+            a.xbf16 = (m.qs.mode == 2 && dec_dense_opt::xin_eligible(m.ddo, i + 1, lb, m.layers[i + 1].indexer))
+                      ? nullptr : lb.xf_x.bf16;
+        }
+    }
+    else if (i + 1 == m.nl)
+    {
+        const bind::Head& H = head_for(m, M);
+        if (H.xf_h.on && !(m.dh2_mode == 1 && M <= head2::MXM))
+        {
+            a.xf16 = H.xf_h.f16;
+            a.xbf16 = H.xf_h.bf16;
+        }
+    }
 #endif
     dmark(DP_OTHER, st);
     // GR8_WARM=1|2 (read at launch / graph capture): L2 warm-up of the next weights while the wait runs (bind.cuh warm_*,
@@ -2483,7 +2523,9 @@ inline void launch_head_local(Model& m, int M, cudaStream_t st)
     {
         if (m.dh2_mode == 2)
         {
+#ifndef DEC_SLOT
             bind::launch(H.xf_h, st);
+#endif
             bind::launch(m.dh2_gv[M], st);
         }
         head2::launch_front(m.dh2, m.x, HID, m.hlog, m.vn, m.vn, M, st);
@@ -2515,10 +2557,14 @@ inline void launch_head_local(Model& m, int M, cudaStream_t st)
         }
     } else
 #endif
+    {
+#ifndef DEC_SLOT
 #if G6_MODEL_DS41
-    if(!m.ds41)    // ds_mhc::finish already wrote the head's fragment table
+        if(!m.ds41)    // ds_mhc::finish already wrote the head's fragment table
 #endif
-    bind::launch(H.xf_h, st);
+        bind::launch(H.xf_h, st);
+#endif
+    }
     bind::launch(H.lm_head, st);
     if (m.pen_rows)
     {

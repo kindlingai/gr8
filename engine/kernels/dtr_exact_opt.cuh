@@ -307,7 +307,74 @@ __global__ void __launch_bounds__(512, 1) k_op_sub2_xsmem(dec_dense_opt::DtrG a)
 
 // ------------------------------------------------------------------------------------------------ q_b + idx_q (F4)
 
+inline size_t qb_ks1_smem(int M) { return static_cast<size_t>(M) * SMP * sizeof(float); }
 inline size_t qb_ks2_smem(int M) { return static_cast<size_t>(4) * M * SMP * sizeof(float) + 32; }
+
+// Exact 0-partial KS=1 trellis q_b body (256 threads = 8 warps, 1 warp per 16-col tile, exact left-to-right g=0..15 sum).
+// Eliminates up to 1,554 MB/step (M=48) of global FP32 partials + __threadfence + atomicAdd, <= 25.3 KB smem at M=48.
+template <int NT>
+__device__ __forceinline__ void qb_ks1_body(const dec_dense_opt::DtrG& a, int nb, float* smf)
+{
+    constexpr int TB = 32 * dtr::BITS, NW = 8;
+    const int M = a.M, lane = threadIdx.x & 31, warp = threadIdx.x >> 5, j = warp;
+    const int K16 = a.K >> 4, xts = K16 * 64;
+    const int col = j * 16 + (lane >> 2), c = lane & 3;
+    const uint8_t* gb = a.w + nb * a.sB + j * TB;
+    const u32* xb = a.xa + lane * 2;
+    Tr3Lane<dtr::BITS, true> ld;
+    ld.init(lane);
+
+    float acc[NT][4];
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) acc[t][0] = acc[t][1] = acc[t][2] = acc[t][3] = 0.f;
+
+    run_qb_groups_u4<NT, 16>(ld, gb, a.sG, xb, xts, lane, [&](int, const float (&gacc)[NT][4]) {
+        #pragma unroll
+        for (int t = 0; t < NT; ++t)
+        {
+            acc[t][0] += gacc[t][0]; acc[t][1] += gacc[t][1];
+            acc[t][2] += gacc[t][2]; acc[t][3] += gacc[t][3];
+        }
+    });
+    store_acc_smem<NT>(smf, SMP, M, col, c, acc);
+    __syncthreads();
+
+    const int n0 = nb * 128 + lane * 4;
+    uint16_t* yo = static_cast<uint16_t*>(a.y);
+    const bool bf = a.odt == dtr::O_BF16;
+    float s[4];
+    dtr::ld4h(a.svh + n0, s);
+    for (int m = warp; m < M; m += NW)
+    {
+        const float* b0 = smf + static_cast<size_t>(m) * SMP + lane * 4;
+        float v[4] = {b0[0], b0[1], b0[2], b0[3]};
+        had128(v, lane);
+        #pragma unroll
+        for (int e = 0; e < 4; ++e) v[e] *= s[e];
+        const uint2 mine = bf ? make_uint2(pack_bf2(v[0], v[1]), pack_bf2(v[2], v[3]))
+                              : make_uint2(pack_h2(v[0], v[1]), pack_h2(v[2], v[3]));
+        const u32 ox = __shfl_xor_sync(0xffffffffu, mine.x, 1), oy = __shfl_xor_sync(0xffffffffu, mine.y, 1);
+        if (!(lane & 1))
+            *reinterpret_cast<uint4*>(yo + static_cast<size_t>(m) * a.ldy + n0) = make_uint4(mine.x, mine.y, ox, oy);
+    }
+}
+
+template <int NT>
+__global__ void __launch_bounds__(256, 2) k_qb_ks1(dec_dense_opt::DtrG a)
+{
+    extern __shared__ __align__(16) float smf[];
+    qb_ks1_body<NT>(a, static_cast<int>(blockIdx.x), smf);
+}
+
+template <int NT>
+__global__ void __launch_bounds__(256, 2) k_qb_idxq_ks1(dec_dense_opt::FGv g, dec_dense_opt::DtrG d)
+{
+    extern __shared__ __align__(16) uint8_t sm_raw[];
+    if (static_cast<int>(blockIdx.x) < g.ctas)
+        dec_dense_opt::gv_fused_256_k32_body<NT>(g, static_cast<int>(blockIdx.x), reinterpret_cast<float4 (*)[32]>(sm_raw));
+    else
+        qb_ks1_body<NT>(d, static_cast<int>(blockIdx.x) - g.ctas, reinterpret_cast<float*>(sm_raw));
+}
 
 template <int NT>
 __global__ void __launch_bounds__(256, 2) k_qb_sub1_ks4(dec_dense_opt::DtrG a)
@@ -505,7 +572,12 @@ __global__ void __launch_bounds__(512, 1) k_qb_idxq_ks2(dec_dense_opt::FGv g, de
 {
     extern __shared__ __align__(16) uint8_t sm_raw[];
     if (static_cast<int>(blockIdx.x) < g.ctas)
-        dec_dense_opt::gv_fused_body<NT, 2>(g, blockIdx.x, reinterpret_cast<float4 (*)[32]>(sm_raw));
+    {
+        if constexpr (NT >= 2)
+            dec_dense_opt::gv_fused_2pass_pfb1_body<NT>(g, blockIdx.x, reinterpret_cast<float4*>(sm_raw));
+        else
+            dec_dense_opt::gv_fused_body<NT, 2>(g, blockIdx.x, reinterpret_cast<float4 (*)[32]>(sm_raw));
+    }
     else
         qb_ks2_sub2_body<NT>(d, blockIdx.x - g.ctas, reinterpret_cast<float*>(sm_raw));
 }
@@ -524,18 +596,16 @@ inline cudaError_t init_attrs()
         const cudaError_t e = cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, dtr::SMEM_MAX);
         if (err == cudaSuccess) err = e;
     };
-    const int max_nt = g6mx::NT < 4 ? g6mx::NT : 4;
-    for (int nt = 1; nt <= max_nt; ++nt)
+    for (int nt = 1; nt <= g6mx::NT; ++nt)
     {
         g6mx::nt_dispatch(nt, [&](auto N) {
             constexpr int NTv = decltype(N)::value;
-            if constexpr (NTv <= 4)
-            {
-                set(reinterpret_cast<const void*>(k_op_sub2_xsmem<NTv, 2>));
-                set(reinterpret_cast<const void*>(k_op_sub2_xsmem<NTv, 4>));
-                set(reinterpret_cast<const void*>(k_qb_ks2_sub2<NTv>));
-                set(reinterpret_cast<const void*>(k_qb_idxq_ks2<NTv>));
-            }
+            set(reinterpret_cast<const void*>(k_op_sub2_xsmem<NTv, 2>));
+            set(reinterpret_cast<const void*>(k_op_sub2_xsmem<NTv, 4>));
+            set(reinterpret_cast<const void*>(k_qb_ks1<NTv>));
+            set(reinterpret_cast<const void*>(k_qb_idxq_ks1<NTv>));
+            set(reinterpret_cast<const void*>(k_qb_ks2_sub2<NTv>));
+            set(reinterpret_cast<const void*>(k_qb_idxq_ks2<NTv>));
         });
     }
     return err;
@@ -552,13 +622,16 @@ inline cudaError_t setup(State& s)
 
 inline bool qb_eligible(const bind::Layer& b, const bind::Scratch& sc, int M, int ks)
 {
-    if (M < 1 || M > 32) return false;
+    if (M < 1 || M > G6_MX) return false;
     if (!b.q_b_t.on || b.q_b_t.a.K != geom::QA || b.q_b_t.a.ks != 16 || b.q_b_t.sub != 1) return false;
     if ((b.q_b_t.a.N % 128) != 0 || (b.q_b_t.a.ldy % 8) != 0) return false;
     const int nblk = b.q_b_t.a.N / 128;
     if (nblk > sc.dt.cnt_n) return false;
+    if (ks == 1)
+        return qb_ks1_smem(M) <= static_cast<size_t>(dtr::SMEM_MAX);
     if (ks == 2)
     {
+        if (qb_ks2_smem(M) > 68 * 1024) return false;
         if (qb_ks2_smem(M) > static_cast<size_t>(dtr::SMEM_MAX)) return false;
         return static_cast<size_t>(nblk) * 9 * M * 128 <= sc.dt.part_n;
     }
@@ -586,13 +659,15 @@ inline bool launch_qb_idxq(const State& s, const bind::Layer& b, const bind::Scr
                            bool& did_qs_put, cudaStream_t st)
 {
     did_qs_put = false;
-    if (!s.on || M < 1 || M > 32) return false;
+    if (!s.on || M < 1 || M > G6_MX) return false;
+    const bool qb_ks1_ok = qb_eligible(b, sc, M, 1);
     const bool qb_ks2_ok = qb_eligible(b, sc, M, 2);
     const bool qb_ks4_ok = qb_eligible(b, sc, M, 4);
-    if (!qb_ks2_ok && !qb_ks4_ok) return false;
+    if (!qb_ks1_ok && !qb_ks2_ok && !qb_ks4_ok) return false;
 
     const bool iq_on = !noiq && b.idx_q.on && b.idx_q.codec == bind::MXFP8 && b.idx_q.ks == 32 && (b.idx_q.O % 16) == 0;
-    const bool can_fuse = iq_on && qb_ks2_ok;
+    const bool can_fuse_ks1 = iq_on && qb_ks1_ok && M >= 9;
+    const bool can_fuse_ks2 = !can_fuse_ks1 && iq_on && qb_ks2_ok;
 
     if (!qa_rot_done)
     {
@@ -601,15 +676,28 @@ inline bool launch_qb_idxq(const State& s, const bind::Layer& b, const bind::Scr
     }
 
     const int nt = g6mx::tiles(M);
-    if (can_fuse)
+    if (can_fuse_ks1)
+    {
+        const dec_dense_opt::FGv g = dec_dense_opt::make_idxq_args(b, M, qg, stepp, qtickets, ciq);
+        const dec_dense_opt::DtrG d = make_qb_args(b, sc, M, 1);
+        const size_t smem = std::max(static_cast<size_t>(8 * 32 * sizeof(float4)), qb_ks1_smem(M));
+        const int grid = g.ctas + (d.N / 128);
+        g6mx::nt_dispatch(nt, [&](auto N) {
+            constexpr int NTv = decltype(N)::value;
+            k_qb_idxq_ks1<NTv><<<grid, 256, smem, st>>>(g, d);
+        });
+        did_qs_put = (qg && ciq >= 0);
+        return true;
+    }
+    if (can_fuse_ks2)
     {
         const dec_dense_opt::FGv g = dec_dense_opt::make_idxq_args(b, M, qg, stepp, qtickets, ciq);
         const dec_dense_opt::DtrG d = make_qb_args(b, sc, M, 2);
-        const size_t smem = std::max(static_cast<size_t>(32 * 32 * sizeof(float4)), qb_ks2_smem(M));
+        const size_t smem = std::max(static_cast<size_t>(16 * (nt + 1) * 32 * sizeof(float4)), qb_ks2_smem(M));
         const int grid = g.ctas + (d.N / 128) * 2;
         g6mx::nt_dispatch(nt, [&](auto N) {
             constexpr int NTv = decltype(N)::value;
-            if constexpr (NTv <= 4) k_qb_idxq_ks2<NTv><<<grid, 512, smem, st>>>(g, d);
+            k_qb_idxq_ks2<NTv><<<grid, 512, smem, st>>>(g, d);
         });
         did_qs_put = (qg && ciq >= 0);
         return true;
@@ -622,7 +710,8 @@ inline bool launch_qb_idxq(const State& s, const bind::Layer& b, const bind::Scr
             const dec_dense_opt::FGv g = dec_dense_opt::make_idxq_args(b, M, qg, stepp, qtickets, ciq);
             g6mx::nt_dispatch(nt, [&](auto N) {
                 constexpr int NTv = decltype(N)::value;
-                dec_dense_opt::k_gv_fused<NTv><<<g.ctas, 512, 0, st>>>(g);
+                if constexpr (NTv >= 2) dec_dense_opt::k_gv_fused_256_k32<NTv><<<g.ctas, 256, 0, st>>>(g);
+                else dec_dense_opt::k_gv_fused<NTv><<<g.ctas, 512, 0, st>>>(g);
             });
             did_qs_put = (qg && ciq >= 0);
         }
@@ -632,6 +721,17 @@ inline bool launch_qb_idxq(const State& s, const bind::Layer& b, const bind::Scr
         }
     }
 
+    if (qb_ks1_ok && M >= 17)
+    {
+        const dec_dense_opt::DtrG d = make_qb_args(b, sc, M, 1);
+        const size_t smem = qb_ks1_smem(M);
+        const int grid = d.N / 128;
+        g6mx::nt_dispatch(nt, [&](auto N) {
+            constexpr int NTv = decltype(N)::value;
+            k_qb_ks1<NTv><<<grid, 256, smem, st>>>(d);
+        });
+        return true;
+    }
     const bool use_ks2_solo = (M >= 16) || (b.q_b_t.a.N <= 2816 && M >= 8);
     if ((use_ks2_solo && qb_ks2_ok) || !qb_ks4_ok)
     {
@@ -640,7 +740,7 @@ inline bool launch_qb_idxq(const State& s, const bind::Layer& b, const bind::Scr
         const int grid = (d.N / 128) * 2;
         g6mx::nt_dispatch(nt, [&](auto N) {
             constexpr int NTv = decltype(N)::value;
-            if constexpr (NTv <= 4) k_qb_ks2_sub2<NTv><<<grid, 512, smem, st>>>(d);
+            k_qb_ks2_sub2<NTv><<<grid, 512, smem, st>>>(d);
         });
     }
     else
@@ -649,7 +749,7 @@ inline bool launch_qb_idxq(const State& s, const bind::Layer& b, const bind::Scr
         const int grid = (d.N / 128) * 4;
         g6mx::nt_dispatch(nt, [&](auto N) {
             constexpr int NTv = decltype(N)::value;
-            if constexpr (NTv <= 4) k_qb_sub1_ks4<NTv><<<grid, 256, 0, st>>>(d);
+            k_qb_sub1_ks4<NTv><<<grid, 256, 0, st>>>(d);
         });
     }
     return true;
@@ -658,7 +758,7 @@ inline bool launch_qb_idxq(const State& s, const bind::Layer& b, const bind::Scr
 // Returns true if o_proj was launched with exact 0-scratch k_op_sub2_xsmem (+ k_dtr_rot_par).
 inline bool launch_o_proj(const State& s, const bind::Layer& b, const bind::Scratch& sc, int M, cudaStream_t st)
 {
-    if (!s.on || M < 1 || M > 32) return false;
+    if (!s.on || M < 1 || M > G6_MX) return false;
     if (!b.o_proj_t.on || !b.o_proj_t.rot || !b.o_proj_t.a.slot.send || b.o_proj_t.a.odt != dtr::O_BF16) return false;
     if ((b.o_proj_t.a.N % 128) != 0 || (b.o_proj_t.a.ldy % 8) != 0) return false;
     const int stock_parts = b.o_proj_t.a.ks * b.o_proj_t.sub;
@@ -667,7 +767,9 @@ inline bool launch_o_proj(const State& s, const bind::Layer& b, const bind::Scra
     if (K16 % (8 * stock_parts) != 0) return false;
     const int nt = g6mx::tiles(M);
     const size_t smem = op_sub2_smem(stock_parts, M, nt);
-    if (smem > static_cast<size_t>(dtr::SMEM_MAX)) return false;
+    const bool use_sub2 = smem <= static_cast<size_t>(dtr::SMEM_MAX);
+    const size_t smem_gb10 = dec_dense_opt::dtrg_smem(M);
+    if (!use_sub2 && smem_gb10 > static_cast<size_t>(dtr::SMEM_MAX)) return false;
 
     launch_rot_par(b.o_proj_t.a.x, b.o_proj_t.a.ldx, b.o_proj_t.a.suh[0], sc.xf_eh, b.o_proj_t.a.K, M, st);
     dec_dense_opt::DtrG d;
@@ -679,10 +781,16 @@ inline bool launch_o_proj(const State& s, const bind::Layer& b, const bind::Scra
     const int grid = d.N / 128;
     g6mx::nt_dispatch(nt, [&](auto N) {
         constexpr int NTv = decltype(N)::value;
-        if constexpr (NTv <= 4)
+        if (use_sub2)
         {
             if (stock_parts == 4) k_op_sub2_xsmem<NTv, 4><<<grid, 512, smem, st>>>(d);
             else k_op_sub2_xsmem<NTv, 2><<<grid, 512, smem, st>>>(d);
+        }
+        else
+        {
+            // M=47..48 (op_sub2_smem > SMEM_MAX): keep parallel launch_rot_par (192 CTAs vs 4-CTA serial dtr::launch_rot!)
+            if (stock_parts == 4) dec_dense_opt::k_dtr_gb10_op<NTv, 4><<<grid, 1024, smem_gb10, st>>>(d);
+            else dec_dense_opt::k_dtr_gb10_op<NTv, 2><<<grid, 512, smem_gb10, st>>>(d);
         }
     });
     return true;

@@ -472,14 +472,25 @@ __global__ void mla_scores(Input input,int start,const float* q,const float* rop
     sum=warp_sum(sum);if(lane==0)score[((int64_t)row*a.heads+h)*TOP+j]=v?sum*(1.f/16):-INFINITY;
 }
 template<class Input>
-__global__ void normalize(Input input,float* scores){
+__global__ void __launch_bounds__(256) normalize(Input input,float* scores){
     auto a=resolve(input);if(!a.active)return;
+    static_assert(TOP%256==0,"normalize: TOP multiple of 256");
+    constexpr int NTK=TOP/256;
     int i=blockIdx.x,t=threadIdx.x;float* p=scores+(int64_t)i*TOP;__shared__ float tmp[8],mx,den;
-    float m=-INFINITY;for(int j=t;j<TOP;j+=256)m=fmaxf(m,p[j]);m=warp_max(m);if((t&31)==0)tmp[t/32]=m;__syncthreads();
+    float x[NTK],m=-INFINITY;
+    #pragma unroll
+    for(int k=0;k<NTK;k++){const float v=p[t+k*256];x[k]=v;m=fmaxf(m,v);}
+    m=warp_max(m);if((t&31)==0)tmp[t/32]=m;__syncthreads();
     if(t==0){mx=-INFINITY;for(int j=0;j<8;j++)mx=fmaxf(mx,tmp[j]);}__syncthreads();
-    float s=0;for(int j=t;j<TOP;j+=256){float v=isfinite(mx)?expf(p[j]-mx):0;p[j]=v;s+=v;}s=warp_sum(s);if((t&31)==0)tmp[t/32]=s;__syncthreads();
+    const float mval=mx;const bool mfin=isfinite(mval);
+    float s=0;
+    #pragma unroll
+    for(int k=0;k<NTK;k++){const float v=(mfin&&x[k]!=-INFINITY)?expf(x[k]-mval):0.f;x[k]=v;s+=v;}
+    s=warp_sum(s);if((t&31)==0)tmp[t/32]=s;__syncthreads();
     if(t==0){den=0;for(int j=0;j<8;j++)den+=tmp[j];if(den==0)error(a,16);}__syncthreads();
-    for(int j=t;j<TOP;j+=256)p[j]=den>0?p[j]/den:0;
+    const float dval=den;const bool dpos=dval>0.f;
+    #pragma unroll
+    for(int k=0;k<NTK;k++)p[t+k*256]=(dpos&&x[k]!=0.f)?x[k]/dval:0.f;
 }
 template<class Input>
 __global__ void context_parts(Input input,int start,const float* probs,float* parts){
@@ -524,6 +535,19 @@ __global__ void __launch_bounds__(256) merge_parts(Input input,const float* part
     __shared__ typename std::conditional<ROT,Kv4RotSmem,Kv4NoSmem>::type sm;
     auto a=resolve(input);if(!a.active)return;
     const int rowhead=blockIdx.x,t=threadIdx.x;
+    if constexpr(!ROT){
+        if(((((uintptr_t)parts)|((uintptr_t)out))&7u)==0u){
+            const float2* pb=reinterpret_cast<const float2*>(parts+(int64_t)rowhead*P*512)+t;
+            float2 pv[P];
+            #pragma unroll
+            for(int part=0;part<P;part++)pv[part]=__ldg(pb+part*256);
+            float sx=0.f,sy=0.f;
+            #pragma unroll
+            for(int part=0;part<P;part++){sx+=pv[part].x;sy+=pv[part].y;}
+            reinterpret_cast<float2*>(out+(int64_t)rowhead*512)[t]=make_float2(sx,sy);
+            return;
+        }
+    }
     for(int d=t;d<512;d+=256){float s=0;for(int part=0;part<P;part++)s+=parts[((int64_t)rowhead*P+part)*512+d];
         if constexpr(!ROT)out[(int64_t)rowhead*512+d]=s;else sm.v[d]=s;}
     if constexpr(ROT){
@@ -571,21 +595,48 @@ __global__ void absorb_m(Input input,int start,int n,float* q,float* rope){
         rope[((int64_t)row*a.heads+h)*64+2*j]=x*c-y*s;rope[((int64_t)row*a.heads+h)*64+2*j+1]=y*c+x*s;}
 }
 template<bool F8=false,class Input>
-__global__ void value_project_m(Input input,int start,int n,const float* context){
+__global__ void __launch_bounds__(256) value_project_m(Input input,int start,int n,const float* context){
     auto a=resolve(input);if(!a.active)return;
-    int h=blockIdx.y,d=blockIdx.x*8+threadIdx.x/32,lane=threadIdx.x%32,t=threadIdx.x;
-    __shared__ float ctx[AVP_ROWS][512];
+    const int h=blockIdx.y,warp=threadIdx.x>>5,d=blockIdx.x*8+warp,lane=threadIdx.x&31,t=threadIdx.x;
+    __shared__ __align__(16) float ctx[AVP_ROWS][512];
+    __shared__ __align__(16) half out_s[AVP_ROWS][8];
     float u[16];
-    #pragma unroll
-    for(int m=0;m<16;m++)u[m]=wuv<F8>(a,h,d,lane+32*m);
+    if constexpr(F8){
+        const int64_t base=((int64_t)h*256+d)*512+lane;
+        const uint8_t* up=(const uint8_t*)a.uv+base;
+        const float* sp=a.uvs+((int64_t)h*256+d)*4;
+        float sv[4];
+        if((((uintptr_t)sp)&15u)==0u){const float4 sc=*(const float4*)sp;sv[0]=sc.x;sv[1]=sc.y;sv[2]=sc.z;sv[3]=sc.w;}
+        else{sv[0]=sp[0];sv[1]=sp[1];sv[2]=sp[2];sv[3]=sp[3];}
+        #pragma unroll
+        for(int m=0;m<16;m++)u[m]=kvb8(up[32*m],sv[m>>2]);
+    }else{
+        #pragma unroll
+        for(int m=0;m<16;m++)u[m]=wuv<false>(a,h,d,lane+32*m);
+    }
+    const bool ctx_al16=(((uintptr_t)context)&15u)==0u;
+    const bool out_al16=(((uintptr_t)a.output)&15u)==0u;
     for(int c=0;c<n;c+=AVP_ROWS){const int nc=min(AVP_ROWS,n-c);
         if(c)__syncthreads();
-        for(int i=t;i<nc*512;i+=256){int row=i/512,k=i%512;ctx[row][k]=context[((int64_t)(c+row)*a.heads+h)*512+k];}
+        if(ctx_al16){
+            for(int i=t;i<nc*128;i+=256){const int row=i>>7,k4=(i&127)<<2;
+                *(float4*)&ctx[row][k4]=*(const float4*)(context+((int64_t)(c+row)*a.heads+h)*512+k4);}
+        }else{
+            for(int i=t;i<nc*512;i+=256){const int row=i>>9,k=i&511;ctx[row][k]=context[((int64_t)(c+row)*a.heads+h)*512+k];}
+        }
         __syncthreads();
         for(int row=0;row<nc;row++){float sum=0;
             #pragma unroll
             for(int m=0;m<16;m++)sum=fmaf(ctx[row][lane+32*m],u[m],sum);
-            sum=warp_sum(sum);if(lane==0)((half*)a.output)[((int64_t)(start+c+row)*a.heads+h)*256+d]=__float2half_rn(sum);}}
+            sum=warp_sum(sum);if(lane==0)out_s[row][warp]=__float2half_rn(sum);}
+        __syncthreads();
+        if(out_al16){
+            if(t<nc)*(uint4*)((half*)a.output+((int64_t)(start+c+t)*a.heads+h)*256+blockIdx.x*8)=*(const uint4*)&out_s[t][0];
+        }else if(t<nc*8){
+            const int row=t>>3,w0=t&7;
+            ((half*)a.output)[((int64_t)(start+c+row)*a.heads+h)*256+blockIdx.x*8+w0]=out_s[row][w0];
+        }
+    }
 }
 // absorb_m2<R,QT>: absorb_m with R outputs per warp and the q_b rows staged in one round trip.
 // Warp w of block x owns d = 8R x + w + 8i (i < R): its R lane-strided weight rows are loaded first (6R loads in flight);

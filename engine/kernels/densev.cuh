@@ -314,6 +314,46 @@ __device__ __forceinline__ void gv_i4pair_part(const uint8_t* tile, const u32* b
     if ((g1 - g0) & 1) gv_tile_part<Int4v, NT>(tile, bf, ts, g1 - 1, g1, acc);
 }
 
+// Single-pair streaming INT4 (PFB = 1): drops 256t ks=16 register count from 117..128 to 95..122 (0-ULP identical).
+template <int NT>
+__device__ __forceinline__ void gv_i4pair_pfb1(const uint8_t* tile, const u32* bf, int ts, int g0, int g1, float (&acc)[NT][4])
+{
+    const int lane = threadIdx.x & 31;
+    const int NP = (g1 - g0) / 2;
+    const uint8_t* base = tile + static_cast<size_t>(g0) * Int4v::GR;
+    for (int q = 0; q < NP; ++q)
+    {
+        u32 cw[4], cs[2];
+        const uint8_t* b = base + static_cast<size_t>(q) * 576;
+        gv::ld_nc_v4(b + lane * 16, cw);
+        gv::ld_nc_v2(b + 512 + (lane >> 2) * 8, cs);
+        #pragma unroll
+        for (int h = 0; h < 2; ++h)
+        {
+            const int ks = (g0 + 2 * q + h) * Int4v::G;
+            float g[NT][4];
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) g[t][0] = g[t][1] = g[t][2] = g[t][3] = 0.f;
+            #pragma unroll
+            for (int i = 0; i < Int4v::G; ++i)
+            {
+                u32 a[4];
+                Int4v::dec(&cw[2 * h + i], a);
+                #pragma unroll
+                for (int t = 0; t < NT; ++t) Int4v::mma_a(g[t], a, bf[t * ts + (ks + i) * 64], bf[t * ts + (ks + i) * 64 + 1]);
+            }
+            const float2 sc = Int4v::scale(cs[h]);
+            #pragma unroll
+            for (int t = 0; t < NT; ++t)
+            {
+                acc[t][0] = fmaf(sc.x, g[t][0], acc[t][0]); acc[t][1] = fmaf(sc.x, g[t][1], acc[t][1]);
+                acc[t][2] = fmaf(sc.y, g[t][2], acc[t][2]); acc[t][3] = fmaf(sc.y, g[t][3], acc[t][3]);
+            }
+        }
+    }
+    if ((g1 - g0) & 1) gv_tile_part<Int4v, NT>(tile, bf, ts, g1 - 1, g1, acc);
+}
+
 // in-place repack of an Int4 record tensor [OT][NG2][288] for k-part count ks (must equal the launch's ks).
 // grid (OT, ks), dynamic smem = NG2 / ks * 288 bytes; one CTA permutes one warp range.
 __global__ void k_i4pair(uint8_t* w, int NG2, int ks)
@@ -337,6 +377,31 @@ inline void launch_i4pair(void* w, int OT, int NG2, int ks, cudaStream_t st)
     k_i4pair<<<dim3(OT, ks), 256, NG2 / ks * Int4v::GR, st>>>(static_cast<uint8_t*>(w), NG2, ks);
 }
 #endif
+
+// Single-group streaming part (PFB = 1): eliminates register/L1 pressure at NT >= 2 for MXFP8/FP8R (0-ULP identical).
+template <class C, int NT>
+__device__ __forceinline__ void gv_tile_part_pfb1(const uint8_t* tile, const u32* bf, int ts, int g0, int g1, float (&acc)[NT][4])
+{
+    const int lane = threadIdx.x & 31;
+    for (int q = g0; q < g1; ++q)
+    {
+        GvGroup<C> cur;
+        cur.load(tile + static_cast<size_t>(q) * C::GR, lane);
+        cur.template run<NT>(bf, q * C::G, acc, ts);
+    }
+}
+
+template <class C, int NT>
+__device__ __forceinline__ void gv_warp_part_pfb1(const uint8_t* stream, const u32* xfrag, int K, int ot, int NG2, int NGP, int part, float (&acc)[NT][4])
+{
+    const int lane = threadIdx.x & 31, ts = K * 4;
+    const uint8_t* tile = stream + static_cast<size_t>(ot) * NG2 * C::GR;
+    const u32* bf = xfrag + lane * 2;
+#ifdef DEC_I4PAIR
+    if constexpr (std::is_same_v<C, Int4v>) { gv_i4pair_pfb1<NT>(tile, bf, ts, part * NGP, (part + 1) * NGP, acc); return; }
+#endif
+    gv_tile_part_pfb1<C, NT>(tile, bf, ts, part * NGP, (part + 1) * NGP, acc);
+}
 
 // The k-part reduction of one tile's accumulators: part 0 of each output tile sums its warps' partials through smem in
 // fixed order. Tile after tile through the same 16 KB (a barrier in between), so the shared memory does not grow with NT.
@@ -389,7 +454,13 @@ __device__ __forceinline__ void gv_gemv_body(const uint8_t* stream, const u32* x
     float acc[NT][4];
     #pragma unroll
     for (int t = 0; t < NT; ++t) acc[t][0] = acc[t][1] = acc[t][2] = acc[t][3] = 0.f;
-    if (on) gv_warp_part<C, NT>(stream, xfrag, K, ot, NG2, NGP, part, acc);
+    if (on)
+    {
+        if constexpr (NT >= 2 && C::G == 2 && C::TW == 2)
+            gv_warp_part_pfb1<C, NT>(stream, xfrag, K, ot, NG2, NGP, part, acc);
+        else
+            gv_warp_part<C, NT>(stream, xfrag, K, ot, NG2, NGP, part, acc);
+    }
     if (ks > 1) gv_reduce<NT>(red, acc, on, part, warp, lane, ks);
     if (!on || part) return;
     // C regs: (row r, tok 2c), (row r, tok 2c+1), (row r+8, tok 2c), (row r+8, tok 2c+1); tile t: tokens 8t + ...
@@ -446,6 +517,139 @@ __global__ void __launch_bounds__(512) gv_gemv_lb512(const uint8_t* stream, cons
 {
     gv_gemv_body<C, NT>(stream, xfrag, K, out_tiles, tiles_per_cta, ks, M, y, ystride, odt, blockIdx.x, rscale);
 }
+
+// 512-thread (16-warp, up to 128 regs -> zero register spills) 0-ULP bit-exact kernel for ks == 32, tpc == 1 at NT >= 2.
+// Pass 0 computes parts 0..15 -> sm_lo[NT][16][32]; Pass 1 computes parts 16..31 -> sm_hi[16][32];
+// warp 0 sums parts 0..31 in exact left-to-right order (bit-identical to gv_gemv_lb at ks == 32, zero extra DRAM reads).
+template <class C, int NT>
+__global__ void __launch_bounds__(512) gv_gemv_lb512_k32(const uint8_t* stream, const u32* xfrag, int K, int out_tiles,
+                                                         int M, void* y, int ystride, int odt, const float* rscale = nullptr)
+{
+    extern __shared__ float4 sm_k32[];
+    float4* sm_lo = sm_k32;                                     // [NT][16][32] = NT * 8 KiB
+    float4* sm_hi = sm_k32 + static_cast<size_t>(NT) * 16 * 32; // [16][32] = 8 KiB
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int ot = blockIdx.x;
+    if (ot >= out_tiles) return;
+    const int NG2 = K / (16 * C::G), NGP = NG2 / 32, ts = K * 4;
+    const uint8_t* tile = stream + static_cast<size_t>(ot) * NG2 * C::GR;
+    const u32* bf = xfrag + lane * 2;
+    float acc[NT][4];
+    auto run_half = [&](int part) {
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) acc[t][0] = acc[t][1] = acc[t][2] = acc[t][3] = 0.f;
+        if constexpr (C::G == 2 && C::TW == 2)   // Mxfp8 / Fp8r: PFB=1 wins +3.1..+5.4% across NT=2..6 on GB10
+            gv_tile_part_pfb1<C, NT>(tile, bf, ts, part * NGP, (part + 1) * NGP, acc);
+        else
+            gv_warp_part<C, NT>(stream, xfrag, K, ot, NG2, NGP, part, acc);
+    };
+    run_half(warp);
+    #pragma unroll
+    for (int t = 0; t < NT; ++t)
+        sm_lo[(t * 16 + warp) * 32 + lane] = make_float4(acc[t][0], acc[t][1], acc[t][2], acc[t][3]);
+    run_half(warp + 16);
+    const int r = lane >> 2, c = lane & 3;
+    const size_t o = static_cast<size_t>(ot) * 16 + r;
+    float s0 = 1.f, s8 = 1.f;
+    if constexpr (C::ROW_SCALED) { s0 = rscale[o]; s8 = rscale[o + 8]; }
+    #pragma unroll
+    for (int t = 0; t < NT; ++t)
+    {
+        sm_hi[warp * 32 + lane] = make_float4(acc[t][0], acc[t][1], acc[t][2], acc[t][3]);
+        __syncthreads();
+        if (warp == 0)
+        {
+            float4 s = sm_lo[(t * 16 + 0) * 32 + lane];
+            for (int q = 1; q < 16; ++q)
+            {
+                const float4 v = sm_lo[(t * 16 + q) * 32 + lane];
+                s.x += v.x; s.y += v.y; s.z += v.z; s.w += v.w;
+            }
+            for (int q = 0; q < 16; ++q)
+            {
+                const float4 v = sm_hi[q * 32 + lane];
+                s.x += v.x; s.y += v.y; s.z += v.z; s.w += v.w;
+            }
+            if constexpr (C::ROW_SCALED) { s.x *= s0; s.y *= s0; s.z *= s8; s.w *= s8; }
+            const int m0 = 8 * t + 2 * c;
+            if (m0 < M)
+            {
+                gv::put(y, static_cast<size_t>(m0) * ystride + o, s.x, odt);
+                gv::put(y, static_cast<size_t>(m0) * ystride + o + 8, s.z, odt);
+            }
+            if (m0 + 1 < M)
+            {
+                gv::put(y, static_cast<size_t>(m0 + 1) * ystride + o, s.y, odt);
+                gv::put(y, static_cast<size_t>(m0 + 1) * ystride + o + 8, s.w, odt);
+            }
+        }
+        if (t + 1 < NT) __syncthreads();
+    }
+}
+
+// 256-thread (8-warp, 2 CTAs/SM -> 2 independent tiles/SM) 0-ULP bit-exact kernel for ks == 16 at NT >= 3.
+// Pass 0 computes parts 0..7 -> sm_lo[NT][8][32]; Pass 1 computes parts 8..15 -> sm_hi[8][32];
+// warp 0 sums parts 0..15 in exact left-to-right order (bit-identical to gv_gemv_lb512 at ks == 16).
+template <class C, int NT>
+__global__ void __launch_bounds__(256, 2) gv_gemv_lb256_k16(const uint8_t* stream, const u32* xfrag, int K, int out_tiles,
+                                                            int M, void* y, int ystride, int odt, const float* rscale = nullptr)
+{
+    extern __shared__ float4 sm_k16[];
+    float4* sm_lo = sm_k16;                                   // [NT][8][32] = NT * 4 KiB
+    float4* sm_hi = sm_k16 + static_cast<size_t>(NT) * 8 * 32; // [8][32] = 4 KiB
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int ot = blockIdx.x;
+    if (ot >= out_tiles) return;
+    const int NG2 = K / (16 * C::G), NGP = NG2 / 16;
+    float acc[NT][4];
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) acc[t][0] = acc[t][1] = acc[t][2] = acc[t][3] = 0.f;
+    gv_warp_part_pfb1<C, NT>(stream, xfrag, K, ot, NG2, NGP, warp, acc);
+    #pragma unroll
+    for (int t = 0; t < NT; ++t)
+        sm_lo[(t * 8 + warp) * 32 + lane] = make_float4(acc[t][0], acc[t][1], acc[t][2], acc[t][3]);
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) acc[t][0] = acc[t][1] = acc[t][2] = acc[t][3] = 0.f;
+    gv_warp_part_pfb1<C, NT>(stream, xfrag, K, ot, NG2, NGP, warp + 8, acc);
+    const int r = lane >> 2, c = lane & 3;
+    const size_t o = static_cast<size_t>(ot) * 16 + r;
+    float s0 = 1.f, s8 = 1.f;
+    if constexpr (C::ROW_SCALED) { s0 = rscale[o]; s8 = rscale[o + 8]; }
+    #pragma unroll
+    for (int t = 0; t < NT; ++t)
+    {
+        sm_hi[warp * 32 + lane] = make_float4(acc[t][0], acc[t][1], acc[t][2], acc[t][3]);
+        __syncthreads();
+        if (warp == 0)
+        {
+            float4 s = sm_lo[(t * 8 + 0) * 32 + lane];
+            for (int q = 1; q < 8; ++q)
+            {
+                const float4 v = sm_lo[(t * 8 + q) * 32 + lane];
+                s.x += v.x; s.y += v.y; s.z += v.z; s.w += v.w;
+            }
+            for (int q = 0; q < 8; ++q)
+            {
+                const float4 v = sm_hi[q * 32 + lane];
+                s.x += v.x; s.y += v.y; s.z += v.z; s.w += v.w;
+            }
+            if constexpr (C::ROW_SCALED) { s.x *= s0; s.y *= s0; s.z *= s8; s.w *= s8; }
+            const int m0 = 8 * t + 2 * c;
+            if (m0 < M)
+            {
+                gv::put(y, static_cast<size_t>(m0) * ystride + o, s.x, odt);
+                gv::put(y, static_cast<size_t>(m0) * ystride + o + 8, s.z, odt);
+            }
+            if (m0 + 1 < M)
+            {
+                gv::put(y, static_cast<size_t>(m0 + 1) * ystride + o, s.y, odt);
+                gv::put(y, static_cast<size_t>(m0 + 1) * ystride + o + 8, s.w, odt);
+            }
+        }
+        if (t + 1 < NT) __syncthreads();
+    }
+}
+
 
 // Runtime-grp native exlr8 int8 gG warp part (grp = G / 16 in {1, 2, 4, 8}; 0-ULP identical to Int8v<GRP>).
 // Kept non-templated on grp with unroll-1 inner tile loop so nvcc/ptxas emits one compact kernel instead of 4x per-GRP copies.
@@ -592,7 +796,13 @@ __device__ __forceinline__ void gv_gemv_slot_body(const uint8_t* stream, const u
     float acc[NT][4];
     #pragma unroll
     for (int t = 0; t < NT; ++t) acc[t][0] = acc[t][1] = acc[t][2] = acc[t][3] = 0.f;
-    if (on) gv_warp_part<C, NT>(stream, xfrag, K, ot, NG2, NGP, part, acc);
+    if (on)
+    {
+        if constexpr (NT >= 2 && C::G == 2 && C::TW == 2)
+            gv_warp_part_pfb1<C, NT>(stream, xfrag, K, ot, NG2, NGP, part, acc);
+        else
+            gv_warp_part<C, NT>(stream, xfrag, K, ot, NG2, NGP, part, acc);
+    }
     if (ks > 1) gv_reduce<NT>(red, acc, on, part, warp, lane, ks);
     const bool st = on && !part;
     if (st)
@@ -637,6 +847,66 @@ __global__ void __launch_bounds__(512) gv_gemv_slot_lb512(const uint8_t* stream,
                                                          int tiles_per_cta, int ks, int M, int ystride, dslot::Slot s)
 {
     gv_gemv_slot_body<C, NT>(stream, xfrag, K, out_tiles, tiles_per_cta, ks, M, ystride, s);
+}
+template <class C, int NT>
+__global__ void __launch_bounds__(256, 2) gv_gemv_slot_lb256_k16(const uint8_t* stream, const u32* xfrag, int K, int out_tiles,
+                                                                 int M, int ystride, dslot::Slot sl)
+{
+    extern __shared__ float4 sm_sk16[];
+    float4* sm_lo = sm_sk16;                                    // [NT][8][32] = NT * 4 KiB
+    float4* sm_hi = sm_sk16 + static_cast<size_t>(NT) * 8 * 32; // [8][32] = 4 KiB
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int ot = blockIdx.x;
+    const bool on = ot < out_tiles;
+    const int NG2 = K / (16 * C::G), NGP = NG2 / 16;
+    float acc[NT][4];
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) acc[t][0] = acc[t][1] = acc[t][2] = acc[t][3] = 0.f;
+    if (on) gv_warp_part_pfb1<C, NT>(stream, xfrag, K, ot, NG2, NGP, warp, acc);
+    #pragma unroll
+    for (int t = 0; t < NT; ++t)
+        sm_lo[(t * 8 + warp) * 32 + lane] = make_float4(acc[t][0], acc[t][1], acc[t][2], acc[t][3]);
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) acc[t][0] = acc[t][1] = acc[t][2] = acc[t][3] = 0.f;
+    if (on) gv_warp_part_pfb1<C, NT>(stream, xfrag, K, ot, NG2, NGP, warp + 8, acc);
+    void* y = (on && warp == 0) ? dslot::ptr(sl) : nullptr;
+    const int r = lane >> 2, c = lane & 3;
+    const size_t o = static_cast<size_t>(ot) * 16 + r;
+    #pragma unroll
+    for (int t = 0; t < NT; ++t)
+    {
+        sm_hi[warp * 32 + lane] = make_float4(acc[t][0], acc[t][1], acc[t][2], acc[t][3]);
+        __syncthreads();
+        if (on && warp == 0)
+        {
+            float4 s = sm_lo[(t * 8 + 0) * 32 + lane];
+            for (int q = 1; q < 8; ++q)
+            {
+                const float4 v = sm_lo[(t * 8 + q) * 32 + lane];
+                s.x += v.x; s.y += v.y; s.z += v.z; s.w += v.w;
+            }
+            for (int q = 0; q < 8; ++q)
+            {
+                const float4 v = sm_hi[q * 32 + lane];
+                s.x += v.x; s.y += v.y; s.z += v.z; s.w += v.w;
+            }
+            const int m0 = 8 * t + 2 * c;
+            if (m0 < M)
+            {
+                gv::put(y, static_cast<size_t>(m0) * ystride + o, s.x, gv::O_BF16);
+                gv::put(y, static_cast<size_t>(m0) * ystride + o + 8, s.z, gv::O_BF16);
+            }
+            if (m0 + 1 < M)
+            {
+                gv::put(y, static_cast<size_t>(m0 + 1) * ystride + o, s.y, gv::O_BF16);
+                gv::put(y, static_cast<size_t>(m0 + 1) * ystride + o + 8, s.w, gv::O_BF16);
+            }
+        }
+        if (t + 1 < NT) __syncthreads();
+    }
+#if DEC_SLOT >= 2
+    dslot::publish(sl, on && warp == 0);
+#endif
 }
 template <int NT>
 __device__ __forceinline__ void gv_gemv_slot_body_i8(const uint8_t* stream, const u32* xfrag, int K, int out_tiles, int tiles_per_cta,

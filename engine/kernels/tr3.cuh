@@ -818,7 +818,6 @@ template <int BITS, bool E4, bool BS, int CB>
 __device__ __forceinline__ void tr3_fc1_body_nt(const K1Args& A, int plan, int ss0, int b, int mat, int h,
                                                 const long long* tr, const uint8_t* mw, int nt, int4 m4, u32* smem)
 {
-    const int masks[4] = {m4.x, m4.y, m4.z, m4.w};
     constexpr int TB = 32 * BITS;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int nwarps = blockDim.x >> 5;
@@ -883,7 +882,7 @@ __device__ __forceinline__ void tr3_fc1_body_nt(const K1Args& A, int plan, int s
         for (int ti = 0; ti < nt; ++ti)
         {
             const int ss = ss0 + ti;
-            const int mask_t = masks[ti];
+            const int mask_t = (ti == 0) ? m4.x : (ti == 1) ? m4.y : (ti == 2) ? m4.z : m4.w;
             const int nact = __popc(mask_t & 0xff);
             const int m0 = __ffs(mask_t) - 1;
             const int ntask = nact * A.WG * cur_blks;
@@ -908,15 +907,12 @@ __device__ __forceinline__ void tr3_fc1_body_nt(const K1Args& A, int plan, int s
 
         const int wg_stride = A.WG * csteps * 64;
         const u32* xa0 = smem + q * csteps * 64 + lane * 2;
-        const u32* xa1 = xa0 + wg_stride;
-        const u32* xa2 = xa1 + wg_stride;
-        const u32* xa3 = xa2 + wg_stride;
 
         auto mma_nt = [&](const u32 (&f0)[2], const u32 (&f1)[2], int idx) {
             mma16816(acc[0], f0[0], f1[0], f0[1], f1[1], xa0[idx], xa0[idx + 1]);
-            mma16816(acc[1], f0[0], f1[0], f0[1], f1[1], xa1[idx], xa1[idx + 1]);
-            if (nt > 2) mma16816(acc[2], f0[0], f1[0], f0[1], f1[1], xa2[idx], xa2[idx + 1]);
-            if (nt > 3) mma16816(acc[3], f0[0], f1[0], f0[1], f1[1], xa3[idx], xa3[idx + 1]);
+            mma16816(acc[1], f0[0], f1[0], f0[1], f1[1], xa0[wg_stride + idx], xa0[wg_stride + idx + 1]);
+            if (nt > 2) mma16816(acc[2], f0[0], f1[0], f0[1], f1[1], xa0[2 * wg_stride + idx], xa0[2 * wg_stride + idx + 1]);
+            if (nt > 3) mma16816(acc[3], f0[0], f1[0], f0[1], f1[1], xa0[3 * wg_stride + idx], xa0[3 * wg_stride + idx + 1]);
         };
 
         if constexpr (BS && BITS == 4)
@@ -997,8 +993,8 @@ __device__ __forceinline__ void tr3_fc1_body_nt(const K1Args& A, int plan, int s
         if (ti < nt)
         {
             float* gp = A.gpart + (((static_cast<size_t>(ss0 + ti) * A.B + b) * 2 + mat) * GPMAX + h * A.WG + q) * 8 * 128 + j * 16 + nl;
-            if ((masks[ti] >> (2 * c)) & 1) { gp[2 * c * 128] = acc[ti][0]; gp[2 * c * 128 + 8] = acc[ti][2]; }
-            if ((masks[ti] >> (2 * c + 1)) & 1) { gp[(2 * c + 1) * 128] = acc[ti][1]; gp[(2 * c + 1) * 128 + 8] = acc[ti][3]; }
+            if ((((ti == 0 ? m4.x : ti == 1 ? m4.y : ti == 2 ? m4.z : m4.w)) >> (2 * c)) & 1) { gp[2 * c * 128] = acc[ti][0]; gp[2 * c * 128 + 8] = acc[ti][2]; }
+            if ((((ti == 0 ? m4.x : ti == 1 ? m4.y : ti == 2 ? m4.z : m4.w)) >> (2 * c + 1)) & 1) { gp[(2 * c + 1) * 128] = acc[ti][1]; gp[(2 * c + 1) * 128 + 8] = acc[ti][3]; }
         }
 }
 
@@ -1006,7 +1002,6 @@ template <int BITS, bool E4, int CB, bool BS>
 __device__ __forceinline__ void tr3_fc2_body_nt(const K1Args& A, int ss0, int b, int ns,
                                                 const long long* tr, int nt, int4 m4, u32* smem)
 {
-    const int masks[4] = {m4.x, m4.y, m4.z, m4.w};
     constexpr int TB = 32 * BITS;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int nwarps = blockDim.x >> 5;
@@ -1062,7 +1057,7 @@ __device__ __forceinline__ void tr3_fc2_body_nt(const K1Args& A, int ss0, int b,
     #pragma unroll 1
     for (int ti = 0; ti < nt; ++ti)
     {
-        const int ss = ss0 + ti, mask_t = masks[ti];
+        const int ss = ss0 + ti, mask_t = (ti == 0) ? m4.x : (ti == 1) ? m4.y : (ti == 2) ? m4.z : m4.w;
         if (nwarps == 8)
         {
             const int m = warp;
@@ -1162,8 +1157,8 @@ __device__ __forceinline__ void tr3_fc2_body_nt(const K1Args& A, int ss0, int b,
             if (ti < nt)
             {
                 __half* zp = A.z + ((static_cast<size_t>(ss0 + ti) * A.B + b) * 8 + 2 * c) * HID + nl + nt_col * 16;
-                if ((masks[ti] >> (2 * c)) & 1) { zp[0] = __float2half_rn(acc[ti][0]); zp[8] = __float2half_rn(acc[ti][2]); }
-                if ((masks[ti] >> (2 * c + 1)) & 1) { zp[HID] = __float2half_rn(acc[ti][1]); zp[HID + 8] = __float2half_rn(acc[ti][3]); }
+                if ((((ti == 0 ? m4.x : ti == 1 ? m4.y : ti == 2 ? m4.z : m4.w)) >> (2 * c)) & 1) { zp[0] = __float2half_rn(acc[ti][0]); zp[8] = __float2half_rn(acc[ti][2]); }
+                if ((((ti == 0 ? m4.x : ti == 1 ? m4.y : ti == 2 ? m4.z : m4.w)) >> (2 * c + 1)) & 1) { zp[HID] = __float2half_rn(acc[ti][1]); zp[HID + 8] = __float2half_rn(acc[ti][3]); }
                 acc[ti][0] = acc[ti][1] = acc[ti][2] = acc[ti][3] = 0.f;
             }
     };

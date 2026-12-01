@@ -137,13 +137,19 @@ __device__ __forceinline__ void scores_sc_body(Input input,int start,const float
  auto a=ga::resolve(input);if(!a.active)return;constexpr int HG=16,WARPS=4;
  int row=blockIdx.z,r=start+row,h0=blockIdx.y*HG,j0=(blockIdx.x*WARPS+tid/32)*S,lane=tid&31;FOR_ROW(a,input,r);
  const int nh=PH?min(HG,a.heads-h0):HG;   // PH: heads of this group (warp-uniform); else the full group
- const uint8_t* v[S];bool any=false;
- #pragma unroll
- for(int s=0;s<S;s++){int id=a.indices[(int64_t)r*ga::TOP+j0+s];v[s]=(id>=0&&id<=a.positions[r]&&CP_MINE(a,id))?ga::kv_at(a,id):nullptr;any|=v[s]!=nullptr;}
- float mine[S];
- #pragma unroll
- for(int s=0;s<S;s++)mine[s]=-INFINITY;
- if(any){float kv[S][16],rv[S][2];
+ unsigned vmask=0u;
+ float kv[S][16],rv[S][2];
+ {
+  const uint8_t* v[S];
+  #pragma unroll
+  for(int s=0;s<S;s++){int id=a.indices[(int64_t)r*ga::TOP+j0+s];const uint8_t* vp=(id>=0&&id<=a.positions[r]&&CP_MINE(a,id))?ga::kv_at(a,id):nullptr;v[s]=vp;if(vp)vmask|=(1u<<s);}
+  if(!vmask){
+   if(lane<nh){float* o=out+((int64_t)row*a.heads+h0+lane)*ga::TOP+j0;
+    if constexpr(S==8){((float4*)o)[0]=make_float4(-INFINITY,-INFINITY,-INFINITY,-INFINITY);((float4*)o)[1]=make_float4(-INFINITY,-INFINITY,-INFINITY,-INFINITY);}
+    else if constexpr(S==4)*(float4*)o=make_float4(-INFINITY,-INFINITY,-INFINITY,-INFINITY);
+    else if constexpr(S==2)*(float2*)o=make_float2(-INFINITY,-INFINITY);
+    else o[0]=-INFINITY;}
+   return;}
   #pragma unroll
   for(int s=0;s<S;s++){
    if(v[s]){float scale[4];
@@ -159,6 +165,10 @@ __device__ __forceinline__ void scores_sc_body(Input input,int start,const float
     #pragma unroll
     for(int k=0;k<16;k++)kv[s][k]=0;
     rv[s][0]=rv[s][1]=0;}}
+ }
+ float mine[S];
+ {
+
   const float* qh=q+((int64_t)row*a.heads+h0)*512+lane;const float* ph=rope+((int64_t)row*a.heads+h0)*64+lane;
   // head hh's query of this lane: d = lane + 32k (qv[k]), j = lane + 32k (pv[k])
   auto loadq=[&](int hh,float (&qv)[16],float (&pv)[2]){
@@ -238,7 +248,7 @@ __device__ __forceinline__ void scores_sc_body(Input input,int start,const float
     const float got=__shfl_sync(0xffffffff,acc[s][0],src);
     if(lane<HG)mine[s]=got*(1.f/16);}}}
   #pragma unroll
-  for(int s=0;s<S;s++)if(!v[s])mine[s]=-INFINITY;}
+  for(int s=0;s<S;s++)if(!(vmask&(1u<<s)))mine[s]=-INFINITY;}
  if(lane<nh){float* o=out+((int64_t)row*a.heads+h0+lane)*ga::TOP+j0;
   if constexpr(S==8){((float4*)o)[0]=make_float4(mine[0],mine[1],mine[2],mine[3]);((float4*)o)[1]=make_float4(mine[4],mine[5],mine[6],mine[7]);}
   else if constexpr(S==4)*(float4*)o=make_float4(mine[0],mine[1],mine[2],mine[3]);
@@ -326,8 +336,15 @@ __global__ void __launch_bounds__(D/2) context_pk3(Input input,int start,const f
   #pragma unroll
   for(int hh=0;hh<HG;hh++)pm[j][hh]=rd?p[hh]:0.f;
   kv_row[j]=rd?kr:0;
-  #pragma unroll
-  for(int g=0;g<GROUPS;g++)scl[g][j]=rd?((const float*)((const uint8_t*)a.mla_cache+(int64_t)kr*ga::KV_BYTES+512))[d0/128+g]:0.f;
+  if(rd){
+   const float* sp=(const float*)((const uint8_t*)a.mla_cache+(int64_t)kr*ga::KV_BYTES+512)+d0/128;
+   if constexpr(GROUPS==4){const float4 sv=*(const float4*)sp;scl[0][j]=sv.x;scl[1][j]=sv.y;scl[2][j]=sv.z;scl[3][j]=sv.w;}
+   else if constexpr(GROUPS==2){const float2 sv=*(const float2*)sp;scl[0][j]=sv.x;scl[1][j]=sv.y;}
+   else{#pragma unroll
+    for(int g=0;g<GROUPS;g++)scl[g][j]=sp[g];}
+  }else{
+   #pragma unroll
+   for(int g=0;g<GROUPS;g++)scl[g][j]=0.f;}
   const unsigned br=__ballot_sync(0xffffffffu,rd),bf=__ballot_sync(0xffffffffu,full);
   if(lane==0){
    #pragma unroll
@@ -361,10 +378,10 @@ __global__ void __launch_bounds__(D/2) context_pk3(Input input,int start,const f
     for(int u=0;u<PB;u++){const int j=b*PB+u;const float2 x=fp8_pair((uint16_t)raw[u]);const float sc=sg[j];float p[HG];probs_of(j,p);
      #pragma unroll
      for(int hh=0;hh<HG;hh++){const float fl=fmaf(p[hh],x.x*sc,lo[hh]),fh=fmaf(p[hh],x.y*sc,hi[hh]);lo[hh]=p[hh]!=0?fl:lo[hh];hi[hh]=p[hh]!=0?fh:hi[hh];}}}};
-  load(ra,0);
-  for(int b=0;b<nb;b+=2){if(b+1<nb)load(rb,b+1);use(ra,b);if(b+2<nb)load(ra,b+2);if(b+1<nb)use(rb,b+1);}}
+  if(state[0])load(ra,0);
+  for(int b=0;b<nb;b+=2){if(b+1<nb&&state[b+1])load(rb,b+1);use(ra,b);if(b+2<nb&&state[b+2])load(ra,b+2);if(b+1<nb)use(rb,b+1);}}
  #pragma unroll
- for(int hh=0;hh<HG;hh++)if(hh<nh){float* dst=parts+(((int64_t)row*a.heads+h0+hh)*P+part)*512;dst[d]=lo[hh];dst[d+1]=hi[hh];}
+ for(int hh=0;hh<HG;hh++)if(hh<nh){float* dst=parts+(((int64_t)row*a.heads+h0+hh)*P+part)*512;*(float2*)(dst+d)=make_float2(lo[hh],hi[hh]);}
 }
 // scores_tr = scores_heads with all HG head dot products held per lane (ILP across
 // heads), then ONE transpose reduction over xor offsets 16,8,4,2,1: each stage keeps half of the remaining heads, so every

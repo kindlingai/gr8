@@ -122,11 +122,32 @@ __device__ __forceinline__ void tile_part_cvt(const uint8_t* tile, const u32* bf
 }
 
 template <int NT>
+__device__ __forceinline__ void tile_part_cvt_pfb1(const uint8_t* tile, const u32* bf, int ts, int g0, int g1, float (&acc)[NT][4])
+{
+    const int lane = threadIdx.x & 31;
+    for (int q = g0; q < g1; ++q)
+    {
+        GvGroup<Bf16w> cur;
+        cur.load(tile + static_cast<size_t>(q) * Bf16w::GR, lane);
+        run_cvt<NT>(cur, bf, q, acc, ts);
+    }
+}
+
+template <int NT>
 __device__ __forceinline__ void run_part(const FPart& p, const uint8_t* tile, const u32* bf, int ts, int g0, int g1, float (&acc)[NT][4])
 {
-    if (p.codec == C_MX) gv_tile_part<Mxfp8, NT>(tile, bf, ts, g0, g1, acc);
-    else if (p.codec == C_BF16) gv_tile_part<Bf16w, NT>(tile, bf, ts, g0, g1, acc);
-    else tile_part_cvt<NT>(tile, bf, ts, g0, g1, acc);
+    if constexpr (NT >= 2)
+    {
+        if (p.codec == C_MX) gv_tile_part_pfb1<Mxfp8, NT>(tile, bf, ts, g0, g1, acc);
+        else if (p.codec == C_BF16) gv_tile_part_pfb1<Bf16w, NT>(tile, bf, ts, g0, g1, acc);
+        else tile_part_cvt_pfb1<NT>(tile, bf, ts, g0, g1, acc);
+    }
+    else
+    {
+        if (p.codec == C_MX) gv_tile_part<Mxfp8, NT>(tile, bf, ts, g0, g1, acc);
+        else if (p.codec == C_BF16) gv_tile_part<Bf16w, NT>(tile, bf, ts, g0, g1, acc);
+        else tile_part_cvt<NT>(tile, bf, ts, g0, g1, acc);
+    }
 }
 
 __device__ __forceinline__ void ring_bell(const dslot::Slot& s)
@@ -322,8 +343,66 @@ __device__ __forceinline__ void gv_fused_body(const FGv& a, int bid, float4 (*re
     }
 }
 
+// 2-pass PFB=1 ks=32 MXFP8 body (uses caller sm_raw of 16*(NT+1)*32 float4s, 0-ULP identical to gv_fused_body<NT, 2>).
 template <int NT>
-__global__ void __launch_bounds__(512) k_gv_fused_1p(FGv a)
+__device__ __forceinline__ void gv_fused_2pass_pfb1_body(const FGv& a, int bid, float4* sm_raw)
+{
+    const FPart p = a.p[0];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int ot = bid - p.cta0;
+    const int NG2 = p.K / 32, NGP = NG2 / 32, ts = p.K * 4;
+    const uint8_t* tile = p.w + static_cast<size_t>(ot) * NG2 * Mxfp8::GR;
+    const u32* bf = p.xfrag + lane * 2;
+    float4* sm_lo = sm_raw;
+    float4* sm_hi = sm_raw + static_cast<size_t>(16) * NT * 32;
+    float acc[NT][4];
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) acc[t][0] = acc[t][1] = acc[t][2] = acc[t][3] = 0.f;
+    gv_tile_part_pfb1<Mxfp8, NT>(tile, bf, ts, warp * NGP, (warp + 1) * NGP, acc);
+    #pragma unroll
+    for (int t = 0; t < NT; ++t)
+        sm_lo[(warp * NT + t) * 32 + lane] = make_float4(acc[t][0], acc[t][1], acc[t][2], acc[t][3]);
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) acc[t][0] = acc[t][1] = acc[t][2] = acc[t][3] = 0.f;
+    gv_tile_part_pfb1<Mxfp8, NT>(tile, bf, ts, (16 + warp) * NGP, (17 + warp) * NGP, acc);
+    const int r = lane >> 2, c = lane & 3;
+    const size_t o = static_cast<size_t>(ot) * 16 + r;
+    const bool slot_on = a.slot.send && 0 == a.slot_part;
+    __half* srow = slot_on && !a.slot_last_cta ? reinterpret_cast<__half*>(dslot::ptr(a.slot)) : nullptr;
+    #pragma unroll
+    for (int t = 0; t < NT; ++t)
+    {
+        sm_hi[warp * 32 + lane] = make_float4(acc[t][0], acc[t][1], acc[t][2], acc[t][3]);
+        __syncthreads();
+        if (warp == 0)
+        {
+            float4 sv = sm_lo[t * 32 + lane];
+            #pragma unroll
+            for (int q = 1; q < 16; ++q) { const float4 v = sm_lo[(q * NT + t) * 32 + lane]; sv.x += v.x; sv.y += v.y; sv.z += v.z; sv.w += v.w; }
+            #pragma unroll
+            for (int q = 0; q < 16; ++q) { const float4 v = sm_hi[q * 32 + lane]; sv.x += v.x; sv.y += v.y; sv.z += v.z; sv.w += v.w; }
+            put_tile(p, a.M, ot, t, lane, sv.x, sv.y, sv.z, sv.w);
+            if (srow)
+            {
+                const int m0 = 8 * t + 2 * c;
+                if (m0 < a.M) { srow[static_cast<size_t>(m0) * a.slot_ld + o] = __float2half_rn(sv.x); srow[static_cast<size_t>(m0) * a.slot_ld + o + 8] = __float2half_rn(sv.z); }
+                if (m0 + 1 < a.M) { srow[static_cast<size_t>(m0 + 1) * a.slot_ld + o] = __float2half_rn(sv.y); srow[static_cast<size_t>(m0 + 1) * a.slot_ld + o + 8] = __float2half_rn(sv.w); }
+            }
+        }
+        __syncthreads();
+    }
+    if (slot_on)
+    {
+        const unsigned nct = static_cast<unsigned>(a.slot_ctas ? a.slot_ctas : a.ctas);
+        if (a.slot_last_cta)
+            slot_gather_last(a.slot, nct, static_cast<const uint4*>(p.y), p.ld / 8, a.slot_ld / 8, a.M,
+                             reinterpret_cast<int*>(sm_lo), warp == 0);
+        else dslot::publish(a.slot, warp == 0, nct);
+    }
+}
+
+template <int NT>
+__global__ void __launch_bounds__(512, (NT == 3 || NT == 4) ? 2 : 1) k_gv_fused_1p(FGv a)
 {
     __shared__ float4 red[16][32];
     gv_fused_body<NT, 1>(a, blockIdx.x, red);
@@ -334,6 +413,87 @@ __global__ void __launch_bounds__(512) k_gv_fused(FGv a)
 {
     __shared__ float4 red[32][32];
     gv_fused_body<NT, 2>(a, blockIdx.x, red);
+}
+
+// 256-thread 4-pass PFB=1 ks=32 MXFP8 idx_q body (Suite 4B: +20..+31.7% across 78L, 4 KB smem, 0-ULP identical).
+template <int NT>
+__device__ __forceinline__ void gv_fused_256_k32_body(const FGv& a, int bid, float4 (*red)[32])
+{
+    const FPart p = a.p[0];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int ot = bid - p.cta0;
+    const int NG2 = p.K / 32, NGP = NG2 / 32, ts = p.K * 4;
+    const uint8_t* tile = p.w + static_cast<size_t>(ot) * NG2 * Mxfp8::GR;
+    const u32* bf = p.xfrag + lane * 2;
+    float tot[NT][4];
+    if (warp == 0)
+    {
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) tot[t][0] = tot[t][1] = tot[t][2] = tot[t][3] = 0.f;
+    }
+    #pragma unroll
+    for (int pp = 0; pp < 4; ++pp)
+    {
+        float acc[NT][4];
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) acc[t][0] = acc[t][1] = acc[t][2] = acc[t][3] = 0.f;
+        const int part = pp * 8 + warp;
+        gv_tile_part_pfb1<Mxfp8, NT>(tile, bf, ts, part * NGP, (part + 1) * NGP, acc);
+        #pragma unroll
+        for (int t = 0; t < NT; ++t)
+        {
+            red[warp][lane] = make_float4(acc[t][0], acc[t][1], acc[t][2], acc[t][3]);
+            __syncthreads();
+            if (warp == 0)
+            {
+                if (pp == 0)
+                {
+                    tot[t][0] = acc[t][0]; tot[t][1] = acc[t][1]; tot[t][2] = acc[t][2]; tot[t][3] = acc[t][3];
+                    #pragma unroll
+                    for (int q = 1; q < 8; ++q) { const float4 v = red[q][lane]; tot[t][0] += v.x; tot[t][1] += v.y; tot[t][2] += v.z; tot[t][3] += v.w; }
+                }
+                else
+                {
+                    #pragma unroll
+                    for (int q = 0; q < 8; ++q) { const float4 v = red[q][lane]; tot[t][0] += v.x; tot[t][1] += v.y; tot[t][2] += v.z; tot[t][3] += v.w; }
+                }
+            }
+            __syncthreads();
+        }
+    }
+    const int r = lane >> 2, c = lane & 3;
+    const size_t o = static_cast<size_t>(ot) * 16 + r;
+    const bool slot_on = a.slot.send && 0 == a.slot_part;
+    __half* srow = slot_on && !a.slot_last_cta ? reinterpret_cast<__half*>(dslot::ptr(a.slot)) : nullptr;
+    if (warp == 0)
+    {
+        #pragma unroll
+        for (int t = 0; t < NT; ++t)
+        {
+            put_tile(p, a.M, ot, t, lane, tot[t][0], tot[t][1], tot[t][2], tot[t][3]);
+            if (srow)
+            {
+                const int m0 = 8 * t + 2 * c;
+                if (m0 < a.M) { srow[static_cast<size_t>(m0) * a.slot_ld + o] = __float2half_rn(tot[t][0]); srow[static_cast<size_t>(m0) * a.slot_ld + o + 8] = __float2half_rn(tot[t][2]); }
+                if (m0 + 1 < a.M) { srow[static_cast<size_t>(m0 + 1) * a.slot_ld + o] = __float2half_rn(tot[t][1]); srow[static_cast<size_t>(m0 + 1) * a.slot_ld + o + 8] = __float2half_rn(tot[t][3]); }
+            }
+        }
+    }
+    if (slot_on)
+    {
+        const unsigned nct = static_cast<unsigned>(a.slot_ctas ? a.slot_ctas : a.ctas);
+        if (a.slot_last_cta)
+            slot_gather_last(a.slot, nct, static_cast<const uint4*>(p.y), p.ld / 8, a.slot_ld / 8, a.M,
+                             reinterpret_cast<int*>(&red[0][0]), warp == 0);
+        else dslot::publish(a.slot, warp == 0, nct);
+    }
+}
+
+template <int NT>
+__global__ void __launch_bounds__(256, 2) k_gv_fused_256_k32(FGv a)
+{
+    __shared__ float4 red[8][32];
+    gv_fused_256_k32_body<NT>(a, static_cast<int>(blockIdx.x), red);
 }
 
 // ------------------------------------------------------------------------------------------------ k_qa_norm_rot
@@ -895,7 +1055,8 @@ inline bool launch_qb_idxq(const State& s, const bind::Layer& b, const bind::Scr
         const FGv g = make_idxq_args(b, M, qg, stepp, qtickets, ciq);
         g6mx::nt_dispatch(g6mx::tiles(M), [&](auto N) {
             constexpr int NTv = decltype(N)::value;
-            k_gv_fused<NTv><<<g.ctas, 512, 0, st>>>(g);
+            if constexpr (NTv >= 2) k_gv_fused_256_k32<NTv><<<g.ctas, 256, 0, st>>>(g);
+            else k_gv_fused<NTv><<<g.ctas, 512, 0, st>>>(g);
         });
         did_qs_put = (qg && ciq >= 0);
     }

@@ -1278,6 +1278,8 @@ int main(int argc, char** argv)
     if (mtp && MP) for (int M = 1; M <= MX; ++M) prepare(D.d, M, st);   // the draft prefill's MX-row chunks
 #endif
     if (mtp && (l2pf::cfg().mtp & 2)) l2pf_set_front(D);   // before any capture: the head-merge tails read it
+    if (dsp && (l2pf::cfg().mtp & 2)) l2pf_set_dsp_front(DSP);
+    else if (dsp && l2pf::cfg().win) dsp_l2pf_init(DSP);
     G6RT_CK(cudaStreamSynchronize(st));
     boot("layers prepared");
     // Offline main-step dumps, compatible with m4sim after merging the rank logits.

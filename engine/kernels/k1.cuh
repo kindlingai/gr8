@@ -419,8 +419,8 @@ __global__ __launch_bounds__(512, 2) void k1_tr3_fc2(K1Args A)   // 68 -> 64 reg
 #endif
 }
 
-template <bool E4 = false, bool K2 = false, bool SH = false, int CB = TR3_MCG>
-__global__ __launch_bounds__(512, 2) void k1_tr3_fc2_nt(K1Args A)
+template <bool E4 = false, bool K2 = false, bool SH = false, int CB = TR3_MCG, int MAXT = 512, int MINB = 2>
+__global__ __launch_bounds__(MAXT, MINB) void k1_tr3_fc2_nt(K1Args A)
 {
     extern __shared__ __align__(16) u32 smem[];
     const int plan = A.ctl[1];
@@ -486,7 +486,8 @@ __global__ __launch_bounds__(MAXT, MINB) void k1_tr3_fc1_ovl_nt(K1Args A)
     extern __shared__ __align__(16) u32 smem[];
     const int plan = A.ctl[0];
     const int ups = A.B * 2 * A.KS1;
-    const int cta = static_cast<int>(blockIdx.x) + (PART == 2 ? k1_nsh<true>(A) * ups : 0);
+    const int bx = static_cast<int>(blockIdx.x);
+    const int cta = (PART == 2) ? (bx + k1_nsh<true>(A) * ups) : ((bx / ups) * 4 * ups + (bx % ups));
     if (PART == 2 && A.tlbw && static_cast<int>(blockIdx.x) < A.n_slots) k1_tlbw<true>(A, plan, blockIdx.x + k1_nsh<true>(A));
     int e, masks[4], ss;
     const int slot = cta / ups;
@@ -516,13 +517,14 @@ __global__ __launch_bounds__(512, 2) void k1_tr3_fc2_ovl(K1Args A)
     if (PART == 2 && blockIdx.x == 0 && threadIdx.x == 0) A.ctl[2] = plan;
 }
 
-template <bool E4, bool K2, int PART, int CB = TR3_MCG>
-__global__ __launch_bounds__(512, 2) void k1_tr3_fc2_ovl_nt(K1Args A)
+template <bool E4, bool K2, int PART, int CB = TR3_MCG, int MAXT = 512, int MINB = 2>
+__global__ __launch_bounds__(MAXT, MINB) void k1_tr3_fc2_ovl_nt(K1Args A)
 {
     extern __shared__ __align__(16) u32 smem[];
     const int plan = PART == 2 ? A.ctl[1] : A.ctl[0];
     const int ups = A.B * A.NS2;
-    const int cta = static_cast<int>(blockIdx.x) + (PART == 2 ? k1_nsh<true>(A) * ups : 0);
+    const int bx = static_cast<int>(blockIdx.x);
+    const int cta = (PART == 2) ? (bx + k1_nsh<true>(A) * ups) : ((bx / ups) * 4 * ups + (bx % ups));
     int e, masks[4], ss;
     const int slot = cta / ups;
     const int nt = k1_slot_nt<true>(A, plan, slot, e, masks, ss);

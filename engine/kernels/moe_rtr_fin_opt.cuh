@@ -54,9 +54,9 @@ __device__ __forceinline__ float ldcg_f32(const float* p)
 
 struct RouterScratch
 {
-    float s_buf[32][glue::NEXP];    // 32 KB: sigmoid(logit)
-    float k_buf[32][glue::NEXP];    // 32 KB: sigmoid(logit) + bias
-    unsigned done_cnt;              // 16-tile arrival counter (auto-reset to 0 by last CTA)
+    float s_buf[glue::MMAX][glue::NEXP];    // sigmoid(logit)
+    float k_buf[glue::MMAX][glue::NEXP];    // sigmoid(logit) + bias
+    unsigned done_cnt;                      // 16-tile arrival counter (auto-reset to 0 by last CTA)
 };
 
 // Exact Bf16w warp k-part body (identical mma_bf16 operands and order to densev::gv_tile_part<Bf16w, NT>)
@@ -332,7 +332,7 @@ __device__ __forceinline__ void rtr_plan_tail_16w(int M, glue::RoutePlan* __rest
                     float sc = 0.f;
                     bool is_anchor0 = false;
                     bool is_top1 = false;
-                    unsigned tmp = em0;
+                    unsigned tmp = static_cast<unsigned>(em0);
                     while (tmp)
                     {
                         const int m = __ffs(tmp) - 1;
@@ -520,6 +520,9 @@ __device__ __forceinline__ void rtr_plan_tail_16w(int M, glue::RoutePlan* __rest
     }
 }
 
+template <int NT, bool USE_DYN> struct RtrPartSmem { float4 v[NT][16][32]; };
+template <int NT> struct RtrPartSmem<NT, true> { float4 v[1]; };
+
 // 16 CTAs x 512t fused BF16 router + exact RoutePlan (with optional union cap, 0 global part traffic)
 template <int NT, int PFB, bool EVICT>
 __global__ __launch_bounds__(512)
@@ -531,6 +534,7 @@ void k_rtr_plan_fused_sk1(const uint8_t* __restrict__ stream, const u32* __restr
                           int cap, int cap_mode, const int* s2_ns = nullptr)
 {
     constexpr int K = geom::HID, NG2 = K / 16, NGP = NG2 / 16, TS = K * 4;
+    constexpr bool USE_DYN = (NT > 4);
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int ot = static_cast<int>(blockIdx.x);
 
@@ -540,10 +544,15 @@ void k_rtr_plan_fused_sk1(const uint8_t* __restrict__ stream, const u32* __restr
     rtr_bf16_part<NT, PFB, EVICT>(stream + static_cast<size_t>(ot) * NG2 * 512,
                                   xfrag + lane * 2, TS, warp * NGP, (warp + 1) * NGP, acc);
 
-    __shared__ float4 s_part[NT][16][32];
+    __shared__ RtrPartSmem<NT, USE_DYN> s_part_st;
+    extern __shared__ float4 s_part_dyn[];
+    auto part_at = [&](int t, int w, int l) -> float4& {
+        if constexpr (USE_DYN) return s_part_dyn[(t * 16 + w) * 32 + l];
+        else return s_part_st.v[t][w][l];
+    };
     #pragma unroll
     for (int t = 0; t < NT; ++t)
-        s_part[t][warp][lane] = make_float4(acc[t][0], acc[t][1], acc[t][2], acc[t][3]);
+        part_at(t, warp, lane) = make_float4(acc[t][0], acc[t][1], acc[t][2], acc[t][3]);
 
     rtr_zero_plan_512(ot, M, P);
     __syncthreads();
@@ -552,11 +561,11 @@ void k_rtr_plan_fused_sk1(const uint8_t* __restrict__ stream, const u32* __restr
     {
         const int o = ot * 16 + (lane >> 2);
         const float b0 = bias[o], b8 = bias[o + 8];
-        float4 s = s_part[warp][0][lane];
+        float4 s = part_at(warp, 0, lane);
         #pragma unroll
         for (int p = 1; p < 16; ++p)
         {
-            const float4 q = s_part[warp][p][lane];
+            const float4 q = part_at(warp, p, lane);
             s.x += q.x; s.y += q.y; s.z += q.z; s.w += q.w;
         }
         rtr_emit_tile(ot, warp, M, lane, b0, b8, s, logits, rsc);
@@ -835,7 +844,7 @@ inline int rtr_mode(int M)
     {
         // M == 1: stock (both arms overlapped on 1/5 rep vs GR8_TR3_WIDE4=1)
         if (M == 2 || M == 8) return 2;            // EVICT=true
-        if (M >= 3 && M <= 32) return 1;           // EVICT=false across TP4 S2 widths (3..32, fused with union cap)
+        if (M >= 3 && M <= G6_MX) return 1;        // EVICT=false across all TP4 widths (3..G6_MX, fused with union cap)
     }
     return 0;
 }
@@ -860,6 +869,7 @@ inline int fin_mode(int M)
 struct State
 {
     bool on = false;
+    int max_nt = 4;
     RouterScratch* rsc = nullptr;
 };
 
@@ -872,6 +882,25 @@ inline cudaError_t setup(State& s)
     if (e != cudaSuccess) return e;
     e = cudaMemset(s.rsc, 0, sizeof(RouterScratch));
     if (e != cudaSuccess) { cudaFree(s.rsc); s.rsc = nullptr; return e; }
+    s.max_nt = 4;
+    for (int nt = 5; nt <= g6mx::NT; ++nt)
+    {
+        bool ok = false;
+        g6mx::nt_dispatch(nt, [&](auto N) {
+            constexpr int NTv = decltype(N)::value;
+            if constexpr (NTv > 4)
+            {
+                const int dyn = static_cast<int>(static_cast<size_t>(NTv) * 16 * 32 * sizeof(float4));
+                const cudaError_t ae = cudaFuncSetAttribute(
+                    reinterpret_cast<const void*>(k_rtr_plan_fused_sk1<NTv, 4, false>),
+                    cudaFuncAttributeMaxDynamicSharedMemorySize, dyn);
+                if (ae == cudaSuccess) ok = true;
+                else (void)cudaGetLastError();
+            }
+        });
+        if (!ok) break;
+        s.max_nt = nt;
+    }
     s.on = true;
     return cudaSuccess;
 }
@@ -881,7 +910,7 @@ inline bool launch_router_plan(const State& s, const bind::Gv& rtr, const float*
                                unsigned long long keep, const unsigned long long* keep_dev, cudaStream_t st,
                                int cap_override = -1, int cap_mode_override = -1, const int* s2_ns = nullptr)
 {
-    if (!s.on || !s.rsc || M < 1 || M > G6_MX || M > 32 || !bias || !logits || !plan) return false;
+    if (!s.on || !s.rsc || M < 1 || M > G6_MX || !bias || !logits || !plan) return false;
     const int mode = rtr_mode(M);
     if (!mode) return false;
     if (!rtr.on || rtr.codec != bind::BF16W || rtr.O != glue::NEXP || rtr.K != geom::HID ||
@@ -926,7 +955,19 @@ inline bool launch_router_plan(const State& s, const bind::Gv& rtr, const float*
             return true;
         }
     }
-    return false;
+    const int nt = g6mx::tiles(M);
+    if (nt > s.max_nt) return false;
+    bool launched = false;
+    g6mx::nt_dispatch(nt, [&](auto N) {
+        constexpr int NTv = decltype(N)::value;
+        if constexpr (NTv > 4)
+        {
+            constexpr size_t dyn = static_cast<size_t>(NTv) * 16 * 32 * sizeof(float4);
+            k_rtr_plan_fused_sk1<NTv, 4, false><<<16, 512, dyn, st>>>(rtr.w, rtr.xfrag, bias, M, logits, plan, s.rsc, keep, keep_dev, cap, cap_mode, s2_ns);
+            launched = true;
+        }
+    });
+    return launched;
 }
 
 inline bool fin_eligible(const State& s, const bind::K1& k)
@@ -978,7 +1019,11 @@ inline bool launch_mlp(const State& s, const bind::Layer& L, const bind::K1Ovl* 
                 {
                     if (k.b1 <= 256) k1_tr3_fc1_ovl_nt<true, K1_V(K2), 2, K1_V(CB), 256, 2><<<g1, k.b1, k.sm1, st>>>(k.a);
                     else k1_tr3_fc1_ovl_nt<true, K1_V(K2), 2, K1_V(CB)><<<g1, k.b1, k.sm1, st>>>(k.a);
-                    if (ovl->mode == 1) k1_tr3_fc2_ovl_nt<true, K1_V(K2), 2, K1_V(CB)><<<g2, k.b2, k.sm2, st>>>(k.a);
+                    if (ovl->mode == 1)
+                    {
+                        if (k.a.M <= 16) k1_tr3_fc2_ovl_nt<true, K1_V(K2), 2, K1_V(CB), 512, 1><<<g2, k.b2, k.sm2, st>>>(k.a);
+                        else k1_tr3_fc2_ovl_nt<true, K1_V(K2), 2, K1_V(CB), 512, 2><<<g2, k.b2, k.sm2, st>>>(k.a);
+                    }
                     return;
                 }
             }
