@@ -136,8 +136,9 @@ __global__ void k_qw38_router_and_shgate(const __nv_bfloat16* __restrict__ x,
 }
 
 // Fused FP8/MXFP8 shared expert gate + up + silu*mul for small decode batches (M <= 20).
+// 2 warps/CTA = 2 output channels/CTA -> 320 CTAs at TP=1, 160 at TP=2, 80 at TP=4 (2x SM fill + lower reg pressure).
 template <int MAX_M, bool MX_SC = false>
-__global__ void k_fp8_sh_gate_up_silu(const __nv_bfloat16* __restrict__ x,
+__global__ void __launch_bounds__(64) k_fp8_sh_gate_up_silu(const __nv_bfloat16* __restrict__ x,
                                       const uint8_t* __restrict__ gq, const __half* __restrict__ gsc,
                                       const uint8_t* __restrict__ gmx,
                                       const uint8_t* __restrict__ uq, const __half* __restrict__ usc,
@@ -146,7 +147,7 @@ __global__ void k_fp8_sh_gate_up_silu(const __nv_bfloat16* __restrict__ x,
                                       int M, int sh_i) {
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    const int n = blockIdx.x * 4 + warp;
+    const int n = blockIdx.x * 2 + warp;
     if (n >= sh_i) return;
     constexpr int K16 = geom::HID >> 4; // 160
     constexpr int NB = geom::HID >> 5;  // 80
@@ -162,16 +163,21 @@ __global__ void k_fp8_sh_gate_up_silu(const __nv_bfloat16* __restrict__ x,
         const uint4 uw = __ldg(urow + i);
         const float g_s = load_fp8_scale<MX_SC>(gsc, gmx, sbase + (i >> 1));
         const float u_s = load_fp8_scale<MX_SC>(usc, umx, sbase + (i >> 1));
-        float2 gf[8], uf[8];
-        fp8x16_unpack(gw, g_s, gf);
-        fp8x16_unpack(uw, u_s, uf);
+        float2 wf[8];
+        fp8x16_unpack(gw, g_s, wf);
         #pragma unroll
         for (int m = 0; m < MAX_M; ++m) {
             if (m < M) {
                 const uint4* am = reinterpret_cast<const uint4*>(x + static_cast<size_t>(m) * geom::HID);
-                const uint4 a0 = am[2 * i], a1 = am[2 * i + 1];
-                ag[m] += dot_bf16x16_f2x8(a0, a1, gf);
-                au[m] += dot_bf16x16_f2x8(a0, a1, uf);
+                ag[m] += dot_bf16x16_f2x8(am[2 * i], am[2 * i + 1], wf);
+            }
+        }
+        fp8x16_unpack(uw, u_s, wf);
+        #pragma unroll
+        for (int m = 0; m < MAX_M; ++m) {
+            if (m < M) {
+                const uint4* am = reinterpret_cast<const uint4*>(x + static_cast<size_t>(m) * geom::HID);
+                au[m] += dot_bf16x16_f2x8(am[2 * i], am[2 * i + 1], wf);
             }
         }
     }
@@ -188,22 +194,22 @@ __global__ void k_fp8_sh_gate_up_silu(const __nv_bfloat16* __restrict__ x,
 template <int MAX_M>
 inline void launch_fp8_sh_gate_up_silu(const __nv_bfloat16* x, const Fp8Mat& fg, const Fp8Mat& fu,
                                        __nv_bfloat16* out, int M, int sh_i, cudaStream_t st) {
-    const int sgrid = (sh_i + 3) / 4;
-    if (fg.mx_sc) k_fp8_sh_gate_up_silu<MAX_M, true><<<sgrid, 128, 0, st>>>(x, fg.q, fg.sc, fg.mx_sc, fu.q, fu.sc, fu.mx_sc, out, M, sh_i);
-    else k_fp8_sh_gate_up_silu<MAX_M, false><<<sgrid, 128, 0, st>>>(x, fg.q, fg.sc, fg.mx_sc, fu.q, fu.sc, fu.mx_sc, out, M, sh_i);
+    const int sgrid = (sh_i + 1) / 2;
+    if (fg.mx_sc) k_fp8_sh_gate_up_silu<MAX_M, true><<<sgrid, 64, 0, st>>>(x, fg.q, fg.sc, fg.mx_sc, fu.q, fu.sc, fu.mx_sc, out, M, sh_i);
+    else k_fp8_sh_gate_up_silu<MAX_M, false><<<sgrid, 64, 0, st>>>(x, fg.q, fg.sc, fg.mx_sc, fu.q, fu.sc, fu.mx_sc, out, M, sh_i);
 }
 
 // Fused shared expert gate + up + silu*mul for small decode batches (M <= 8).
-// 4 warps/CTA = 4 output channels/CTA -> 160 CTAs at TP=1, 80 CTAs at TP=2.
+// 2 warps/CTA = 2 output channels/CTA -> 320 CTAs at TP=1, 160 CTAs at TP=2, 80 CTAs at TP=4.
 template <int MAX_M>
-__global__ void k_qw38_sh_gate_up_silu(const __nv_bfloat16* __restrict__ x,
+__global__ void __launch_bounds__(64) k_qw38_sh_gate_up_silu(const __nv_bfloat16* __restrict__ x,
                                        const __nv_bfloat16* __restrict__ sh_gate,
                                        const __nv_bfloat16* __restrict__ sh_up,
                                        __nv_bfloat16* __restrict__ out,
                                        int M, int sh_i) {
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    const int n = blockIdx.x * 4 + warp;
+    const int n = blockIdx.x * 2 + warp;
     if (n >= sh_i) return;
     const uint4* grow = reinterpret_cast<const uint4*>(sh_gate + static_cast<size_t>(n) * geom::HID);
     const uint4* urow = reinterpret_cast<const uint4*>(sh_up + static_cast<size_t>(n) * geom::HID);
@@ -232,6 +238,14 @@ __global__ void k_qw38_sh_gate_up_silu(const __nv_bfloat16* __restrict__ x,
             if (lane == 0) out[static_cast<size_t>(m) * sh_i + n] = __float2bfloat16(silu_f(g) * u);
         }
     }
+}
+
+template <int MAX_M>
+inline void launch_qw38_sh_gate_up_silu(const __nv_bfloat16* x, const __nv_bfloat16* sh_gate,
+                                        const __nv_bfloat16* sh_up, __nv_bfloat16* out,
+                                        int M, int sh_i, cudaStream_t st) {
+    const int sgrid = (sh_i + 1) / 2;
+    k_qw38_sh_gate_up_silu<MAX_M><<<sgrid, 64, 0, st>>>(x, sh_gate, sh_up, out, M, sh_i);
 }
 
 // Exact Qwen4ExpTextTopKRouter: softmax(FP32) over 512 logits -> top-10 -> normalize by sum -> round to BF16.
@@ -1991,7 +2005,6 @@ inline void moe_forward(cublasHandle_t blas, const MoeWeights& w, MoeScratch& sc
     const bool use_cpu_hybrid = (M <= 8 && w.is_tr3 && w.cpu_bridge && w.d_is_cold && w.cpu_frac > 0.0f && sc.fc1_part);
     if (use_cpu_hybrid) {
         const int rgrid = (geom::NEXP + 1 + 3) / 4;
-        const int sgrid = (w.sh_i + 3) / 4;
         // 1. Router + topk + x_had mirror + hybrid CPU/GPU group split FIRST so CPU starts cold experts IMMEDIATELY!
         if (M == 1) k_qw38_router_and_shgate<1><<<rgrid, 128, 0, st>>>(x, w.router, w.sh_exp_gate, sc.router_logits, sc.sh_scalar_gate, M);
         else if (M <= 4) k_qw38_router_and_shgate<4><<<rgrid, 128, 0, st>>>(x, w.router, w.sh_exp_gate, sc.router_logits, sc.sh_scalar_gate, M);
@@ -2008,13 +2021,13 @@ inline void moe_forward(cublasHandle_t blas, const MoeWeights& w, MoeScratch& sc
         // 2. Overlap GPU shared expert + ALL VRAM-hot + GPU-PCIe cold experts behind CPU AVX-512 cold experts!
         if (M == 1) {
             if (w.fp8_sh_gate.q) launch_fp8_sh_gate_up_silu<1>(x, w.fp8_sh_gate, w.fp8_sh_up, sc.sh_gate_buf, M, w.sh_i, st);
-            else k_qw38_sh_gate_up_silu<1><<<sgrid, 128, 0, st>>>(x, w.sh_gate, w.sh_up, sc.sh_gate_buf, M, w.sh_i);
+            else launch_qw38_sh_gate_up_silu<1>(x, w.sh_gate, w.sh_up, sc.sh_gate_buf, M, w.sh_i, st);
         } else if (M <= 4) {
             if (w.fp8_sh_gate.q) launch_fp8_sh_gate_up_silu<4>(x, w.fp8_sh_gate, w.fp8_sh_up, sc.sh_gate_buf, M, w.sh_i, st);
-            else k_qw38_sh_gate_up_silu<4><<<sgrid, 128, 0, st>>>(x, w.sh_gate, w.sh_up, sc.sh_gate_buf, M, w.sh_i);
+            else launch_qw38_sh_gate_up_silu<4>(x, w.sh_gate, w.sh_up, sc.sh_gate_buf, M, w.sh_i, st);
         } else {
             if (w.fp8_sh_gate.q) launch_fp8_sh_gate_up_silu<8>(x, w.fp8_sh_gate, w.fp8_sh_up, sc.sh_gate_buf, M, w.sh_i, st);
-            else k_qw38_sh_gate_up_silu<8><<<sgrid, 128, 0, st>>>(x, w.sh_gate, w.sh_up, sc.sh_gate_buf, M, w.sh_i);
+            else launch_qw38_sh_gate_up_silu<8>(x, w.sh_gate, w.sh_up, sc.sh_gate_buf, M, w.sh_i, st);
         }
         if (w.fp8_sh_down.q) launch_fp8_gemv_smallm<false>(sc.sh_gate_buf, w.fp8_sh_down, sc.sh_out, M, st);
         else launch_bf16_gemv_smallm<false>(sc.sh_gate_buf, w.sh_down, sc.sh_out, M, geom::HID, w.sh_i, st);
@@ -2060,19 +2073,18 @@ inline void moe_forward(cublasHandle_t blas, const MoeWeights& w, MoeScratch& sc
         qw38_gemm_mx8_nt<false>(sc.x8, w.fp8_sh_down, sc.sh_out, M, st);
     } else if ((M <= 20 && w.fp8_sh_gate.q) || M <= 8) {
         const int rgrid = (geom::NEXP + 1 + 3) / 4; // 129 CTAs
-        const int sgrid = (w.sh_i + 3) / 4;
         if (M == 1) {
             k_qw38_router_and_shgate<1><<<rgrid, 128, 0, st>>>(x, w.router, w.sh_exp_gate, sc.router_logits, sc.sh_scalar_gate, M);
             if (w.fp8_sh_gate.q) launch_fp8_sh_gate_up_silu<1>(x, w.fp8_sh_gate, w.fp8_sh_up, sc.sh_gate_buf, M, w.sh_i, st);
-            else k_qw38_sh_gate_up_silu<1><<<sgrid, 128, 0, st>>>(x, w.sh_gate, w.sh_up, sc.sh_gate_buf, M, w.sh_i);
+            else launch_qw38_sh_gate_up_silu<1>(x, w.sh_gate, w.sh_up, sc.sh_gate_buf, M, w.sh_i, st);
         } else if (M <= 4) {
             k_qw38_router_and_shgate<4><<<rgrid, 128, 0, st>>>(x, w.router, w.sh_exp_gate, sc.router_logits, sc.sh_scalar_gate, M);
             if (w.fp8_sh_gate.q) launch_fp8_sh_gate_up_silu<4>(x, w.fp8_sh_gate, w.fp8_sh_up, sc.sh_gate_buf, M, w.sh_i, st);
-            else k_qw38_sh_gate_up_silu<4><<<sgrid, 128, 0, st>>>(x, w.sh_gate, w.sh_up, sc.sh_gate_buf, M, w.sh_i);
+            else launch_qw38_sh_gate_up_silu<4>(x, w.sh_gate, w.sh_up, sc.sh_gate_buf, M, w.sh_i, st);
         } else if (M <= 8) {
             k_qw38_router_and_shgate<8><<<rgrid, 128, 0, st>>>(x, w.router, w.sh_exp_gate, sc.router_logits, sc.sh_scalar_gate, M);
             if (w.fp8_sh_gate.q) launch_fp8_sh_gate_up_silu<8>(x, w.fp8_sh_gate, w.fp8_sh_up, sc.sh_gate_buf, M, w.sh_i, st);
-            else k_qw38_sh_gate_up_silu<8><<<sgrid, 128, 0, st>>>(x, w.sh_gate, w.sh_up, sc.sh_gate_buf, M, w.sh_i);
+            else launch_qw38_sh_gate_up_silu<8>(x, w.sh_gate, w.sh_up, sc.sh_gate_buf, M, w.sh_i, st);
         } else if (M <= 12) {
             k_qw38_router_and_shgate<12><<<rgrid, 128, 0, st>>>(x, w.router, w.sh_exp_gate, sc.router_logits, sc.sh_scalar_gate, M);
             launch_fp8_sh_gate_up_silu<12>(x, w.fp8_sh_gate, w.fp8_sh_up, sc.sh_gate_buf, M, w.sh_i, st);

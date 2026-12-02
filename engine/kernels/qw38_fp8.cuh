@@ -245,8 +245,80 @@ __global__ void __launch_bounds__(128) k_fp8_gemv_1warp(const __nv_bfloat16* __r
     }
 }
 
+// 1-CTA-per-row cooperative K-split FP8 E4M3 GEMV for narrow decode shapes (e.g. k/v/idx_qk/hc_down):
+//   C[M, N] = A[M, K] (BF16) @ B[N, K]^T (FP8 b32 with FP16 or MXFP8 UE8M0 scales).
+//   0B weight smem, NW*MAX_M*4 B epilogue smem; 4x CTA count vs k_fp8_gemv_1warp for better SM fill.
+template <int MAX_M, int NW = 4, bool OUT_F32 = false, bool MX_SC = false>
+__global__ void __launch_bounds__(NW * 32)
+k_fp8_gemv_narrow(const __nv_bfloat16* __restrict__ A,
+                  const uint8_t* __restrict__ Bq,
+                  const __half* __restrict__ Bsc,
+                  const uint8_t* __restrict__ Bmx,
+                  void* __restrict__ C,
+                  int M, int N, int K) {
+    const int n = blockIdx.x;
+    if (n >= N) return;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const int k16 = K >> 4;
+    const int nb_row = K >> 5;
+    const uint4* qrow = reinterpret_cast<const uint4*>(Bq + static_cast<size_t>(n) * K);
+    const size_t sbase = static_cast<size_t>(n) * nb_row;
+
+    float acc[MAX_M];
+    #pragma unroll
+    for (int m = 0; m < MAX_M; ++m) acc[m] = 0.0f;
+
+    for (int i = tid; i < k16; i += NW * 32) {
+        const uint4 wv = __ldg(qrow + i);
+        const float sc = load_fp8_scale<MX_SC>(Bsc, Bmx, sbase + (i >> 1));
+        float2 wf[8];
+        fp8x16_unpack(wv, sc, wf);
+        #pragma unroll
+        for (int m = 0; m < MAX_M; ++m) {
+            if (m < M) {
+                const uint4* am = reinterpret_cast<const uint4*>(A + static_cast<size_t>(m) * K);
+                acc[m] += dot_bf16x16_f2x8(am[2 * i], am[2 * i + 1], wf);
+            }
+        }
+    }
+
+    __shared__ float sm[NW][MAX_M];
+    #pragma unroll
+    for (int m = 0; m < MAX_M; ++m) {
+        if (m < M) {
+            const float ws = fp8_warp_sum(acc[m]);
+            if (lane == 0) sm[warp][m] = ws;
+        }
+    }
+    __syncthreads();
+
+    if (warp == 0 && lane < M) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < NW; ++w) tot += sm[w][lane];
+        if constexpr (OUT_F32) {
+            static_cast<float*>(C)[static_cast<size_t>(lane) * N + n] = tot;
+        } else {
+            static_cast<__nv_bfloat16*>(C)[static_cast<size_t>(lane) * N + n] = __float2bfloat16(tot);
+        }
+    }
+}
+
 template <bool OUT_F32, bool MX_SC>
 inline void launch_fp8_gemv_smallm_impl(const __nv_bfloat16* A, const Fp8Mat& B, void* C, int M, cudaStream_t st) {
+    if (B.N <= 640 && B.K >= 2048 && M <= 20) {
+        if (M == 1) k_fp8_gemv_narrow<1, 4, OUT_F32, MX_SC><<<B.N, 128, 0, st>>>(A, B.q, B.sc, B.mx_sc, C, M, B.N, B.K);
+        else if (M <= 4) k_fp8_gemv_narrow<4, 4, OUT_F32, MX_SC><<<B.N, 128, 0, st>>>(A, B.q, B.sc, B.mx_sc, C, M, B.N, B.K);
+        else if (M == 5) k_fp8_gemv_narrow<5, 4, OUT_F32, MX_SC><<<B.N, 128, 0, st>>>(A, B.q, B.sc, B.mx_sc, C, M, B.N, B.K);
+        else if (M <= 8) k_fp8_gemv_narrow<8, 4, OUT_F32, MX_SC><<<B.N, 128, 0, st>>>(A, B.q, B.sc, B.mx_sc, C, M, B.N, B.K);
+        else if (M <= 12) k_fp8_gemv_narrow<12, 4, OUT_F32, MX_SC><<<B.N, 128, 0, st>>>(A, B.q, B.sc, B.mx_sc, C, M, B.N, B.K);
+        else if (M <= 16) k_fp8_gemv_narrow<16, 4, OUT_F32, MX_SC><<<B.N, 128, 0, st>>>(A, B.q, B.sc, B.mx_sc, C, M, B.N, B.K);
+        else k_fp8_gemv_narrow<20, 4, OUT_F32, MX_SC><<<B.N, 128, 0, st>>>(A, B.q, B.sc, B.mx_sc, C, M, B.N, B.K);
+        return;
+    }
     const int grid = (B.N + 3) / 4;
     if (M == 1) k_fp8_gemv_1warp<1, OUT_F32, MX_SC><<<grid, 128, 0, st>>>(A, B.q, B.sc, B.mx_sc, C, M, B.N, B.K);
     else if (M <= 4) k_fp8_gemv_1warp<4, OUT_F32, MX_SC><<<grid, 128, 0, st>>>(A, B.q, B.sc, B.mx_sc, C, M, B.N, B.K);
