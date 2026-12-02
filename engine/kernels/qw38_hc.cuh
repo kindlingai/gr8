@@ -170,9 +170,68 @@ __global__ void k_bf16_gemv_1warp(const __nv_bfloat16* __restrict__ A,
     }
 }
 
+// 1-CTA-per-row cooperative K-split BF16 GEMV for narrow decode shapes (N <= 640, K >= 1024):
+//   C[M, N] = A[M, K] @ B[N, K]^T (K multiple of 8; 0B weight smem, NW*MAX_M*4 B epilogue smem).
+template <int MAX_M, int NW = 4, bool OUT_F32 = false>
+__global__ void __launch_bounds__(NW * 32)
+k_bf16_gemv_narrow(const __nv_bfloat16* __restrict__ A,
+                   const __nv_bfloat16* __restrict__ B,
+                   void* __restrict__ C,
+                   int M, int N, int K) {
+    const int n = blockIdx.x;
+    if (n >= N) return;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int k8 = K >> 3;
+    const uint4* brow = reinterpret_cast<const uint4*>(B + static_cast<size_t>(n) * K);
+
+    float acc[MAX_M];
+    #pragma unroll
+    for (int m = 0; m < MAX_M; ++m) acc[m] = 0.0f;
+
+    for (int i = tid; i < k8; i += NW * 32) {
+        const uint4 wv = __ldg(brow + i);
+        #pragma unroll
+        for (int m = 0; m < MAX_M; ++m) {
+            if (m < M) {
+                const uint4 av = reinterpret_cast<const uint4*>(A + static_cast<size_t>(m) * K)[i];
+                acc[m] += dot_bf16x8(av, wv);
+            }
+        }
+    }
+
+    __shared__ float sm[NW][MAX_M];
+    #pragma unroll
+    for (int m = 0; m < MAX_M; ++m) {
+        if (m < M) {
+            const float ws = warp_sum(acc[m]);
+            if (lane == 0) sm[warp][m] = ws;
+        }
+    }
+    __syncthreads();
+
+    if (warp == 0 && lane < M) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < NW; ++w) tot += sm[w][lane];
+        if constexpr (OUT_F32) {
+            static_cast<float*>(C)[static_cast<size_t>(lane) * N + n] = tot;
+        } else {
+            static_cast<__nv_bfloat16*>(C)[static_cast<size_t>(lane) * N + n] = __float2bfloat16(tot);
+        }
+    }
+}
+
 template <bool OUT_F32 = false>
 inline void launch_bf16_gemv_smallm(const __nv_bfloat16* A, const __nv_bfloat16* B, void* C,
                                     int M, int N, int K, cudaStream_t st) {
+    if (N <= 640 && K >= 1024 && M <= 8) {
+        if (M == 1) k_bf16_gemv_narrow<1, 4, OUT_F32><<<N, 128, 0, st>>>(A, B, C, M, N, K);
+        else if (M <= 4) k_bf16_gemv_narrow<4, 4, OUT_F32><<<N, 128, 0, st>>>(A, B, C, M, N, K);
+        else k_bf16_gemv_narrow<8, 4, OUT_F32><<<N, 128, 0, st>>>(A, B, C, M, N, K);
+        return;
+    }
     const int grid = (N + 3) / 4;
     if (M == 1) k_bf16_gemv_1warp<1, OUT_F32><<<grid, 128, 0, st>>>(A, B, C, M, N, K);
     else if (M <= 4) k_bf16_gemv_1warp<4, OUT_F32><<<grid, 128, 0, st>>>(A, B, C, M, N, K);

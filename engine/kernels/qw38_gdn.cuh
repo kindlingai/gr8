@@ -118,6 +118,84 @@ __global__ void k_gdn_in_proj_ab(const __nv_bfloat16* __restrict__ x,
     }
 }
 
+// 1-CTA-per-row cooperative K-split BF16 GEMV for in_proj_a + in_proj_b (2*nh_v <= 128, M <= 20).
+// 4x CTA count vs k_gdn_in_proj_ab (96 CTAs at TP=1, 48 at TP=2, 32 at TP=3, 24 at TP=4),
+// 0B weight smem, NW*MAX_M*4 B epilogue smem.
+template <int MAX_M, int NW = 4>
+__global__ void __launch_bounds__(NW * 32)
+k_gdn_in_proj_ab_narrow(const __nv_bfloat16* __restrict__ x,
+                        const __nv_bfloat16* __restrict__ wa,
+                        const __nv_bfloat16* __restrict__ wb,
+                        __nv_bfloat16* __restrict__ out_a,
+                        __nv_bfloat16* __restrict__ out_b,
+                        int M, int nh_v) {
+    const int idx = blockIdx.x;
+    if (idx >= 2 * nh_v) return;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const bool is_b = (idx >= nh_v);
+    const int n = is_b ? (idx - nh_v) : idx;
+    const uint4* wrow = reinterpret_cast<const uint4*>((is_b ? wb : wa) + static_cast<size_t>(n) * geom::HID);
+
+    float acc[MAX_M];
+    #pragma unroll
+    for (int m = 0; m < MAX_M; ++m) acc[m] = 0.0f;
+
+    constexpr int K8 = geom::HID >> 3;
+    for (int i = tid; i < K8; i += NW * 32) {
+        const uint4 wv = __ldg(wrow + i);
+        #pragma unroll
+        for (int m = 0; m < MAX_M; ++m) {
+            if (m < M) {
+                const uint4 av = reinterpret_cast<const uint4*>(x + static_cast<size_t>(m) * geom::HID)[i];
+                acc[m] += dot_bf16x8(av, wv);
+            }
+        }
+    }
+
+    __shared__ float sm[NW][MAX_M];
+    #pragma unroll
+    for (int m = 0; m < MAX_M; ++m) {
+        if (m < M) {
+            const float ws = warp_sum(acc[m]);
+            if (lane == 0) sm[warp][m] = ws;
+        }
+    }
+    __syncthreads();
+
+    if (warp == 0 && lane < M) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < NW; ++w) tot += sm[w][lane];
+        __nv_bfloat16* dst = is_b ? out_b : out_a;
+        dst[static_cast<size_t>(lane) * nh_v + n] = __float2bfloat16(tot);
+    }
+}
+
+inline void launch_gdn_in_proj_ab(const __nv_bfloat16* x,
+                                  const __nv_bfloat16* wa, const __nv_bfloat16* wb,
+                                  __nv_bfloat16* out_a, __nv_bfloat16* out_b,
+                                  int M, int nh_v, cudaStream_t st) {
+    const int nrows = 2 * nh_v;
+    if (nrows <= 128) {
+        if (M == 1) k_gdn_in_proj_ab_narrow<1, 8><<<nrows, 256, 0, st>>>(x, wa, wb, out_a, out_b, M, nh_v);
+        else if (M <= 4) k_gdn_in_proj_ab_narrow<4, 8><<<nrows, 256, 0, st>>>(x, wa, wb, out_a, out_b, M, nh_v);
+        else if (M <= 8) k_gdn_in_proj_ab_narrow<8, 8><<<nrows, 256, 0, st>>>(x, wa, wb, out_a, out_b, M, nh_v);
+        else if (M <= 12) k_gdn_in_proj_ab_narrow<12, 8><<<nrows, 256, 0, st>>>(x, wa, wb, out_a, out_b, M, nh_v);
+        else if (M <= 16) k_gdn_in_proj_ab_narrow<16, 8><<<nrows, 256, 0, st>>>(x, wa, wb, out_a, out_b, M, nh_v);
+        else k_gdn_in_proj_ab_narrow<20, 8><<<nrows, 256, 0, st>>>(x, wa, wb, out_a, out_b, M, nh_v);
+        return;
+    }
+    const int ab_grid = (nrows + 3) / 4;
+    if (M == 1) k_gdn_in_proj_ab<1><<<ab_grid, 128, 0, st>>>(x, wa, wb, out_a, out_b, M, nh_v);
+    else if (M <= 4) k_gdn_in_proj_ab<4><<<ab_grid, 128, 0, st>>>(x, wa, wb, out_a, out_b, M, nh_v);
+    else if (M <= 8) k_gdn_in_proj_ab<8><<<ab_grid, 128, 0, st>>>(x, wa, wb, out_a, out_b, M, nh_v);
+    else if (M <= 12) k_gdn_in_proj_ab<12><<<ab_grid, 128, 0, st>>>(x, wa, wb, out_a, out_b, M, nh_v);
+    else if (M <= 16) k_gdn_in_proj_ab<16><<<ab_grid, 128, 0, st>>>(x, wa, wb, out_a, out_b, M, nh_v);
+    else k_gdn_in_proj_ab<20><<<ab_grid, 128, 0, st>>>(x, wa, wb, out_a, out_b, M, nh_v);
+}
+
 // Batched single-token decode conv1d (kernel=4, SiLU) across all M decode rows in ONE launch!
 // Grid: ((M * qkv_dim + 255) / 256), Block: 256.
 __global__ void k_gdn_conv1d_dec_batch(const __nv_bfloat16* __restrict__ qkv_raw,
@@ -1406,6 +1484,49 @@ __global__ void __launch_bounds__(128) k_gdn_norm_gate_fast(
     reinterpret_cast<uint2*>(hr)[lane] = ov;
 }
 
+// 1-warp/CTA vectorized RMSNormGated (1 head/CTA, 32 threads) for small decode grids (M*nh_v <= 256):
+// 4x CTA count vs k_gdn_norm_gate_fast (48 CTAs at TP=1, 24 at TP=2, 12 at TP=4).
+__global__ void __launch_bounds__(32) k_gdn_norm_gate_fast_1w(
+    __nv_bfloat16* __restrict__ core, const __nv_bfloat16* __restrict__ z,
+    const __nv_bfloat16* __restrict__ w, int M, int nh_v, float eps) {
+    const int idx = blockIdx.x;
+    const int lane = threadIdx.x;
+    if (idx >= M * nh_v) return;
+    __nv_bfloat16* hr = core + static_cast<size_t>(idx) * 128;
+    const __nv_bfloat16* zr = z + static_cast<size_t>(idx) * 128;
+    const uint2 hv = reinterpret_cast<const uint2*>(hr)[lane];
+    const uint2 zv = reinterpret_cast<const uint2*>(zr)[lane];
+    const uint2 wv = reinterpret_cast<const uint2*>(w)[lane];
+    const float2 h0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&hv.x));
+    const float2 h1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&hv.y));
+    const float2 z0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&zv.x));
+    const float2 z1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&zv.y));
+    const float2 w0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.x));
+    const float2 w1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.y));
+    const float ss = warp_sum(h0.x * h0.x + h0.y * h0.y + h1.x * h1.x + h1.y * h1.y);
+    const float inv = rsqrtf(ss * (1.0f / 128.0f) + eps);
+    auto do1 = [&](float h, float ww, float zz) {
+        const float n = __bfloat162float(__float2bfloat16(h * inv));
+        const float s = __bfloat162float(__float2bfloat16(n * ww));
+        return s * sigmoid_f(zz);
+    };
+    uint2 ov;
+    *reinterpret_cast<__nv_bfloat162*>(&ov.x) = __floats2bfloat162_rn(do1(h0.x, w0.x, z0.x), do1(h0.y, w0.y, z0.y));
+    *reinterpret_cast<__nv_bfloat162*>(&ov.y) = __floats2bfloat162_rn(do1(h1.x, w1.x, z1.x), do1(h1.y, w1.y, z1.y));
+    reinterpret_cast<uint2*>(hr)[lane] = ov;
+}
+
+inline void launch_gdn_norm_gate_fast(__nv_bfloat16* core, const __nv_bfloat16* z,
+                                      const __nv_bfloat16* w, int M, int nh_v, float eps, cudaStream_t st) {
+    const int total = M * nh_v;
+    if (total <= 0) return;
+    if (total <= 256) {
+        k_gdn_norm_gate_fast_1w<<<total, 32, 0, st>>>(core, z, w, M, nh_v, eps);
+    } else {
+        k_gdn_norm_gate_fast<<<(total + 3) / 4, 128, 0, st>>>(core, z, w, M, nh_v, eps);
+    }
+}
+
 // Execute one GDN layer on rank `rank` of `nr` over `M` rows divided into `segs`.
 // When `d_slot != nullptr && d_pos != nullptr && nsegs == M` (all single-token decode segments),
 // runs the fused single-launch batched conv1d + fused recurrent-norm-gate path!
@@ -1427,9 +1548,7 @@ inline void gdn_forward(cublasHandle_t blas, const GdnWeights& w, GdnLayerState&
         qw38_gemm_mx8_nt<false>(sc.x8, w.fp8_qkv, sc.qkv_raw, M, st);
         qw38_gemm_mx8_nt<false>(sc.x8, w.fp8_z, sc.z, M, st);
         if (M <= 20) {
-            const int ab_grid = (2 * nh_v + 3) / 4;
-            if (M <= 16) k_gdn_in_proj_ab<16><<<ab_grid, 128, 0, st>>>(x, w.in_proj_a, w.in_proj_b, sc.a, sc.b, M, nh_v);
-            else k_gdn_in_proj_ab<20><<<ab_grid, 128, 0, st>>>(x, w.in_proj_a, w.in_proj_b, sc.a, sc.b, M, nh_v);
+            launch_gdn_in_proj_ab(x, w.in_proj_a, w.in_proj_b, sc.a, sc.b, M, nh_v, st);
         } else {
             cublasSetStream(blas, st);
             gemm_bf16_nt(blas, M, nh_v, geom::HID, x, w.in_proj_a, sc.a);
@@ -1443,13 +1562,7 @@ inline void gdn_forward(cublasHandle_t blas, const GdnWeights& w, GdnLayerState&
             launch_bf16_gemv_smallm<false>(x, w.in_proj_qkv, sc.qkv_raw, M, qkv_dim, geom::HID, st);
             launch_bf16_gemv_smallm<false>(x, w.in_proj_z, sc.z, M, nh_v * geom::GDN_DV, geom::HID, st);
         }
-        const int ab_grid = (2 * nh_v + 3) / 4;
-        if (M == 1) k_gdn_in_proj_ab<1><<<ab_grid, 128, 0, st>>>(x, w.in_proj_a, w.in_proj_b, sc.a, sc.b, M, nh_v);
-        else if (M <= 4) k_gdn_in_proj_ab<4><<<ab_grid, 128, 0, st>>>(x, w.in_proj_a, w.in_proj_b, sc.a, sc.b, M, nh_v);
-        else if (M <= 8) k_gdn_in_proj_ab<8><<<ab_grid, 128, 0, st>>>(x, w.in_proj_a, w.in_proj_b, sc.a, sc.b, M, nh_v);
-        else if (M <= 12) k_gdn_in_proj_ab<12><<<ab_grid, 128, 0, st>>>(x, w.in_proj_a, w.in_proj_b, sc.a, sc.b, M, nh_v);
-        else if (M <= 16) k_gdn_in_proj_ab<16><<<ab_grid, 128, 0, st>>>(x, w.in_proj_a, w.in_proj_b, sc.a, sc.b, M, nh_v);
-        else k_gdn_in_proj_ab<20><<<ab_grid, 128, 0, st>>>(x, w.in_proj_a, w.in_proj_b, sc.a, sc.b, M, nh_v);
+        launch_gdn_in_proj_ab(x, w.in_proj_a, w.in_proj_b, sc.a, sc.b, M, nh_v, st);
     } else {
         cublasSetStream(blas, st);
         gemm_bf16_nt(blas, M, qkv_dim, geom::HID, x, w.in_proj_qkv, sc.qkv_raw);
@@ -1520,7 +1633,7 @@ inline void gdn_forward(cublasHandle_t blas, const GdnWeights& w, GdnLayerState&
                     defer_s ? st_buf.v_stride : 0, update_state);
             }
         }
-        k_gdn_norm_gate_fast<<<(M * nh_v + 3) / 4, 128, 0, st>>>(sc.core, sc.z, w.norm, M, nh_v, geom::RMS_EPS);
+        launch_gdn_norm_gate_fast(sc.core, sc.z, w.norm, M, nh_v, geom::RMS_EPS, st);
     }
 
     // 3. Output projection
