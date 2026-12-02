@@ -382,6 +382,206 @@ __global__ void k_qsa_k_update_dec_batch(const __nv_bfloat16* __restrict__ idx_q
     }
 }
 
+// Fused single-launch decode attention prep (bit-exact with k_qw38_q_norm_rope + k_qw38_kv_write +
+// k_qsa_k_update_dec_batch + optional k_qsa_q_norm_rope): eliminates 2-3 serial small-grid launches
+// per full-attention layer (26-39 launches/step across 12 trunk + 1 MTP full-attn layers).
+// Grid: (M * (nh_q + nh_kv + 1 + (need_qsa ? IDX_HEADS : 0))), Block: 256 threads.
+__global__ void __launch_bounds__(256) k_qw38_attn_prep_dec(
+    const __nv_bfloat16* __restrict__ q_gate,
+    const __nv_bfloat16* __restrict__ k_in,
+    const __nv_bfloat16* __restrict__ v_in,
+    const __nv_bfloat16* __restrict__ idx_qk,
+    const __nv_bfloat16* __restrict__ q_norm_w,
+    const __nv_bfloat16* __restrict__ k_norm_w,
+    const __nv_bfloat16* __restrict__ idx_q_norm_w,
+    const __nv_bfloat16* __restrict__ idx_k_norm_w,
+    const int* __restrict__ row_slot,
+    const int* __restrict__ row_pos,
+    __nv_bfloat16* __restrict__ q_out,
+    __nv_bfloat16* __restrict__ gate_out,
+    __nv_bfloat16* __restrict__ kv_pages,
+    __nv_bfloat16* __restrict__ idx_raw,
+    __nv_bfloat16* __restrict__ idx_pages,
+    __nv_bfloat16* __restrict__ idx_q_out,
+    int M, int nh_q, int nh_kv, int max_pages, float eps, bool need_qsa,
+    int3* __restrict__ idx_raw_thw = nullptr,
+    const int3* __restrict__ row_rope = nullptr) {
+    const int stride = nh_q + nh_kv + 1 + (need_qsa ? geom::IDX_HEADS : 0);
+    const int m = blockIdx.x / stride;
+    if (m >= M) return;
+    const int b = blockIdx.x % stride;
+    const int d = threadIdx.x; // 0..255
+
+    __shared__ float sm[8];
+    __shared__ float buf[256];
+
+    if (b < nh_q) {
+        // 1. Q norm + partial RoPE + gate split (bit-exact with k_qw38_q_norm_rope)
+        const int idx = m * nh_q + b;
+        const __nv_bfloat16* src_q = q_gate + static_cast<size_t>(idx) * 512;
+        const __nv_bfloat16* src_g = src_q + 256;
+        __nv_bfloat16* dst_q = q_out + static_cast<size_t>(idx) * 256;
+        __nv_bfloat16* dst_g = gate_out + static_cast<size_t>(idx) * 256;
+
+        dst_g[d] = src_g[d];
+
+        const float v = __bfloat162float(src_q[d]);
+        float ss = warp_sum(v * v);
+        if ((d & 31) == 0) sm[d >> 5] = ss;
+        __syncthreads();
+        if (d < 32) {
+            float tot = (d < 8) ? sm[d] : 0.0f;
+            tot = warp_sum(tot);
+            if (d == 0) sm[0] = rsqrtf(tot / 256.0f + eps);
+        }
+        __syncthreads();
+        const float normed = __bfloat162float(__float2bfloat16(v * sm[0] * (1.0f + __bfloat162float(q_norm_w[d]))));
+        buf[d] = normed;
+        __syncthreads();
+        if (d < geom::ROPE_DIM / 2) {
+            float x0 = buf[d], x1 = buf[d + geom::ROPE_DIM / 2];
+            const int p = row_pos[m];
+            const int3 thw = row_rope ? row_rope[m] : make_int3(p, p, p);
+            apply_partial_rope_pair(x0, x1, mrope_coord(thw, d), d);
+            dst_q[d] = __float2bfloat16(x0);
+            dst_q[d + geom::ROPE_DIM / 2] = __float2bfloat16(x1);
+        } else if (d >= geom::ROPE_DIM) {
+            dst_q[d] = __float2bfloat16(normed);
+        }
+        return;
+    }
+
+    if (b < nh_q + nh_kv) {
+        // 2. K norm + partial RoPE + paged KV scatter (bit-exact with k_qw38_kv_write)
+        const int lkv = b - nh_q;
+        const int idx = m * nh_kv + lkv;
+        const int slot = row_slot[m];
+        const int pos = row_pos[m];
+        const int page = pos / geom::KV_PAGE;
+        const int off = pos % geom::KV_PAGE;
+
+        const __nv_bfloat16* src_k = k_in + static_cast<size_t>(idx) * 256;
+        const __nv_bfloat16* src_v = v_in + static_cast<size_t>(idx) * 256;
+
+        const float v = __bfloat162float(src_k[d]);
+        float ss = warp_sum(v * v);
+        if ((d & 31) == 0) sm[d >> 5] = ss;
+        __syncthreads();
+        if (d < 32) {
+            float tot = (d < 8) ? sm[d] : 0.0f;
+            tot = warp_sum(tot);
+            if (d == 0) sm[0] = rsqrtf(tot / 256.0f + eps);
+        }
+        __syncthreads();
+        const float normed = __bfloat162float(__float2bfloat16(v * sm[0] * (1.0f + __bfloat162float(k_norm_w[d]))));
+        buf[d] = normed;
+        __syncthreads();
+
+        const size_t page_stride = static_cast<size_t>(2) * geom::KV_PAGE * nh_kv * 256;
+        const size_t plane_stride = static_cast<size_t>(geom::KV_PAGE) * nh_kv * 256;
+        __nv_bfloat16* page_base = kv_pages + (static_cast<size_t>(slot) * max_pages + page) * page_stride;
+        __nv_bfloat16* dst_k = page_base + (static_cast<size_t>(off) * nh_kv + lkv) * 256;
+        __nv_bfloat16* dst_v = page_base + plane_stride + (static_cast<size_t>(off) * nh_kv + lkv) * 256;
+
+        dst_v[d] = src_v[d];
+        if (d < geom::ROPE_DIM / 2) {
+            float x0 = buf[d], x1 = buf[d + geom::ROPE_DIM / 2];
+            const int3 thw = row_rope ? row_rope[m] : make_int3(pos, pos, pos);
+            apply_partial_rope_pair(x0, x1, mrope_coord(thw, d), d);
+            dst_k[d] = __float2bfloat16(x0);
+            dst_k[d + geom::ROPE_DIM / 2] = __float2bfloat16(x1);
+        } else if (d >= geom::ROPE_DIM) {
+            dst_k[d] = __float2bfloat16(normed);
+        }
+        return;
+    }
+
+    if (b == nh_q + nh_kv) {
+        // 3. QSA K block-4 pooling update (bit-exact with k_qsa_k_update_dec_batch; uniform barriers!)
+        const int slot = row_slot[m];
+        const int pos = row_pos[m];
+        const int sub = pos & 3;
+        __nv_bfloat16* raw_slot = idx_raw + static_cast<size_t>(slot) * 4 * 128;
+        if (d < 128) {
+            const __nv_bfloat16 kv = idx_qk[static_cast<size_t>(m) * geom::IDX_PROJ_OUT + geom::IDX_HEADS * 128 + d];
+            raw_slot[sub * 128 + d] = kv;
+            if (sub == 0 && d == 0 && idx_raw_thw) {
+                idx_raw_thw[slot] = row_rope ? row_rope[m] : make_int3(pos, pos, pos);
+            }
+        }
+        __syncthreads();
+        if (sub == 3) {
+            float avg_bf = 0.0f;
+            if (d < 128) {
+                const float avg = 0.25f * (
+                    __bfloat162float(raw_slot[0 * 128 + d]) +
+                    __bfloat162float(raw_slot[1 * 128 + d]) +
+                    __bfloat162float(raw_slot[2 * 128 + d]) +
+                    __bfloat162float(raw_slot[3 * 128 + d]));
+                avg_bf = __bfloat162float(__float2bfloat16(avg));
+                const float ss = warp_sum(avg_bf * avg_bf);
+                if ((d & 31) == 0) sm[d >> 5] = ss;
+            }
+            __syncthreads();
+            float normed = 0.0f;
+            if (d < 128) {
+                const float inv = rsqrtf((sm[0] + sm[1] + sm[2] + sm[3]) / 128.0f + eps);
+                normed = __bfloat162float(__float2bfloat16(avg_bf * inv * (1.0f + __bfloat162float(idx_k_norm_w[d]))));
+                buf[d] = normed;
+            }
+            __syncthreads();
+            if (d < 128) {
+                const int blk = pos >> 2;
+                const int page = blk >> 4;
+                const int boff = blk & 15;
+                __nv_bfloat16* dst = idx_pages + ((static_cast<size_t>(slot) * max_pages + page) * 16 + boff) * 128;
+                if (d < geom::ROPE_DIM / 2) {
+                    float x0 = buf[d], x1 = buf[d + geom::ROPE_DIM / 2];
+                    const int3 bthw = idx_raw_thw ? idx_raw_thw[slot] : make_int3(blk * 4, blk * 4, blk * 4);
+                    apply_partial_rope_pair(x0, x1, mrope_coord(bthw, d), d);
+                    dst[d] = __float2bfloat16(x0);
+                    dst[d + geom::ROPE_DIM / 2] = __float2bfloat16(x1);
+                } else if (d >= geom::ROPE_DIM) {
+                    dst[d] = __float2bfloat16(normed);
+                }
+            }
+        }
+        return;
+    }
+
+    // 4. QSA Q norm + partial RoPE (only when need_qsa == true; bit-exact with k_qsa_q_norm_rope)
+    const int h = b - (nh_q + nh_kv + 1);
+    const int idx = m * geom::IDX_HEADS + h;
+    float v = 0.0f;
+    if (d < 128) {
+        const __nv_bfloat16* src = idx_qk + static_cast<size_t>(m) * geom::IDX_PROJ_OUT + h * 128;
+        v = __bfloat162float(src[d]);
+        const float ss = warp_sum(v * v);
+        if ((d & 31) == 0) sm[d >> 5] = ss;
+    }
+    __syncthreads();
+    float normed = 0.0f;
+    if (d < 128) {
+        const float inv = rsqrtf((sm[0] + sm[1] + sm[2] + sm[3]) / 128.0f + eps);
+        normed = __bfloat162float(__float2bfloat16(v * inv * (1.0f + __bfloat162float(idx_q_norm_w[d]))));
+        buf[d] = normed;
+    }
+    __syncthreads();
+    if (d < 128) {
+        __nv_bfloat16* dst = idx_q_out + static_cast<size_t>(idx) * 128;
+        if (d < geom::ROPE_DIM / 2) {
+            float x0 = buf[d], x1 = buf[d + geom::ROPE_DIM / 2];
+            const int p = row_pos[m];
+            const int3 thw = row_rope ? row_rope[m] : make_int3(p, p, p);
+            apply_partial_rope_pair(x0, x1, mrope_coord(thw, d), d);
+            dst[d] = __float2bfloat16(x0);
+            dst[d + geom::ROPE_DIM / 2] = __float2bfloat16(x1);
+        } else if (d >= geom::ROPE_DIM) {
+            dst[d] = __float2bfloat16(normed);
+        }
+    }
+}
+
 // Parallel QSA K-pool update for prefill segments (bit-exact with k_qsa_k_update_seg).
 // Computes all newly completed 4-token blocks in parallel (1 CTA per block), then updates idx_raw tail.
 __global__ void k_qsa_k_update_pf_blocks(const __nv_bfloat16* __restrict__ idx_qk,
@@ -1646,31 +1846,38 @@ inline void full_attn_forward(cublasHandle_t blas, const FullAttnWeights& w, Ful
         gemm_bf16_nt(blas, M, geom::IDX_PROJ_OUT, geom::HID, x, w.idx_qk_proj, sc.idx_qk);
     }
 
-    // 2. Q norm + RoPE, K norm + RoPE + paged KV scatter
-    k_qw38_q_norm_rope<<<M * nh_q, 256, 0, st>>>(sc.q_gate, w.q_norm, row_pos_dev, sc.q, sc.gate, M, nh_q, geom::RMS_EPS, row_rope_dev);
-    k_qw38_kv_write<<<M * nh_kv, 256, 0, st>>>(sc.k, sc.v, w.k_norm, row_slot_dev, row_pos_dev, kv.kv_pages, M, nh_kv, max_pages, geom::RMS_EPS, row_rope_dev);
-
-    // 3. QSA indexer K block-4 pooling update (always maintain idx_pages); skip Q norm/scoring/top-512 when max_pos < 2051!
+    // 2-3. Q norm + RoPE, K norm + RoPE + paged KV scatter, QSA K pooling update (+ QSA Q norm/RoPE when need_qsa)
     if (all_len1) {
-        k_qsa_k_update_dec_batch<<<M, 128, 0, st>>>(sc.idx_qk, w.idx_k_norm, kv.idx_raw, kv.idx_pages,
-                                                    row_slot_dev, row_pos_dev, max_pages, M, geom::RMS_EPS,
-                                                    kv.idx_raw_thw, row_rope_dev);
-    } else if (all_verify) {
-        k_qsa_k_update_verify_batch<<<nsegs, 128, 0, st>>>(sc.idx_qk, w.idx_k_norm, kv.idx_raw, kv.idx_raw_snap, kv.idx_pages,
-                                                           row_slot_dev, row_pos_dev, max_pages, nsegs, V, snap_k, kv.snap_stride, geom::RMS_EPS,
-                                                           kv.idx_raw_thw, kv.idx_raw_thw_snap, row_rope_dev);
+        const int prep_stride = nh_q + nh_kv + 1 + (need_qsa ? geom::IDX_HEADS : 0);
+        k_qw38_attn_prep_dec<<<M * prep_stride, 256, 0, st>>>(
+            sc.q_gate, sc.k, sc.v, sc.idx_qk,
+            w.q_norm, w.k_norm, w.idx_q_norm, w.idx_k_norm,
+            row_slot_dev, row_pos_dev,
+            sc.q, sc.gate, kv.kv_pages, kv.idx_raw, kv.idx_pages, sc.idx_q,
+            M, nh_q, nh_kv, max_pages, geom::RMS_EPS, need_qsa,
+            kv.idx_raw_thw, row_rope_dev);
     } else {
-        const int ss = kv.snap_stride > 0 ? kv.snap_stride : snap_k;
-        for (int s = 0; s < nsegs; ++s) {
-            if (segs[s].len <= 0) continue;
-            qsa_k_update_seg_fast(sc.idx_qk, w.idx_k_norm, kv.idx_raw, kv.idx_raw_snap, kv.idx_pages,
-                                  max_pages, segs[s].slot, segs[s].row0, segs[s].pos0, segs[s].len,
-                                  snap_k > 0 ? ss : 0, geom::RMS_EPS, st,
-                                  kv.idx_raw_thw, kv.idx_raw_thw_snap, row_rope_dev);
+        k_qw38_q_norm_rope<<<M * nh_q, 256, 0, st>>>(sc.q_gate, w.q_norm, row_pos_dev, sc.q, sc.gate, M, nh_q, geom::RMS_EPS, row_rope_dev);
+        k_qw38_kv_write<<<M * nh_kv, 256, 0, st>>>(sc.k, sc.v, w.k_norm, row_slot_dev, row_pos_dev, kv.kv_pages, M, nh_kv, max_pages, geom::RMS_EPS, row_rope_dev);
+        if (all_verify) {
+            k_qsa_k_update_verify_batch<<<nsegs, 128, 0, st>>>(sc.idx_qk, w.idx_k_norm, kv.idx_raw, kv.idx_raw_snap, kv.idx_pages,
+                                                               row_slot_dev, row_pos_dev, max_pages, nsegs, V, snap_k, kv.snap_stride, geom::RMS_EPS,
+                                                               kv.idx_raw_thw, kv.idx_raw_thw_snap, row_rope_dev);
+        } else {
+            const int ss = kv.snap_stride > 0 ? kv.snap_stride : snap_k;
+            for (int s = 0; s < nsegs; ++s) {
+                if (segs[s].len <= 0) continue;
+                qsa_k_update_seg_fast(sc.idx_qk, w.idx_k_norm, kv.idx_raw, kv.idx_raw_snap, kv.idx_pages,
+                                      max_pages, segs[s].slot, segs[s].row0, segs[s].pos0, segs[s].len,
+                                      snap_k > 0 ? ss : 0, geom::RMS_EPS, st,
+                                      kv.idx_raw_thw, kv.idx_raw_thw_snap, row_rope_dev);
+            }
+        }
+        if (need_qsa) {
+            k_qsa_q_norm_rope<<<M * geom::IDX_HEADS, 128, 0, st>>>(sc.idx_qk, w.idx_q_norm, row_pos_dev, sc.idx_q, M, geom::RMS_EPS, row_rope_dev);
         }
     }
     if (need_qsa) {
-        k_qsa_q_norm_rope<<<M * geom::IDX_HEADS, 128, 0, st>>>(sc.idx_qk, w.idx_q_norm, row_pos_dev, sc.idx_q, M, geom::RMS_EPS, row_rope_dev);
         if (all_qsa_tc) {
             for (int s = 0; s < nsegs; ++s) {
                 if (segs[s].len <= 0) continue;
