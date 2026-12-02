@@ -178,16 +178,14 @@ __global__ void __launch_bounds__(128,4) index_scores_m_e4m3(
     }
 }
 static bool dec_idx_e4m3_ok(const G6Attn& a,const Work& w){
-    return dec_idx_e4m3()&&a.page_size>=64&&!(a.page_size&63)&&w.q&&w.rope;
+    return dec_idx_e4m3()&&a.page_size>=64&&!(a.page_size&63)&&w.iq_e4&&w.iweff;
 }
 template<class Input>
 static void launch_index_scores_m(const G6Attn& a,Input input,Work& w,int start,int n,cudaStream_t st,bool write_tail=true,bool allow_e4m3=true){
     if(allow_e4m3&&dec_idx_e4m3_ok(a,w)){
-        static_assert(g6nr::HMIN*512*4>=32*128&&g6nr::HMIN*64*4>=32*4,"Work q/rope holds E4M3 indexer Q and weights");
-        uint8_t* q_e4=reinterpret_cast<uint8_t*>(w.q);float* w_eff=w.rope;
-        quant_idx_q_e4m3_dec<<<dim3(n,8),128,0,st>>>(n,w.iq,w.weights,q_e4,w_eff);
-        if(write_tail)index_scores_m_e4m3<true><<<(a.context+63)/64,128,0,st>>>(input,start,n,q_e4,w_eff,w.si);
-        else index_scores_m_e4m3<false><<<(a.context+63)/64,128,0,st>>>(input,start,n,q_e4,w_eff,w.si);
+        quant_idx_q_e4m3_dec<<<dim3(n,8),128,0,st>>>(n,w.iq,w.weights,w.iq_e4,w.iweff);
+        if(write_tail)index_scores_m_e4m3<true><<<(a.context+63)/64,128,0,st>>>(input,start,n,w.iq_e4,w.iweff,w.si);
+        else index_scores_m_e4m3<false><<<(a.context+63)/64,128,0,st>>>(input,start,n,w.iq_e4,w.iweff,w.si);
         return;
     }
     if(write_tail)index_scores_m<true><<<(a.context+31)/32,128,0,st>>>(input,start,n,w.iq,w.weights,w.si);
@@ -395,15 +393,14 @@ __global__ void __launch_bounds__(128,4) index_scores_g_e4m3(
 template<class Input>
 static void launch_index_scores_g(const G6Attn& a,Input input,Work& w,int start,int n,int G,cudaStream_t st,bool write_ids=true,bool write_tail=true,bool allow_e4m3=true){
     if(allow_e4m3&&dec_idx_e4m3_ok(a,w)){
-        uint8_t* q_e4=reinterpret_cast<uint8_t*>(w.q);float* w_eff=w.rope;
-        quant_idx_q_e4m3_dec<<<dim3(n,8),128,0,st>>>(n,w.iq,w.weights,q_e4,w_eff);
+        quant_idx_q_e4m3_dec<<<dim3(n,8),128,0,st>>>(n,w.iq,w.weights,w.iq_e4,w.iweff);
         const dim3 grid((a.context+63)/64,n);
         if(write_ids){
-            if(write_tail)index_scores_g_e4m3<true,true><<<grid,128,0,st>>>(input,start,n,G,q_e4,w_eff,w.si,w.ii);
-            else index_scores_g_e4m3<true,false><<<grid,128,0,st>>>(input,start,n,G,q_e4,w_eff,w.si,w.ii);
+            if(write_tail)index_scores_g_e4m3<true,true><<<grid,128,0,st>>>(input,start,n,G,w.iq_e4,w.iweff,w.si,w.ii);
+            else index_scores_g_e4m3<true,false><<<grid,128,0,st>>>(input,start,n,G,w.iq_e4,w.iweff,w.si,w.ii);
         }else{
-            if(write_tail)index_scores_g_e4m3<false,true><<<grid,128,0,st>>>(input,start,n,G,q_e4,w_eff,w.si,w.ii);
-            else index_scores_g_e4m3<false,false><<<grid,128,0,st>>>(input,start,n,G,q_e4,w_eff,w.si,w.ii);
+            if(write_tail)index_scores_g_e4m3<false,true><<<grid,128,0,st>>>(input,start,n,G,w.iq_e4,w.iweff,w.si,w.ii);
+            else index_scores_g_e4m3<false,false><<<grid,128,0,st>>>(input,start,n,G,w.iq_e4,w.iweff,w.si,w.ii);
         }
         return;
     }

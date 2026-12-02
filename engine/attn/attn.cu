@@ -786,14 +786,15 @@ static int& attn_posidx(){static int v=knob::attn_posidx();return v;}
 static bool use_posidx(const G6Attn& a){return attn_posidx()&&!a.reuse_indices&&a.context<=TOP;}
 static bool al16(const void* p){return ((uintptr_t)p&15)==0;}
 struct Work {
-    float *q,*rope,*weights,*si,*so,*prob,*parts,*context;
-    half* iq;int *ii,*io,*offsets;uint64_t* selected;SelectionState* selection;int* histogram;void* temp;size_t temp_bytes,total;
+    float *q,*rope,*weights,*iweff,*si,*so,*prob,*parts,*context;
+    half* iq;uint8_t* iq_e4;int *ii,*io,*offsets;uint64_t* selected;SelectionState* selection;int* histogram;void* temp;size_t temp_bytes,total;
 };
 static bool valid(const G6Attn& a){return a.rows>0&&(a.heads==g6nr::HMIN||a.heads==g6nr::HMAX)&&a.context>0&&a.page_size>0&&!(a.page_size&(a.page_size-1))&&a.page_count>0&&a.table_size>0&&a.query_tile>0&&a.query_tile<=64&&a.context<=INT_MAX/a.query_tile;}
 static Work workspace(const G6Attn& a,void* base){
     Work w{};size_t n=0;const size_t R=std::min(a.rows,a.query_tile),H=a.heads,T=a.context;
     auto alloc=[&](size_t bytes){size_t old=n;n=(n+bytes+255)&~size_t(255);return (void*)((uintptr_t)base+old);};
     w.q=(float*)alloc(R*H*512*4);w.rope=(float*)alloc(R*H*64*4);w.iq=(half*)alloc(R*32*128*2);w.weights=(float*)alloc(R*32*4);
+    w.iq_e4=(uint8_t*)alloc(R*32*128);w.iweff=(float*)alloc(R*32*4);
 #ifdef SEL32
     // select_index never sorts past 32768 here: so holds only threshold_compact32's bins, and io, offsets and the CUB
     // temp are unused
