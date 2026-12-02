@@ -27,7 +27,7 @@ namespace knob
 {
 
 /// The hash of the table this header was written from.
-constexpr uint64_t TABLE_HASH = 0xd61049865588a5aaull;
+constexpr uint64_t TABLE_HASH = 0xe0c30158bb30ed62ull;
 
 /// Prints the environment's problems (bad values, unknown GR8_ names, old G6_ names) to stderr and returns the number
 /// of errors. The engine stops when it is not 0.
@@ -4256,493 +4256,507 @@ inline std::optional<int64_t> spin_timeout_s()
     return v;
 }
 
+/// GR8_SSE_EARLY_HEADERS_MS
+inline int64_t sse_early_headers_ms()
+{
+    static const int64_t v = *detail::int_(597, 0);
+    return v;
+}
+
+/// GR8_SSE_KEEPALIVE_MS
+inline int64_t sse_keepalive_ms()
+{
+    static const int64_t v = *detail::int_(598, 0);
+    return v;
+}
+
 /// GR8_STEP_TMR
 inline bool step_tmr()
 {
-    static const bool v = *detail::flag(597, 0);
+    static const bool v = *detail::flag(599, 0);
     return v;
 }
 
 /// GR8_STOP_GRACE
 inline const std::optional<std::string>& stop_grace()
 {
-    static const std::optional<std::string> v = detail::text(598, 0);
+    static const std::optional<std::string> v = detail::text(600, 0);
     return v;
 }
 
 /// GR8_TESTS
 inline const std::string& tests()
 {
-    static const std::string v = *detail::text(599, 0);
+    static const std::string v = *detail::text(601, 0);
     return v;
 }
 
 /// GR8_TEST_CP_PF_BREAK
 inline const std::optional<std::string>& test_cp_pf_break()
 {
-    static const std::optional<std::string> v = detail::text(600, 0);
+    static const std::optional<std::string> v = detail::text(602, 0);
     return v;
 }
 
 /// GR8_TEST_CP_PF_NET
 inline bool test_cp_pf_net()
 {
-    static const bool v = *detail::flag(601, 0);
+    static const bool v = *detail::flag(603, 0);
     return v;
 }
 
 /// GR8_TEST_DS41_KERNELS_DIR
 inline const std::optional<std::string>& test_ds41_kernels_dir()
 {
-    static const std::optional<std::string> v = detail::text(602, 0);
+    static const std::optional<std::string> v = detail::text(604, 0);
     return v;
 }
 
 /// GR8_TEST_DS41_M4_PFW
 inline int64_t test_ds41_m4_pfw()
 {
-    static const int64_t v = *detail::int_(603, 0);
+    static const int64_t v = *detail::int_(605, 0);
     return v;
 }
 
 /// GR8_TEST_DS41_MGATE_DIAG
 inline bool test_ds41_mgate_diag()
 {
-    static const bool v = *detail::flag(604, 0);
+    static const bool v = *detail::flag(606, 0);
     return v;
 }
 
 /// GR8_TEST_DS41_TOKENIZER_DIR
 inline const std::optional<std::string>& test_ds41_tokenizer_dir()
 {
-    static const std::optional<std::string> v = detail::text(605, 0);
+    static const std::optional<std::string> v = detail::text(607, 0);
     return v;
 }
 
 /// GR8_TEST_FUZZ_ROUNDS
 inline int64_t test_fuzz_rounds()
 {
-    static const int64_t v = *detail::int_(606, 0);
+    static const int64_t v = *detail::int_(608, 0);
     return v;
 }
 
 /// GR8_TEST_HY4_DUMP_FULL_LOGITS
 inline bool test_hy4_dump_full_logits()
 {
-    static const bool v = *detail::flag(607, 0);
+    static const bool v = *detail::flag(609, 0);
     return v;
 }
 
 /// GR8_TEST_HY4_ENGRAM_COMPACT_DIR
 inline const std::optional<std::string>& test_hy4_engram_compact_dir()
 {
-    static const std::optional<std::string> v = detail::text(608, 0);
+    static const std::optional<std::string> v = detail::text(610, 0);
     return v;
 }
 
 /// GR8_TEST_IDX_DUMP
 inline const std::optional<std::string>& test_idx_dump()
 {
-    static const std::optional<std::string> v = detail::text(609, 0);
+    static const std::optional<std::string> v = detail::text(611, 0);
     return v;
 }
 
 /// GR8_TEST_INK2_METADATA_DIR
 inline const std::optional<std::string>& test_ink2_metadata_dir()
 {
-    static const std::optional<std::string> v = detail::text(610, 0);
+    static const std::optional<std::string> v = detail::text(612, 0);
     return v;
 }
 
 /// GR8_TEST_KVMAN_LEDGER
 inline const std::string& test_kvman_ledger()
 {
-    static const std::string v = *detail::text(611, 0);
+    static const std::string v = *detail::text(613, 0);
     return v;
 }
 
 /// GR8_TEST_KVSIM_ENTRIES
 inline bool test_kvsim_entries()
 {
-    static const bool v = *detail::flag(612, 0);
+    static const bool v = *detail::flag(614, 0);
     return v;
 }
 
 /// GR8_TEST_KV_HASH
 inline bool test_kv_hash()
 {
-    static const bool v = *detail::flag(613, 0);
+    static const bool v = *detail::flag(615, 0);
     return v;
 }
 
 /// GR8_TEST_KV_RANKS_CMP
 inline bool test_kv_ranks_cmp()
 {
-    static const bool v = *detail::flag(614, 0);
+    static const bool v = *detail::flag(616, 0);
     return v;
 }
 
 /// GR8_TEST_KV_TIER_CHECK
 inline const std::optional<std::string>& test_kv_tier_check()
 {
-    static const std::optional<std::string> v = detail::text(615, 0);
+    static const std::optional<std::string> v = detail::text(617, 0);
     return v;
 }
 
 /// GR8_TEST_KV_TIER_CHECK_DROP
 inline std::optional<int64_t> test_kv_tier_check_drop()
 {
-    static const std::optional<int64_t> v = detail::int_(616, 0);
+    static const std::optional<int64_t> v = detail::int_(618, 0);
     return v;
 }
 
 /// GR8_TEST_LEDGER_CRASH_AT
 inline const std::optional<std::string>& test_ledger_crash_at()
 {
-    static const std::optional<std::string> v = detail::text(617, 0);
+    static const std::optional<std::string> v = detail::text(619, 0);
     return v;
 }
 
 /// GR8_TEST_MTP_LASTROW_CHECK
 inline bool test_mtp_lastrow_check()
 {
-    static const bool v = *detail::flag(618, 0);
+    static const bool v = *detail::flag(620, 0);
     return v;
 }
 
 /// GR8_TEST_PERTURB
 inline double test_perturb()
 {
-    static const double v = *detail::float_(619, 0);
+    static const double v = *detail::float_(621, 0);
     return v;
 }
 
 /// GR8_TEST_PF_DRAFTDUMP
 inline const std::optional<std::string>& test_pf_draftdump()
 {
-    static const std::optional<std::string> v = detail::text(620, 0);
+    static const std::optional<std::string> v = detail::text(622, 0);
     return v;
 }
 
 /// GR8_TEST_PF_HASH_POKE
 inline const std::optional<std::vector<int64_t>>& test_pf_hash_poke()
 {
-    static const std::optional<std::vector<int64_t>> v = detail::ints(621, 0);
+    static const std::optional<std::vector<int64_t>> v = detail::ints(623, 0);
     return v;
 }
 
 /// GR8_TEST_PF_REPLAY_VERBOSE
 inline bool test_pf_replay_verbose()
 {
-    static const bool v = *detail::flag(622, 0);
+    static const bool v = *detail::flag(624, 0);
     return v;
 }
 
 /// GR8_TEST_PF_RESDUMP
 inline const std::optional<std::string>& test_pf_resdump()
 {
-    static const std::optional<std::string> v = detail::text(623, 0);
+    static const std::optional<std::string> v = detail::text(625, 0);
     return v;
 }
 
 /// GR8_TEST_PF_TIMES
 inline bool test_pf_times()
 {
-    static const bool v = *detail::flag(624, 0);
+    static const bool v = *detail::flag(626, 0);
     return v;
 }
 
 /// GR8_TEST_ROW_LINES
 inline bool test_row_lines()
 {
-    static const bool v = *detail::flag(625, 0);
+    static const bool v = *detail::flag(627, 0);
     return v;
 }
 
 /// GR8_TEST_RT_ADOPT_SLOT
 inline bool test_rt_adopt_slot()
 {
-    static const bool v = *detail::flag(626, 0);
+    static const bool v = *detail::flag(628, 0);
     return v;
 }
 
 /// GR8_TEST_RT_POISON
 inline bool test_rt_poison()
 {
-    static const bool v = *detail::flag(627, 0);
+    static const bool v = *detail::flag(629, 0);
     return v;
 }
 
 /// GR8_TEST_S2_ATTN_PERSESSION
 inline bool test_s2_attn_persession()
 {
-    static const bool v = *detail::flag(628, 0);
+    static const bool v = *detail::flag(630, 0);
     return v;
 }
 
 /// GR8_TEST_S2_CLS
 inline int64_t test_s2_cls()
 {
-    static const int64_t v = *detail::int_(629, 0);
+    static const int64_t v = *detail::int_(631, 0);
     return v;
 }
 
 /// GR8_TEST_S2_GEN
 inline const std::optional<std::vector<int64_t>>& test_s2_gen()
 {
-    static const std::optional<std::vector<int64_t>> v = detail::ints(630, 0);
+    static const std::optional<std::vector<int64_t>> v = detail::ints(632, 0);
     return v;
 }
 
 /// GR8_TEST_S2_GROW_POOL
 inline std::optional<int64_t> test_s2_grow_pool()
 {
-    static const std::optional<int64_t> v = detail::int_(631, 0);
+    static const std::optional<int64_t> v = detail::int_(633, 0);
     return v;
 }
 
 /// GR8_TEST_S2_INSERT
 inline const std::optional<std::string>& test_s2_insert()
 {
-    static const std::optional<std::string> v = detail::text(632, 0);
+    static const std::optional<std::string> v = detail::text(634, 0);
     return v;
 }
 
 /// GR8_TEST_S2_PAGES
 inline const std::optional<std::vector<int64_t>>& test_s2_pages()
 {
-    static const std::optional<std::vector<int64_t>> v = detail::ints(633, 0);
+    static const std::optional<std::vector<int64_t>> v = detail::ints(635, 0);
     return v;
 }
 
 /// GR8_TEST_S2_PFBASE
 inline const std::optional<std::vector<int64_t>>& test_s2_pfbase()
 {
-    static const std::optional<std::vector<int64_t>> v = detail::ints(634, 0);
+    static const std::optional<std::vector<int64_t>> v = detail::ints(636, 0);
     return v;
 }
 
 /// GR8_TEST_S2_PFNOFIX
 inline bool test_s2_pfnofix()
 {
-    static const bool v = *detail::flag(635, 0);
+    static const bool v = *detail::flag(637, 0);
     return v;
 }
 
 /// GR8_TEST_S2_PFPOISON
 inline bool test_s2_pfpoison()
 {
-    static const bool v = *detail::flag(636, 0);
+    static const bool v = *detail::flag(638, 0);
     return v;
 }
 
 /// GR8_TEST_S2_POOL
 inline std::optional<int64_t> test_s2_pool()
 {
-    static const std::optional<int64_t> v = detail::int_(637, 0);
+    static const std::optional<int64_t> v = detail::int_(639, 0);
     return v;
 }
 
 /// GR8_TEST_S2_RELOC
 inline bool test_s2_reloc()
 {
-    static const bool v = *detail::flag(638, 0);
+    static const bool v = *detail::flag(640, 0);
     return v;
 }
 
 /// GR8_TEST_S2_RELOC_PAGES
 inline std::optional<int64_t> test_s2_reloc_pages()
 {
-    static const std::optional<int64_t> v = detail::int_(639, 0);
+    static const std::optional<int64_t> v = detail::int_(641, 0);
     return v;
 }
 
 /// GR8_TEST_S2_ROWHASH
 inline bool test_s2_rowhash()
 {
-    static const bool v = *detail::flag(640, 0);
+    static const bool v = *detail::flag(642, 0);
     return v;
 }
 
 /// GR8_TEST_S2_RUNS
 inline const std::optional<std::string>& test_s2_runs()
 {
-    static const std::optional<std::string> v = detail::text(641, 0);
+    static const std::optional<std::string> v = detail::text(643, 0);
     return v;
 }
 
 /// GR8_TEST_S2_SHRINK_AT
 inline std::optional<int64_t> test_s2_shrink_at()
 {
-    static const std::optional<int64_t> v = detail::int_(642, 0);
+    static const std::optional<int64_t> v = detail::int_(644, 0);
     return v;
 }
 
 /// GR8_TEST_S2_SOLO1
 inline bool test_s2_solo1()
 {
-    static const bool v = *detail::flag(643, 0);
+    static const bool v = *detail::flag(645, 0);
     return v;
 }
 
 /// GR8_TEST_S2_XLIST
 inline const std::optional<std::vector<int64_t>>& test_s2_xlist()
 {
-    static const std::optional<std::vector<int64_t>> v = detail::ints(644, 0);
+    static const std::optional<std::vector<int64_t>> v = detail::ints(646, 0);
     return v;
 }
 
 /// GR8_TEST_TOKENIZER_DIR
 inline const std::optional<std::string>& test_tokenizer_dir()
 {
-    static const std::optional<std::string> v = detail::text(645, 0);
+    static const std::optional<std::string> v = detail::text(647, 0);
     return v;
 }
 
 /// GR8_TEST_VISION_CASES
 inline const std::optional<std::string>& test_vision_cases()
 {
-    static const std::optional<std::string> v = detail::text(646, 0);
+    static const std::optional<std::string> v = detail::text(648, 0);
     return v;
 }
 
 /// GR8_TEST_ZERO_DELAY_MS
 inline int64_t test_zero_delay_ms()
 {
-    static const int64_t v = *detail::int_(647, 0);
+    static const int64_t v = *detail::int_(649, 0);
     return v;
 }
 
 /// TMPDIR
 inline const std::string& tmpdir()
 {
-    static const std::string v = *detail::text(648, 0);
+    static const std::string v = *detail::text(650, 0);
     return v;
 }
 
 /// GR8_TR3_W2ALL
 inline bool tr3_w2all()
 {
-    static const bool v = *detail::flag(649, 0);
+    static const bool v = *detail::flag(651, 0);
     return v;
 }
 
 /// GR8_TR3_WIDE4
 inline bool tr3_wide4()
 {
-    static const bool v = *detail::flag(650, 0);
+    static const bool v = *detail::flag(652, 0);
     return v;
 }
 
 /// GR8_TTS_CODEC_FP32
 inline bool tts_codec_fp32()
 {
-    static const bool v = *detail::flag(651, 0);
+    static const bool v = *detail::flag(653, 0);
     return v;
 }
 
 /// GR8_TTS_GRAPH
 inline bool tts_graph()
 {
-    static const bool v = *detail::flag(652, 0);
+    static const bool v = *detail::flag(654, 0);
     return v;
 }
 
 /// GR8_TTS_STREAMS
 inline int64_t tts_streams()
 {
-    static const int64_t v = *detail::int_(653, 0);
+    static const int64_t v = *detail::int_(655, 0);
     return v;
 }
 
 /// GR8_TTS_VOC_STRIDES
 inline const std::vector<int64_t>& tts_voc_strides()
 {
-    static const std::vector<int64_t> v = *detail::ints(654, 0);
+    static const std::vector<int64_t> v = *detail::ints(656, 0);
     return v;
 }
 
 /// GR8_V2_SHARED
 inline const std::optional<std::string>& v2_shared()
 {
-    static const std::optional<std::string> v = detail::text(655, 0);
+    static const std::optional<std::string> v = detail::text(657, 0);
     return v;
 }
 
 /// GR8_WARM
 inline int64_t warm()
 {
-    static const int64_t v = *detail::int_(656, 0);
+    static const int64_t v = *detail::int_(658, 0);
     return v;
 }
 
 /// GR8_WEIGHT_CHECK
 inline bool weight_check()
 {
-    static const bool v = *detail::flag(657, 0);
+    static const bool v = *detail::flag(659, 0);
     return v;
 }
 
 /// GR8_WEIGHT_CHECK_FLIP
 inline const std::optional<std::string>& weight_check_flip()
 {
-    static const std::optional<std::string> v = detail::text(658, 0);
+    static const std::optional<std::string> v = detail::text(660, 0);
     return v;
 }
 
 /// GR8_WIDTHS
 inline const std::optional<std::string>& widths()
 {
-    static const std::optional<std::string> v = detail::text(659, 0);
+    static const std::optional<std::string> v = detail::text(661, 0);
     return v;
 }
 
 /// GR8_WORK_DIR
 inline const std::optional<std::string>& work_dir()
 {
-    static const std::optional<std::string> v = detail::text(660, 0);
+    static const std::optional<std::string> v = detail::text(662, 0);
     return v;
 }
 
 /// GR8_XGRAMMAR
 inline const std::optional<std::string>& xgrammar()
 {
-    static const std::optional<std::string> v = detail::text(661, 0);
+    static const std::optional<std::string> v = detail::text(663, 0);
     return v;
 }
 
 /// GR8_XGRAMMAR_LIB
 inline const std::optional<std::string>& xgrammar_lib()
 {
-    static const std::optional<std::string> v = detail::text(662, 0);
+    static const std::optional<std::string> v = detail::text(664, 0);
     return v;
 }
 
 /// GR8_XTRACE
 inline bool xtrace()
 {
-    static const bool v = *detail::flag(663, 0);
+    static const bool v = *detail::flag(665, 0);
     return v;
 }
 
 /// GR8_XTRACE_OUT
 inline const std::optional<std::string>& xtrace_out()
 {
-    static const std::optional<std::string> v = detail::text(664, 0);
+    static const std::optional<std::string> v = detail::text(666, 0);
     return v;
 }
 
 /// GR8_XTRACE_PF
 inline bool xtrace_pf()
 {
-    static const bool v = *detail::flag(665, 0);
+    static const bool v = *detail::flag(667, 0);
     return v;
 }
 
 /// GR8_XTRACE_QUIT
 inline const std::optional<std::string>& xtrace_quit()
 {
-    static const std::optional<std::string> v = detail::text(666, 0);
+    static const std::optional<std::string> v = detail::text(668, 0);
     return v;
 }
 
