@@ -6,6 +6,20 @@ for versioning, release gates, and optional machine-readable specs in [`releases
 
 ---
 
+## [1.8.1](https://github.com/kindlingai/gr8/compare/v1.8.0...v1.8.1) (2026-12-02)
+
+
+### Bug Fixes
+
+* **chart:** bound the model-loader ready wait (5s poll, 5m max) ([f23ab48](https://github.com/kindlingai/gr8/commit/f23ab483e68a59ec4903685d24b0ce517680a65e))
+
+
+### Performance
+
+* **qw38:** 1-CTA-per-row narrow decode GEMV + 2-warp shared MLP + 1-warp norm_gate ([#704](https://github.com/kindlingai/gr8/issues/704)) ([5fb71e3](https://github.com/kindlingai/gr8/commit/5fb71e359c32efedf3b92d850b93b7fcf8830ea4))
+* **qw38:** fuse decode attn_prep (Q/KV norm+RoPE + QSA K/Q) into 1 bit-exact launch ([#705](https://github.com/kindlingai/gr8/issues/705)) ([1e97909](https://github.com/kindlingai/gr8/commit/1e97909d8833b3c1ac723e8ccd0a30bf5e6b29da))
+* **qw38:** vectorize deep-context QSA score (uint2+reg-Q+qsa_y) & 1024T float4 top-512 ([#707](https://github.com/kindlingai/gr8/issues/707)) ([ccce11e](https://github.com/kindlingai/gr8/commit/ccce11ed1de7c58e2bf24b2fe61994d6a58219b2))
+
 ## [1.8.0](https://github.com/kindlingai/gr8/compare/v1.7.1...v1.8.0) (2026-11-29)
 
 
