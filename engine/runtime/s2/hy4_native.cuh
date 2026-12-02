@@ -37,6 +37,7 @@ inline void serve_hy4(Hy4Context c, const BootstrapConfig& bc, int chunk) {
     };
     std::vector<PendingVerify> pend(static_cast<size_t>(slots));
     std::vector<int> last_snap_off(size_t(slots), 0);
+    std::vector<int> incoming_mrope_delta(size_t(slots), 0);
 
     std::vector<hy4rt::RowOut> out;
     std::vector<int> targets;
@@ -58,12 +59,18 @@ inline void serve_hy4(Hy4Context c, const BootstrapConfig& bc, int chunk) {
     h.pool.max_run_pages = max_pps;
     h.pool.status = true;
 
+    h.bind_request = [&](unsigned slot, const g6rt::ServeReq& r) {
+        require(int(slot) >= 0 && int(slot) < slots, "hy4 bind_request: bad slot");
+        incoming_mrope_delta[size_t(slot)] = hy4rt::hy4_mrope_delta(r.images);
+    };
+
     h.bind = [&](const Grant& g) {
         const int q = int(g.key.slot);
         require(q >= 0 && q < slots, "hy4 bind: bad slot");
         pend[size_t(q)] = PendingVerify{};
         last_snap_off[size_t(q)] = 0;
         c.engine.reset_slot(q);
+        c.engine.set_slot_mrope_delta(q, incoming_mrope_delta[size_t(q)]);
         c.engine.set_slot_pages(q, pool.list(g.run));
         HY4_CK(cudaStreamSynchronize(c.engine.stream));
     };
@@ -83,6 +90,7 @@ inline void serve_hy4(Hy4Context c, const BootstrapConfig& bc, int chunk) {
 
     if (use_dfly) {
         h.dfl_kv = dfly_k;
+        h.dfl_multi = true;
         h.dispatch.dfl_ok = [&](int q) { return q >= 0 && q < slots; };
         h.dispatch.dfl_start = [&](int) -> int { return 0; };
         h.dispatch.dfl = [&](const s2::DflReq& r, const Sampling& samp) -> s2::DflDrafts {
@@ -96,6 +104,7 @@ inline void serve_hy4(Hy4Context c, const BootstrapConfig& bc, int chunk) {
                     c.engine.dfly_rollback_slot(q, pv.pos0, kept, pv.toks.data(), pv.saved_eng);
                 }
                 if (kept > 0) snap_off = std::min(kept - 1, c.engine.dfly_w_max - 1);
+                last_snap_off[size_t(q)] = snap_off;
                 pv.active = false;
             }
             s2::DflDrafts o{};
@@ -123,8 +132,75 @@ inline void serve_hy4(Hy4Context c, const BootstrapConfig& bc, int chunk) {
             }
             return o;
         };
+        h.dfl_batch = [&](const s2::DflReq* reqs, const Sampling* samps, size_t n, s2::DflDrafts* out_arr) {
+            std::vector<hy4rt::Engine::DflyBatchItem> items;
+            std::vector<size_t> orig_idx;
+            std::vector<int> k_per;
+            std::vector<hy4rt::RowSample> sm_vec;
+            items.reserve(n);
+            orig_idx.reserve(n);
+            k_per.reserve(n);
+            sm_vec.reserve(n);
+            bool any_want_lp = false;
+            int K_batch = 0;
+
+            for (size_t i = 0; i < n; ++i) {
+                const s2::DflReq& r = reqs[i];
+                const int q = r.sess;
+                require(q >= 0 && q < slots, "hy4 dfl_batch: bad slot");
+                int snap_off = last_snap_off[size_t(q)];
+                auto& pv = pend[size_t(q)];
+                if (pv.active) {
+                    const int kept = r.rows;
+                    if (kept > 0 && kept < pv.rows) {
+                        c.engine.dfly_rollback_slot(q, pv.pos0, kept, pv.toks.data(), pv.saved_eng);
+                    }
+                    if (kept > 0) snap_off = std::min(kept - 1, c.engine.dfly_w_max - 1);
+                    last_snap_off[size_t(q)] = snap_off;
+                    pv.active = false;
+                }
+                out_arr[i] = s2::DflDrafts{};
+                if (!r.query) continue;
+                const int anchor = r.pos0 + r.rows;
+                const int k_i = std::min(dfly_k, std::max(0, c.engine.o.cap - anchor - 1));
+                out_arr[i].tok[0] = r.tok0;
+                out_arr[i].lp[0] = 0.0f;
+                if (k_i <= 0) continue;
+                items.push_back(hy4rt::Engine::DflyBatchItem{q, r.tok0, anchor, snap_off});
+                orig_idx.push_back(i);
+                k_per.push_back(k_i);
+                sm_vec.push_back(hy4rt::RowSample{samps[i].inv_temp, samps[i].top_p, samps[i].seed, uint32_t(anchor + 1)});
+                if (samps[i].inv_temp > 0.f) any_want_lp = true;
+                K_batch = std::max(K_batch, k_i);
+            }
+
+            if (items.empty() || K_batch <= 0) return;
+
+            std::vector<std::vector<hy4rt::RowOut>> dro;
+            auto all_drafts = c.engine.dfly_propose_batch(
+                items, K_batch,
+                any_want_lp ? sm_vec.data() : nullptr,
+                any_want_lp ? &dro : nullptr);
+
+            for (size_t b = 0; b < items.size(); ++b) {
+                const size_t oi = orig_idx[b];
+                const int ki = k_per[b];
+                const bool want_lp_b = (samps[oi].inv_temp > 0.f);
+                for (int t = 0; t < ki && t + 1 < s2::DFL_B; ++t) {
+                    const int tok = all_drafts[b][size_t(t)];
+                    out_arr[oi].tok[t + 1] = tok;
+                    float lp = 0.0f;
+                    if (want_lp_b && b < dro.size() && t < int(dro[b].size())) {
+                        for (const auto& cd : dro[b][size_t(t)].top) {
+                            if (cd.id == tok) { lp = cd.logit - dro[b][size_t(t)].lse; break; }
+                        }
+                    }
+                    out_arr[oi].lp[t + 1] = lp;
+                }
+            }
+        };
         if (c.rank == 0) {
-            std::fprintf(stderr, "# hy4 s2: built-in 0.85B DFly2 enabled (K=%d, kv=%s, mx8=%d)\n",
+            std::fprintf(stderr, "# hy4 s2: built-in 0.85B DFly2 enabled (K=%d, multi=1, kv=%s, mx8=%d)\n",
                          dfly_k, hy4rt::kv_fmt_name(c.engine.o.kv_fmt), c.engine.o.mx8_dense ? 1 : 0);
         }
     }
@@ -133,6 +209,11 @@ inline void serve_hy4(Hy4Context c, const BootstrapConfig& bc, int chunk) {
         const s2::Step& sp = l.step;
         const int M = sp.M();
         require(M >= 1 && M <= max_rows && l.samples.size() >= size_t(M), "hy4 launch: bad M");
+        // S2 Batch::round_dfl always runs a Step::DRAFT pass (rows [base..base+dn-1] with +1 shifted tokens
+        // for MTP's first-form layer), even when sc.mtp == 0. Hy4 has no MTP layer: forwarding DRAFT/CHAIN
+        // through the target model overwrites target KV/idx_raw/eng_ctx/dfly_target_hidden with shifted
+        // tokens and suppresses partial-accept rollback.
+        if (sp.kind != s2::Step::MAIN) return std::vector<int>(size_t(M), 0);
         std::vector<hy4::StepSeg> segs;
         std::vector<int> toks(size_t(M), 0);
         std::vector<hy4rt::RowSample> sm(static_cast<size_t>(M));
@@ -186,13 +267,22 @@ inline void serve_hy4(Hy4Context c, const BootstrapConfig& bc, int chunk) {
         const int q = int(s.key.slot);
         require(size_t(first) + rows <= p.prompt.size() && q >= 0 && q < slots, "hy4 prefill: out of range");
         pend[size_t(q)] = PendingVerify{};
+        if (!p.images.empty()) c.engine.set_slot_mrope_delta(q, hy4rt::hy4_mrope_delta(p.images));
         uint32_t at = first;
         const uint32_t limit = first + rows;
+        std::vector<int3> mrope_thw;
         while (at < limit) {
             const uint32_t step_lim = std::min<uint32_t>(limit, at + uint32_t(max_rows));
             const int n = int(step_lim - at);
             std::vector<hy4::StepSeg> segs = {{q, 0, int(at), n}};
-            c.engine.forward(segs, &p.prompt[at], nullptr, out, true);
+            if (!p.images.empty()) {
+                const int vis_n = c.engine.vision.stage(p.images, int(at), n, c.engine.stream, c.rank, s.req.id);
+                mrope_thw.resize(size_t(n));
+                hy4rt::hy4_build_mrope(p.images, int(at), n, mrope_thw.data());
+                c.engine.forward(segs, &p.prompt[at], nullptr, out, true, nullptr, false, vis_n, mrope_thw.data());
+            } else {
+                c.engine.forward(segs, &p.prompt[at], nullptr, out, true);
+            }
             at = step_lim;
         }
         lp_rows = 0;

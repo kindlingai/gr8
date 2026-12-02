@@ -1,12 +1,15 @@
-//! The front end speaks four model dialects. `glm` is GLM 5.3: a jinja chat template, `<tool_call>` calls, a thinking
+//! The front end speaks six model dialects. `glm` is GLM 5.3: a jinja chat template, `<tool_call>` calls, a thinking
 //! switch that needs `--allow-thinking-off`. `ds41` is DeepSeek-V4.1 Flash: the prompt comes from `dschat.rs` (a
 //! port of the release's `encoding.py`), calls are DSML blocks (`dsparser.rs`), thinking is a plain on/off switch and
 //! `reasoning_effort` is a number from 1 to 100.
 //! `hf` is generic HuggingFace (Qwen, Llama, Mistral, Hermes and compatible models): `chat_template.jinja` or
 //! `tokenizer_config.json`'s `chat_template`, optional `<think>...</think>` reasoning, and JSON `<tool_call>` calls
-//! (`hfparser.rs`).
+//! (`hfparser.rs`). `qwen` is Qwen3.8-Flash-Next: HF template with XML `<tool_call><function=...>` calls.
 //! `inkling` is Inkling-2: the model's own jinja template, channel-tagged reply blocks (`inkparser.rs`), and a
 //! `reasoning_effort` that is a level name or a number from 0.0 to 0.99.
+//! `hy4` is Tencent Hy4-flash: `chat_template.jinja` with `reasoning_effort` (`no_think` / `high` / `max`),
+//! `<think:opensource>...</think:opensource>` reasoning, and GLM-style calls wrapped in
+//! `<tool_calls:opensource><tool_call:opensource>...<arg_key:opensource>...</tool_call:opensource></tool_calls:opensource>`.
 //!
 //! This file holds what the dialects share at the seam: which dialect a model directory is, the parser enum the
 //! handlers call, dialect-specific thinking and effort controls, and the text a forced `tool_choice` puts in the reply.
@@ -32,6 +35,7 @@ pub enum Dialect {
     Hf,
     Inkling,
     Qwen,
+    Hy4,
 }
 
 impl Dialect {
@@ -42,10 +46,11 @@ impl Dialect {
             Dialect::Hf => "hf",
             Dialect::Inkling => "inkling",
             Dialect::Qwen => "qwen",
+            Dialect::Hy4 => "hy4",
         }
     }
 
-    /// `--dialect`: `glm`, `ds41`, `hf`, `inkling`, `qwen`, or `auto` (None: look at the model directory).
+    /// `--dialect`: `glm`, `ds41`, `hf`, `inkling`, `qwen`, `hy4`, or `auto` (None: look at the model directory).
     pub fn parse_flag(s: &str) -> Result<Option<Dialect>, String> {
         match s {
             "glm" => Ok(Some(Dialect::Glm)),
@@ -53,8 +58,9 @@ impl Dialect {
             "hf" => Ok(Some(Dialect::Hf)),
             "inkling" => Ok(Some(Dialect::Inkling)),
             "qwen" => Ok(Some(Dialect::Qwen)),
+            "hy4" => Ok(Some(Dialect::Hy4)),
             "auto" => Ok(None),
-            other => Err(format!("--dialect {other}: want glm, ds41, hf, inkling, qwen or auto")),
+            other => Err(format!("--dialect {other}: want glm, ds41, hf, inkling, qwen, hy4 or auto")),
         }
     }
 
@@ -62,6 +68,7 @@ impl Dialect {
     /// - `DeepseekV4` in `architectures[0]` or the `｜DSML｜` token -> `Ds41`;
     /// - an `architectures[0]` that starts with `Inkling` (any case) or `"model_type": "inkling2"` -> `Inkling`;
     /// - `Qwen4Exp` in `architectures[0]` or `"model_type": "qwen4_exp"` -> `Qwen`;
+    /// - `HYV4` (any case) in `architectures[0]` or `"model_type"` starting with `"hy_v4"` -> `Hy4`;
     /// - missing `config.json`, missing/empty `architectures[0]`, or a `Glm` / `ChatGLM` prefix -> `Glm`;
     /// - any other non-empty `architectures[0]` (e.g. `Qwen3ForCausalLM`, `LlamaForCausalLM`) -> `Hf`.
     pub fn detect(dir: &Path, tokenizer_has_dsml: bool) -> Dialect {
@@ -80,6 +87,11 @@ impl Dialect {
             || arch.as_deref().is_some_and(|a| a.starts_with("Qwen4Exp"))
         {
             return Dialect::Qwen;
+        }
+        if model_type.is_some_and(|m| m.starts_with("hy_v4"))
+            || arch.as_deref().is_some_and(|a| a.to_ascii_lowercase().starts_with("hyv4"))
+        {
+            return Dialect::Hy4;
         }
         match arch.as_deref() {
             Some(a) if !a.is_empty() && !is_glm_arch(a) => Dialect::Hf,
@@ -127,6 +139,7 @@ impl AnyParser {
             Dialect::Hf => AnyParser::Hf(HfParser::new(tools, tool_choice, include_reasoning)),
             Dialect::Inkling => AnyParser::Ink(InkParser::new(tools, tool_choice, include_reasoning)),
             Dialect::Qwen => AnyParser::Hf(HfParser::new(tools, tool_choice, include_reasoning).with_xml_tools()),
+            Dialect::Hy4 => AnyParser::Glm(GlmParser::new(tools, tool_choice, include_reasoning).with_hy4_tags()),
         }
     }
 
@@ -547,6 +560,80 @@ pub fn qwen_served_names(dir: &Path) -> Vec<String> {
     names
 }
 
+// ---- Hy4-flash thinking, effort and forced calls ---------------------------------------------------------------------
+
+const HY4_EFFORT_ERROR: &str = "reasoning_effort must be none, no_think, minimal, low, medium, high, xhigh or max";
+
+/// Hy4-flash thinking controls (`--dialect hy4`), with native thinking-off via `reasoning_effort: "no_think"`:
+/// * `chat_template_kwargs.enable_thinking` and `thinking` are aliases (`enable_thinking` wins when both are set);
+/// * `reasoning_effort` at top level, else in `chat_template_kwargs`: `none` or `no_think` turns thinking off unless
+///   the switch says on; other valid levels map to the nearest level named in the template (`high` or `max`);
+/// * `thinking_budget` follows `thinking::parse_budget`.
+pub fn resolve_hy4(
+    body: &Map<String, Value>,
+    levels: &[&'static str],
+    defaults: thinking::Defaults,
+) -> Result<Thinking, ApiError> {
+    let kw = body.get("chat_template_kwargs").and_then(Value::as_object);
+    let e = non_null(kw, "enable_thinking").map(|v| pyjson::truthy(Some(v)));
+    let t = non_null(kw, "thinking").map(|v| pyjson::truthy(Some(v)));
+    let switch = e.or(t);
+    let explicit = match non_null(Some(body), "reasoning_effort").or_else(|| non_null(kw, "reasoning_effort")) {
+        None => None,
+        Some(v) => match v.as_str() {
+            Some("no_think") => Some("none"),
+            Some(s) => match thinking::EFFORTS.iter().find(|x| **x == s) {
+                Some(x) => Some(*x),
+                None => return Err(ApiError::bad(HY4_EFFORT_ERROR, Some("reasoning_effort"))),
+            },
+            None => return Err(ApiError::bad(HY4_EFFORT_ERROR, Some("reasoning_effort"))),
+        },
+    };
+    let (budget, budget_explicit) = match thinking::parse_budget(body.get("thinking_budget"))? {
+        None | Some(0) => (defaults.budget, false),
+        Some(n) if n < 0 => (Limit::Tokens(0), false),
+        Some(n) => (Limit::Tokens(n as u64), true),
+    };
+    let off = match switch {
+        Some(s) => !s,
+        None if explicit.is_some() => explicit == Some("none"),
+        None => defaults.effort == Some("none"),
+    };
+    if off {
+        return Ok(Thinking {
+            effort: Some("no_think"),
+            budget: Limit::Tokens(0),
+            budget_explicit: false,
+            off: true,
+        });
+    }
+    let explicit = explicit.filter(|x| *x != "none");
+    let default_effort = defaults.effort.filter(|x| *x != "none");
+    let effort = explicit.or(default_effort).map(|x| thinking::nearest(x, levels));
+    Ok(Thinking { effort, budget, budget_explicit, off: false })
+}
+
+/// What a forced `tool_choice` puts at the start of the reply on `--dialect hy4`: a `<tool_calls:opensource>` wrapper
+/// opening `<tool_call:opensource>` (with the function name when named).
+pub fn hy4_forced_text(name: Option<&str>) -> String {
+    match name {
+        Some(n) => format!("<tool_calls:opensource><tool_call:opensource>{n}"),
+        None => "<tool_calls:opensource><tool_call:opensource>".to_string(),
+    }
+}
+
+/// Default `--served-model-name` for `--dialect hy4`: `hy4-flash`, `hy4`, and the basename of `--model-dir` when it
+/// has one that is not already in the list.
+pub fn hy4_served_names(dir: &Path) -> Vec<String> {
+    let mut names = vec!["hy4-flash".to_string(), "hy4".to_string()];
+    if let Some(base) = dir.file_name().and_then(|n| n.to_str()).filter(|n| !n.is_empty()) {
+        if !names.iter().any(|n| n == base) {
+            names.push(base.to_string());
+        }
+    }
+    names
+}
+
 // ---- Inkling thinking, effort and forced calls -----------------------------------------------------------------------
 
 const INK_EFFORT_ERROR: &str =
@@ -909,11 +996,15 @@ mod tests {
         assert_eq!(Dialect::parse_flag("glm"), Ok(Some(Dialect::Glm)));
         assert_eq!(Dialect::parse_flag("hf"), Ok(Some(Dialect::Hf)));
         assert_eq!(Dialect::parse_flag("qwen"), Ok(Some(Dialect::Qwen)));
+        assert_eq!(Dialect::parse_flag("hy4"), Ok(Some(Dialect::Hy4)));
         assert_eq!(Dialect::parse_flag("auto"), Ok(None));
         assert!(Dialect::parse_flag("bogus").is_err());
         assert_eq!(Dialect::parse_flag("inkling"), Ok(Some(Dialect::Inkling)));
-        assert_eq!(Dialect::parse_flag("bogus").unwrap_err(), "--dialect bogus: want glm, ds41, hf, inkling, qwen or auto");
-        assert_eq!((Dialect::Glm.name(), Dialect::Ds41.name(), Dialect::Hf.name(), Dialect::Qwen.name()), ("glm", "ds41", "hf", "qwen"));
+        assert_eq!(Dialect::parse_flag("bogus").unwrap_err(), "--dialect bogus: want glm, ds41, hf, inkling, qwen, hy4 or auto");
+        assert_eq!(
+            (Dialect::Glm.name(), Dialect::Ds41.name(), Dialect::Hf.name(), Dialect::Qwen.name(), Dialect::Hy4.name()),
+            ("glm", "ds41", "hf", "qwen", "hy4")
+        );
         assert_eq!(Dialect::Inkling.name(), "inkling");
     }
 
@@ -965,6 +1056,15 @@ mod tests {
         check(json!({"architectures": [], "model_type": "inkling2"}), false, Dialect::Inkling);
         // the DSML token still wins
         check(json!({"model_type": "inkling2"}), true, Dialect::Ds41);
+
+        // Hy4-flash: by architecture (CausalLM or ConditionalGeneration, any case) or model_type
+        check(json!({"architectures": ["HYV4FlashForCausalLM"], "model_type": "hy_v4_flash"}), false, Dialect::Hy4);
+        check(json!({"architectures": ["HYV4FlashForConditionalGeneration"]}), false, Dialect::Hy4);
+        check(json!({"architectures": ["hyv4flashforcausallm"]}), false, Dialect::Hy4);
+        check(json!({"model_type": "hy_v4_flash"}), false, Dialect::Hy4);
+        check(json!({"architectures": [], "model_type": "hy_v4_flash"}), false, Dialect::Hy4);
+        // the DSML token still wins
+        check(json!({"model_type": "hy_v4_flash"}), true, Dialect::Ds41);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1204,6 +1304,64 @@ mod tests {
             ink_forced_text(None, &ToolChoice::Named("a\"b".into())).as_deref(),
             Some("<|message_model|>a\"b<|content_invoke_tool_json|>{\"name\":\"a\\\"b\",\"args\":")
         );
+    }
+
+    #[test]
+    fn resolve_hy4_maps_efforts_and_no_think_natively() {
+        let levels = ["max", "high"];
+        let d = thinking::Defaults { effort: None, budget: Limit::Tokens(256), allow_off: true };
+        let r = |v: Value| resolve_hy4(&body(v), &levels, d);
+
+        // Default leaves template's 'high' untouched
+        let th = r(json!({})).unwrap();
+        assert_eq!((th.off, th.effort, th.budget), (false, None, Limit::Tokens(256)));
+
+        // Native thinking off -> reasoning_effort = "no_think"
+        for v in [
+            json!({"reasoning_effort": "none"}),
+            json!({"reasoning_effort": "no_think"}),
+            json!({"chat_template_kwargs": {"reasoning_effort": "none"}}),
+            json!({"chat_template_kwargs": {"reasoning_effort": "no_think"}}),
+            json!({"chat_template_kwargs": {"enable_thinking": false}}),
+            json!({"chat_template_kwargs": {"thinking": false}}),
+            json!({"reasoning_effort": "max", "chat_template_kwargs": {"enable_thinking": false}}),
+        ] {
+            let th = r(v.clone()).unwrap();
+            assert_eq!((th.off, th.effort, th.budget), (true, Some("no_think"), Limit::Tokens(0)), "{v}");
+        }
+
+        // Switch true overrides effort none/no_think
+        let th = r(json!({"reasoning_effort": "none", "chat_template_kwargs": {"enable_thinking": true}})).unwrap();
+        assert_eq!((th.off, th.effort), (false, None));
+
+        // OpenAI efforts map to the template's ["max", "high"]
+        for (req, want) in [
+            ("minimal", "high"),
+            ("low", "high"),
+            ("medium", "high"),
+            ("high", "high"),
+            ("xhigh", "max"),
+            ("max", "max"),
+        ] {
+            let th = r(json!({"reasoning_effort": req})).unwrap();
+            assert_eq!((th.off, th.effort), (false, Some(want)), "{req}");
+        }
+
+        // Server default none turns thinking off unless overridden
+        let d_off = thinking::Defaults { effort: Some("none"), budget: Limit::Tokens(0), allow_off: true };
+        assert_eq!(resolve_hy4(&body(json!({})), &levels, d_off).unwrap().effort, Some("no_think"));
+        let th = resolve_hy4(&body(json!({"reasoning_effort": "high"})), &levels, d_off).unwrap();
+        assert_eq!((th.off, th.effort), (false, Some("high")));
+
+        // Bad effort or budget -> 400
+        assert_eq!(r(json!({"reasoning_effort": "bogus"})).unwrap_err().status, 400);
+        assert_eq!(r(json!({"thinking_budget": "bad"})).unwrap_err().status, 400);
+
+        // Forced text + served names
+        assert_eq!(hy4_forced_text(None), "<tool_calls:opensource><tool_call:opensource>");
+        assert_eq!(hy4_forced_text(Some("get_weather")), "<tool_calls:opensource><tool_call:opensource>get_weather");
+        assert_eq!(hy4_served_names(Path::new("/models/Hy4-flash")), ["hy4-flash", "hy4", "Hy4-flash"]);
+        assert_eq!(hy4_served_names(Path::new("/models/hy4/")), ["hy4-flash", "hy4"]);
     }
 
     #[test]

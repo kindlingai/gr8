@@ -1,6 +1,7 @@
 // g6m4_hy4: one rank of Tencent Hy4-flash on the real RDMA fabric (TP = 1 or TP = 2).
 // Supports standalone smoke/bench runs (with optional built-in DFly2) and S2 multi-session serving (--serve DIR).
 #include "hy4_step.cuh"
+#include "vision_id.h"
 #include "../comms/fabric.h"
 #include "../kernels/ink2_fabric.cuh"
 #include "../knobs-rs/gr8_knobs.h"
@@ -23,24 +24,37 @@ std::vector<std::string> split_csv(const std::string& s) {
     return v;
 }
 
+// Device-driven RDMA AllReduce kernels: compute par = (*d_step) & 1 on device so TP=2 runs inside CUDA Graphs!
+__global__ void k_hy4_ar_send_dev(
+    g6::FabricDev f, const unsigned long long* __restrict__ d_step, int c,
+    const uint4* __restrict__ src, size_t n16) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n16) return;
+    const int par = static_cast<int>((*d_step) & 1ULL);
+    uint4* dst = reinterpret_cast<uint4*>(f.send + g6::fab_send_off(f, par, c));
+    dst[i] = src[i];
+}
+
 struct Hy4ArWait {
     g6::FabricDev f;
     size_t bytes;
     const unsigned long long* d_step;
     unsigned code;
-    int par, c;
+    int c;
 };
 
 __global__ void k_hy4_ar_ring_wait(Hy4ArWait a) {
     const int p = threadIdx.x;
-    const unsigned long long seq = g6::coll_seq(*a.d_step, a.c, a.f.ncoll);
+    const unsigned long long step = *a.d_step;
+    const int par = static_cast<int>(step & 1ULL);
+    const unsigned long long seq = g6::coll_seq(step, a.c, a.f.ncoll);
     if (p == 0) {
         __threadfence_system();
         ink2::ar_st_release_sys(a.f.doorbell + a.c, seq);
     }
     if (p < a.f.nr && p != a.f.rank) {
         const unsigned long long* tail = reinterpret_cast<const unsigned long long*>(
-            a.f.recv + g6::fab_recv_off(a.f, a.par, a.c, p) + a.bytes);
+            a.f.recv + g6::fab_recv_off(a.f, par, a.c, p) + a.bytes);
         const long long t0 = clock64();
         unsigned it = 0;
         while (ink2::ar_ld_acquire_sys(tail) != seq) {
@@ -50,6 +64,186 @@ __global__ void k_hy4_ar_ring_wait(Hy4ArWait a) {
             }
         }
     }
+}
+
+// Fused TP=2 RDMA recv + exact-order partial sum + Sandwich RMSNorm + 4-stream HC residual inject (graph-safe!).
+// Eliminates 84 k_ink2_ar_copy<true> launches + 84 global-memory round-trips per step!
+__global__ void __launch_bounds__(256) k_hy4_ar_recv_sum_norm_inject_tp2(
+    g6::FabricDev f, const unsigned long long* __restrict__ d_step, int c,
+    const __nv_bfloat16* __restrict__ local_part,
+    const __nv_bfloat16* __restrict__ post_norm_w,
+    const float* __restrict__ post,
+    __nv_bfloat16* __restrict__ hyper,
+    int M) {
+    const int m = blockIdx.x;
+    if (m >= M) return;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int par = static_cast<int>((*d_step) & 1ULL);
+    const int peer = 1 - f.rank;
+    const uint2* loc4 = reinterpret_cast<const uint2*>(local_part + static_cast<size_t>(m) * geom::HID);
+    const uint2* rem4 = reinterpret_cast<const uint2*>(
+        f.recv + g6::fab_recv_off(f, par, c, peer) + static_cast<size_t>(m) * geom::HID * 2);
+
+    float y[3][4];
+    float ss = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 3; ++k) {
+        const int i = tid + k * 256;
+        const uint2 lv = loc4[i];
+        const uint2 rv = rem4[i];
+        const float2 l01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&lv.x));
+        const float2 l23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&lv.y));
+        const float2 r01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&rv.x));
+        const float2 r23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&rv.y));
+        const float s4[4] = {l01.x + r01.x, l01.y + r01.y, l23.x + r23.x, l23.y + r23.y};
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float ybf = __bfloat162float(__float2bfloat16(s4[j]));
+            y[k][j] = ybf;
+            ss = fmaf(ybf, ybf, ss);
+        }
+    }
+    __shared__ float sm[8];
+    ss = hy4::warp_sum(ss);
+    if (lane == 0) sm[warp] = ss;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (int w = 0; w < 8; ++w) tot += sm[w];
+        sm[0] = rsqrtf(tot / static_cast<float>(geom::HID) + geom::RMS_EPS);
+    }
+    __syncthreads();
+    const float inv = sm[0];
+    const float p0 = post[static_cast<size_t>(m) * 4 + 0];
+    const float p1 = post[static_cast<size_t>(m) * 4 + 1];
+    const float p2 = post[static_cast<size_t>(m) * 4 + 2];
+    const float p3 = post[static_cast<size_t>(m) * 4 + 3];
+    const uint2* wn4 = reinterpret_cast<const uint2*>(post_norm_w);
+    uint2* hm0 = reinterpret_cast<uint2*>(hyper + static_cast<size_t>(m) * geom::HC_D + 0 * geom::HID);
+    uint2* hm1 = reinterpret_cast<uint2*>(hyper + static_cast<size_t>(m) * geom::HC_D + 1 * geom::HID);
+    uint2* hm2 = reinterpret_cast<uint2*>(hyper + static_cast<size_t>(m) * geom::HC_D + 2 * geom::HID);
+    uint2* hm3 = reinterpret_cast<uint2*>(hyper + static_cast<size_t>(m) * geom::HC_D + 3 * geom::HID);
+    #pragma unroll
+    for (int k = 0; k < 3; ++k) {
+        const int i = tid + k * 256;
+        const uint2 wr = __ldg(wn4 + i);
+        const float2 w01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wr.x));
+        const float2 w23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wr.y));
+        const float wf[4] = {w01.x, w01.y, w23.x, w23.y};
+        float ny[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float xn = __bfloat162float(__float2bfloat16(y[k][j] * inv));
+            ny[j] = __bfloat162float(__float2bfloat16(wf[j] * xn));
+        }
+        hm0[i] = hy4::hy4_hc_inject_u2(hm0[i], p0, ny);
+        hm1[i] = hy4::hy4_hc_inject_u2(hm1[i], p1, ny);
+        hm2[i] = hy4::hy4_hc_inject_u2(hm2[i], p2, ny);
+        hm3[i] = hy4::hy4_hc_inject_u2(hm3[i], p3, ny);
+    }
+}
+
+// Fused TP=2 RDMA recv + sum + optional RMSNorm + residual add for DFly2 single-stream layers (graph-safe!).
+__global__ void __launch_bounds__(256) k_hy4_ar_recv_sum_norm_add1_tp2(
+    g6::FabricDev f, const unsigned long long* __restrict__ d_step, int c,
+    const __nv_bfloat16* __restrict__ local_part,
+    const __nv_bfloat16* __restrict__ post_norm_w,
+    __nv_bfloat16* __restrict__ h,
+    int M) {
+    const int m = blockIdx.x;
+    if (m >= M) return;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int par = static_cast<int>((*d_step) & 1ULL);
+    const int peer = 1 - f.rank;
+    const uint2* loc4 = reinterpret_cast<const uint2*>(local_part + static_cast<size_t>(m) * geom::HID);
+    const uint2* rem4 = reinterpret_cast<const uint2*>(
+        f.recv + g6::fab_recv_off(f, par, c, peer) + static_cast<size_t>(m) * geom::HID * 2);
+
+    float y[3][4];
+    float ss = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 3; ++k) {
+        const int i = tid + k * 256;
+        const uint2 lv = loc4[i], rv = rem4[i];
+        const float2 l01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&lv.x));
+        const float2 l23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&lv.y));
+        const float2 r01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&rv.x));
+        const float2 r23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&rv.y));
+        const float s4[4] = {l01.x + r01.x, l01.y + r01.y, l23.x + r23.x, l23.y + r23.y};
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float v = __bfloat162float(__float2bfloat16(s4[j]));
+            y[k][j] = v;
+            ss = fmaf(v, v, ss);
+        }
+    }
+    uint2* hm4 = reinterpret_cast<uint2*>(h + static_cast<size_t>(m) * geom::HID);
+    if (post_norm_w != nullptr) {
+        __shared__ float sm[8];
+        ss = hy4::warp_sum(ss);
+        if (lane == 0) sm[warp] = ss;
+        __syncthreads();
+        if (tid == 0) {
+            float tot = 0.0f;
+            for (int w = 0; w < 8; ++w) tot += sm[w];
+            sm[0] = rsqrtf(tot / static_cast<float>(geom::HID) + geom::RMS_EPS);
+        }
+        __syncthreads();
+        const float inv = sm[0];
+        const uint2* wn4 = reinterpret_cast<const uint2*>(post_norm_w);
+        #pragma unroll
+        for (int k = 0; k < 3; ++k) {
+            const int i = tid + k * 256;
+            const uint2 wr = __ldg(wn4 + i);
+            const float2 w01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wr.x));
+            const float2 w23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wr.y));
+            const float wf[4] = {w01.x, w01.y, w23.x, w23.y};
+            float ny[4];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float xn = __bfloat162float(__float2bfloat16(y[k][j] * inv));
+                ny[j] = __bfloat162float(__float2bfloat16(wf[j] * xn));
+            }
+            hm4[i] = hy4::hy4_hc_inject_u2(hm4[i], 1.0f, ny);
+        }
+    } else {
+        #pragma unroll
+        for (int k = 0; k < 3; ++k) {
+            const int i = tid + k * 256;
+            hm4[i] = hy4::hy4_hc_inject_u2(hm4[i], 1.0f, y[k]);
+        }
+    }
+}
+
+// Zero-sync TP=2 GPU-side 16B argmax merge for DFly2 greedy drafting (deterministic tie-break: smaller id wins!).
+__global__ void k_hy4_dfly_argmax_merge_tp2(
+    g6::FabricDev f, const unsigned long long* __restrict__ d_step, int c,
+    const hy4::dfly::DflyArgPair* __restrict__ local_pair,
+    int* __restrict__ dst_id) {
+    const int par = static_cast<int>((*d_step) & 1ULL);
+    const int peer = 1 - f.rank;
+    const hy4::dfly::DflyArgPair loc = *local_pair;
+    const hy4::dfly::DflyArgPair rem = *reinterpret_cast<const hy4::dfly::DflyArgPair*>(
+        f.recv + g6::fab_recv_off(f, par, c, peer));
+    const bool rem_wins = (rem.val > loc.val) || (rem.val == loc.val && rem.id < loc.id);
+    dst_id[0] = rem_wins ? rem.id : loc.id;
+}
+
+__global__ void k_hy4_dfly_argmax_merge_tp2_batch(
+    g6::FabricDev f, const unsigned long long* __restrict__ d_step, int c,
+    const hy4::dfly::DflyArgPair* __restrict__ local_pairs,
+    int* __restrict__ dst_ids, int dst_stride, int B) {
+    const int b = blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= B) return;
+    const int par = static_cast<int>((*d_step) & 1ULL);
+    const int peer = 1 - f.rank;
+    const hy4::dfly::DflyArgPair loc = local_pairs[b];
+    const hy4::dfly::DflyArgPair rem = reinterpret_cast<const hy4::dfly::DflyArgPair*>(
+        f.recv + g6::fab_recv_off(f, par, c, peer))[b];
+    const bool rem_wins = (rem.val > loc.val) || (rem.val == loc.val && rem.id < loc.id);
+    dst_ids[b * dst_stride] = rem_wins ? rem.id : loc.id;
 }
 
 struct Hy4Wire {
@@ -79,7 +273,15 @@ struct Hy4Wire {
         const size_t max_head_b = ((size_t(max_M) * rb + 15) / 16) * 16;
         cfg.slot_bytes = ((std::max(max_part_b, max_head_b) + 7) / 8) * 8;
         cfg.stripe_min = peers2.empty() ? 0 : 65536;
-        cfg.compact = false;
+        // Compact recv (no self-rank slot) + 4-slot collective pool cuts TP=2 pinned RDMA
+        // buffers at --prefill 2048 from 5.84 GiB to 0.19 GiB with zero latency penalty.
+        cfg.compact = true;
+        if (ncoll >= 4) {
+            cfg.run1 = ncoll;
+            cfg.run2 = ncoll;
+            cfg.slot_bytes1 = cfg.slot_bytes;
+            cfg.pool = 4;
+        }
         fab.init(cfg);
         f = fab.dev();
         fab.start_proxy();
@@ -96,34 +298,66 @@ struct Hy4Wire {
         HY4_CK(cudaMemcpyAsync(d_step, &step, sizeof(step), cudaMemcpyHostToDevice, st));
     }
 
-    void begin_dfly(int W, int K, cudaStream_t st) {
+    void begin_dfly(int W, int K, bool dev_argmax, cudaStream_t st) {
+        begin_dfly_batch(W, K, 1, dev_argmax, st);
+    }
+
+    void begin_dfly_batch(int M_dfly, int K, int B, bool dev_argmax, cudaStream_t st) {
         if (nr <= 1) return;
-        const uint32_t wire_part = static_cast<uint32_t>(((size_t(W) * geom::HID * 2 + 15) / 16) * 16);
-        const uint32_t wire_head = static_cast<uint32_t>(((head_rb + 7) / 8) * 8);
+        const uint32_t wire_part = static_cast<uint32_t>(((size_t(M_dfly) * geom::HID * 2 + 15) / 16) * 16);
+        const uint32_t wire_head = dev_argmax
+            ? static_cast<uint32_t>(size_t(B) * sizeof(hy4::dfly::DflyArgPair))
+            : static_cast<uint32_t>(((size_t(B) * head_rb + 7) / 8) * 8);
         std::vector<uint32_t> sizes(static_cast<size_t>(2 * hy4::dfly::NUM_LAYERS + K), wire_part);
         for (int k = 0; k < K; ++k) sizes[static_cast<size_t>(2 * hy4::dfly::NUM_LAYERS + k)] = wire_head;
         fab.enqueue_step(step, sizes);
         HY4_CK(cudaMemcpyAsync(d_step, &step, sizeof(step), cudaMemcpyHostToDevice, st));
     }
 
-    void exchange_parts(int c, int M, __nv_bfloat16* parts, cudaStream_t st) const {
+    void send_and_wait_dev(int c, int M, const __nv_bfloat16* local_part, cudaStream_t st) const {
         if (nr <= 1) return;
         const size_t bytes = ((size_t(M) * geom::HID * 2 + 15) / 16) * 16;
         const size_t n16 = bytes / 16;
         const unsigned grid = static_cast<unsigned>((n16 + 255) / 256);
-        const int par = static_cast<int>(step & 1);
-        ink2::k_ink2_ar_copy<<<grid, 256, 0, st>>>(
-            reinterpret_cast<const uint4*>(parts + static_cast<size_t>(rank) * M * geom::HID),
-            reinterpret_cast<uint4*>(f.send + g6::fab_send_off(f, par, c)), n16);
-        Hy4ArWait a{f, bytes, d_step, ink2::INK2_ERR_AR | (static_cast<unsigned>(c) << 8), par, c};
+        k_hy4_ar_send_dev<<<grid, 256, 0, st>>>(f, d_step, c, reinterpret_cast<const uint4*>(local_part), n16);
+        Hy4ArWait a{f, bytes, d_step, ink2::INK2_ERR_AR | (static_cast<unsigned>(c) << 8), c};
         k_hy4_ar_ring_wait<<<1, 32, 0, st>>>(a);
-        for (int p = 0; p < nr; ++p) {
-            if (p != rank) {
-                ink2::k_ink2_ar_copy<true><<<grid, 256, 0, st>>>(
-                    reinterpret_cast<const uint4*>(f.recv + g6::fab_recv_off(f, par, c, p)),
-                    reinterpret_cast<uint4*>(parts + static_cast<size_t>(p) * M * geom::HID), n16);
-            }
-        }
+    }
+
+    void ar_norm_inject_tp2(int c, int M, const __nv_bfloat16* parts, const __nv_bfloat16* post_ln,
+                            const float* hc_post, __nv_bfloat16* hyper, cudaStream_t st) const {
+        const __nv_bfloat16* loc = parts + static_cast<size_t>(rank) * M * geom::HID;
+        send_and_wait_dev(c, M, loc, st);
+        k_hy4_ar_recv_sum_norm_inject_tp2<<<M, 256, 0, st>>>(f, d_step, c, loc, post_ln, hc_post, hyper, M);
+    }
+
+    void ar_norm_add1_tp2(int c, int M, const __nv_bfloat16* parts, const __nv_bfloat16* post_ln,
+                          __nv_bfloat16* h, cudaStream_t st) const {
+        const __nv_bfloat16* loc = parts + static_cast<size_t>(rank) * M * geom::HID;
+        send_and_wait_dev(c, M, loc, st);
+        k_hy4_ar_recv_sum_norm_add1_tp2<<<M, 256, 0, st>>>(f, d_step, c, loc, post_ln, h, M);
+    }
+
+    void dfly_argmax_tp2(int c, const hy4::dfly::DflyArgPair* local_pair, int* dst_id, cudaStream_t st) const {
+        if (nr <= 1) return;
+        k_hy4_ar_send_dev<<<1, 32, 0, st>>>(f, d_step, c, reinterpret_cast<const uint4*>(local_pair), 1);
+        Hy4ArWait a{f, 16, d_step, ink2::INK2_ERR_AR | (static_cast<unsigned>(c) << 8), c};
+        k_hy4_ar_ring_wait<<<1, 32, 0, st>>>(a);
+        k_hy4_dfly_argmax_merge_tp2<<<1, 1, 0, st>>>(f, d_step, c, local_pair, dst_id);
+    }
+
+    void dfly_argmax_tp2_batch(int c, int B, const hy4::dfly::DflyArgPair* local_pairs,
+                               int* dst_ids, int dst_stride, cudaStream_t st) const {
+        if (nr <= 1) return;
+        const size_t bytes = static_cast<size_t>(B) * sizeof(hy4::dfly::DflyArgPair);
+        const unsigned grid_send = static_cast<unsigned>((B + 255) / 256);
+        k_hy4_ar_send_dev<<<grid_send, 256, 0, st>>>(
+            f, d_step, c, reinterpret_cast<const uint4*>(local_pairs), static_cast<size_t>(B));
+        Hy4ArWait a{f, bytes, d_step, ink2::INK2_ERR_AR | (static_cast<unsigned>(c) << 8), c};
+        k_hy4_ar_ring_wait<<<1, 32, 0, st>>>(a);
+        const unsigned grid_m = static_cast<unsigned>((B + 31) / 32);
+        k_hy4_dfly_argmax_merge_tp2_batch<<<grid_m, 32, 0, st>>>(
+            f, d_step, c, local_pairs, dst_ids, dst_stride, B);
     }
 
     void gather_head(int c, int M, uint8_t* host_parts, size_t rb) const {
@@ -167,7 +401,7 @@ int main(int argc, char** argv) {
     int bench_ctx = 0, bench_kv_pos = 0, dfly_tokens = 5;
     size_t engram_cache_mb = 0;
     bool engram_cache_set = false;
-    int cap = 1048576, pool_rows = 0, chunk = 8, prefill = 1024, gen = 16, nc = 256;
+    int cap = 1048576, pool_rows = 0, chunk = 8, prefill = 2048, gen = 16, nc = 256;
     float temp = 0.0f, top_p = 1.0f;
     uint32_t seed = 42;
     bool profile = false, no_engram = false;
@@ -254,23 +488,54 @@ int main(int argc, char** argv) {
     hy4rt::Engine e;
     e.init(packs, o);
 
+    if (knob::hy4_vision()) {
+        std::string vp = packs + "/dense/vision-bf16.safetensors";
+        if (!std::filesystem::exists(vp)) vp = packs + "/vision-bf16.safetensors";
+        if (std::filesystem::exists(vp)) {
+            if (!e.load_vision(vp)) die("hy4 vision load failed: " + vp);
+            e.vision.log = true;
+            g6rt::vision_flag() = true;
+            std::fprintf(stderr, "# rank %d: hy4 vision: %.1f MiB, id %s\n",
+                         rank, e.vision_device_bytes() / (1024.0 * 1024.0), e.vision_id().c_str());
+            if (!serve_dir.empty() && rank == 0) {
+                std::filesystem::create_directories(serve_dir);
+                if (FILE* fv = std::fopen((serve_dir + "/vision.s2").c_str(), "w")) {
+                    std::fputs("hy4\n", fv);
+                    std::fclose(fv);
+                }
+            }
+        } else {
+            std::fprintf(stderr, "# rank %d: hy4 vision off: %s not found\n", rank, vp.c_str());
+        }
+    }
+    if (!serve_dir.empty() && rank == 0 && !e.vision_ready()) {
+        std::remove((serve_dir + "/vision.s2").c_str());
+    }
+
     Hy4Wire wire;
     const int ncoll = std::max(2 * geom::L_MAIN + 1, 2 * hy4::dfly::NUM_LAYERS + e.o.dfly_tokens);
-    wire.init(rank, G6_NR, o.max_rows, hy4rt::head_row_bytes(o.nc), ncoll, peers, port, proxy_cpu, split_csv(ips2));
+    const int wire_max_rows = std::max(o.max_rows, e.has_dfly ? (o.slots * e.dfly_w_max) : 0);
+    wire.init(rank, G6_NR, wire_max_rows, hy4rt::head_row_bytes(o.nc), ncoll, peers, port, proxy_cpu, split_csv(ips2));
     if (G6_NR > 1) {
         e.on_step_begin = [&](int M, bool skip_head) { wire.begin(M, skip_head, e.stream); };
         e.on_ar_norm_inject = [&](int c, int M, const __nv_bfloat16* post_ln) {
-            wire.exchange_parts(c, M, e.parts, e.stream);
-            hy4::k_hy4_sum_norm_inject<<<M, 256, 0, e.stream>>>(
-                e.parts, post_ln, e.hc_sc.post, e.hyper, e.o.nr, M, M);
+            wire.ar_norm_inject_tp2(c, M, e.parts, post_ln, e.hc_sc.post, e.hyper, e.stream);
         };
         e.on_head_gather = [&](int c, int M, uint8_t* hp, size_t rb) { wire.gather_head(c, M, hp, rb); };
         e.on_step_end = [&]() { wire.end(e.stream); };
 
-        e.on_dfly_begin = [&](int W) { wire.begin_dfly(W, W - 1, e.stream); };
+        e.on_dfly_begin = [&](int W, bool dev_argmax) { wire.begin_dfly(W, W - 1, dev_argmax, e.stream); };
+        e.on_dfly_begin_batch = [&](int M_dfly, int K, int B, bool dev_argmax) {
+            wire.begin_dfly_batch(M_dfly, K, B, dev_argmax, e.stream);
+        };
         e.on_dfly_ar_add = [&](int c, int W, const __nv_bfloat16* post_ln) {
-            wire.exchange_parts(c, W, e.parts, e.stream);
-            hy4::k_hy4_sum_norm_add1<<<W, 256, 0, e.stream>>>(e.parts, post_ln, e.dfly_sc.h, e.o.nr, W, W);
+            wire.ar_norm_add1_tp2(c, W, e.parts, post_ln, e.dfly_sc.h, e.stream);
+        };
+        e.on_dfly_argmax_tp2 = [&](int c, const hy4::dfly::DflyArgPair* lp, int* dst) {
+            wire.dfly_argmax_tp2(c, lp, dst, e.stream);
+        };
+        e.on_dfly_argmax_tp2_batch = [&](int c, int B, const hy4::dfly::DflyArgPair* lp, int* dst, int stride) {
+            wire.dfly_argmax_tp2_batch(c, B, lp, dst, stride, e.stream);
         };
         e.on_dfly_head_gather = [&](int c, int M, uint8_t* hp, size_t rb) { wire.gather_head(c, M, hp, rb); };
         e.on_dfly_end = [&]() { wire.end(e.stream); };
@@ -285,6 +550,7 @@ int main(int argc, char** argv) {
         sc.max_sessions = static_cast<uint32_t>(s2_sessions);
         sc.prefill_rows = static_cast<uint32_t>(prefill);
         sc.mtp = 0;
+        if (e.has_dfly && e.o.dfly_tokens > 0) sc.guard_tokens = static_cast<uint32_t>(std::max(14, e.o.dfly_tokens + 4));
         sc.two_lanes = false;
         bc.rank = static_cast<unsigned>(rank);
         bc.ranks = static_cast<unsigned>(G6_NR);
@@ -297,7 +563,8 @@ int main(int argc, char** argv) {
                                "|dfly" + std::to_string(e.has_dfly ? e.o.dfly_tokens : 0) +
                                "|cap" + std::to_string(o.cap) + "|pool" + std::to_string(e.pool_pages) +
                                "|sess" + std::to_string(s2_sessions) + "|chunk" + std::to_string(chunk) +
-                               "|pf" + std::to_string(prefill) + "|nc" + std::to_string(o.nc) + "|" + knob::signature();
+                               "|pf" + std::to_string(prefill) + "|nc" + std::to_string(o.nc) + "|" + knob::signature() +
+                               g6vis::signature(e.vision_ready(), e.vision_id());
         g6s2::serve_hy4(g6s2::Hy4Context{e, rank}, bc, chunk);
         if (G6_NR > 1) wire.fab.stop_proxy();
         return 0;

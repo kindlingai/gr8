@@ -91,6 +91,8 @@ GLM5V_IMAGE_TOKEN, GLM5V_MERGE, GLM5V_MIN_TOKENS, GLM5V_MAX_TOKENS = 154854, 2, 
 INK2_IMAGE_TOKEN, INK2_PATCH, INK2_MERGE, INK2_MIN_TOKENS, INK2_MAX_TOKENS = 200054, 20, 2, 1, 6400
 # Qwen3.8-Flash-Next (vision.s2 says qw38): engine/runtime/qw38_vision_plan.h
 QW38_IMAGE_TOKEN, QW38_PATCH, QW38_MERGE, QW38_MIN_TOKENS, QW38_MAX_TOKENS = 248056, 16, 2, 1, 16384
+# Hy4-flash (vision.s2 says hy4): engine/runtime/hy4_vision_plan.h
+HY4_IMAGE_TOKEN, HY4_PATCH, HY4_MERGE, HY4_MAX_PATCHES = 120120, 16, 2, 16384
 IMAGES_MAX = 16
 IMAGES_B64_MAX = 96 << 20
 
@@ -290,9 +292,20 @@ def qw38_span(vit_h: int, vit_w: int) -> int | None:
     return n if QW38_MIN_TOKENS <= n <= QW38_MAX_TOKENS else None
 
 
+def hy4_span(vit_h: int, vit_w: int) -> int | None:
+    """The span of a Hy4-flash patch grid, None when its processor cannot produce it (hy4v::span_of)."""
+    m = HY4_MERGE
+    if vit_h < m or vit_w < m or vit_h % m or vit_w % m:
+        return None
+    patches = vit_h * vit_w
+    if not (4 <= patches <= HY4_MAX_PATCHES):
+        return None
+    return (vit_h // m) * (vit_w // m + 1)
+
+
 def image_span(vit_h: int, vit_w: int, model: str = 'ds41') -> int | None:
     """The span of a patch grid, None when the model's processor cannot produce it (ds41v::grid_of, glm5v::span_of,
-    glm53v::span_of, ink2v::span_of, qw38v::span_of)."""
+    glm53v::span_of, ink2v::span_of, qw38v::span_of, hy4v::span_of)."""
     if model == 'glm5v':
         return glm5v_span(vit_h, vit_w)
     if model == 'glm53v':
@@ -301,6 +314,8 @@ def image_span(vit_h: int, vit_w: int, model: str = 'ds41') -> int | None:
         return ink2_span(vit_h, vit_w)
     if model == 'qw38':
         return qw38_span(vit_h, vit_w)
+    if model == 'hy4':
+        return hy4_span(vit_h, vit_w)
     lim = IMAGE_DOWN * IMAGE_MAX_SPAN
     if not (1 <= vit_h <= lim and 1 <= vit_w <= lim):
         return None
@@ -310,11 +325,11 @@ def image_span(vit_h: int, vit_w: int, model: str = 'ds41') -> int | None:
 
 
 def vision_model(path: str) -> str:
-    """The image geometry vision.s2 names: glm5v, glm53v, ink2, qw38, else ds41 (its file holds 1)."""
+    """The image geometry vision.s2 names: glm5v, glm53v, ink2, qw38, hy4, else ds41 (its file holds 1)."""
     try:
         with open(path) as fh:
             words = fh.read().split()
-        return words[0] if words in (['glm5v'], ['glm53v'], ['ink2'], ['qw38']) else 'ds41'
+        return words[0] if words in (['glm5v'], ['glm53v'], ['ink2'], ['qw38'], ['hy4']) else 'ds41'
     except OSError:
         return 'ds41'
 
@@ -328,8 +343,9 @@ def images_field(images, prompt, model: str = 'ds41') -> tuple[str, str | None]:
         'glm53v': GLM5V_IMAGE_TOKEN,
         'ink2': INK2_IMAGE_TOKEN,
         'qw38': QW38_IMAGE_TOKEN,
+        'hy4': HY4_IMAGE_TOKEN,
     }.get(model, IMAGE_TOKEN)
-    patch = {'ink2': INK2_PATCH, 'qw38': QW38_PATCH}.get(model, IMAGE_PATCH)
+    patch = {'ink2': INK2_PATCH, 'qw38': QW38_PATCH, 'hy4': HY4_PATCH}.get(model, IMAGE_PATCH)
     if images is None or images == []:
         return '', None
     if not isinstance(images, list) or len(images) > IMAGES_MAX:

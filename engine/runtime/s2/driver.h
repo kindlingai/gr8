@@ -43,6 +43,7 @@ struct DriverHooks {
     std::function<bool(Key)> dfl_ok;
     std::function<int(Key)> dfl_start;
     std::function<s2::DflDrafts(Key, const s2::DflReq&)> dfl;
+    std::function<void(const s2::DflReq*, size_t, s2::DflDrafts*)> dfl_batch;
     // optional: row r's log-probability in the last draft or chain step (s2::Hooks::lp, GR8_MTP_KSTOP / GR8_MTP_LPLOG)
     std::function<float(int)> draft_lp;
     // One completion notification.
@@ -131,7 +132,8 @@ class Driver {
                     return hooks.dfl(view.slots()[r.sess].key, r);
                 }) : nullptr,
                 hooks.dfl_start ? std::function<int(int)>([this](int q) { return hooks.dfl_start(view.slots()[q].key); }) : nullptr,
-                hooks.draft_lp
+                hooks.draft_lp,
+                hooks.dfl_batch
             };
         }
         // a call's result: 1 = a hook threw (rethrown here), 2 = the Rust refused
@@ -315,6 +317,7 @@ public:
     }
     // DFlash2 sessions verify up to kv drafts with the --spec-adaptive policy sl (s2_batch.h Batch::dflash)
     void dflash(int kv, const g6rt::SpecLen& sl) { m_->batch.dflash(kv, sl); }
+    void dfl_multi(bool on) { g6s2_driver_set_dfl_multi(m_->rs.get(), on); m_->batch.dfl_multi(on); }
     void dfl_verify_cap(double cap) { m_->batch.dfl_verify_cap(cap); }
     void dsel(const s2::DSel& d) { m_->batch.dsel(d); }
     void kstop(const s2::KStop& k) { m_->batch.kstop(k); }

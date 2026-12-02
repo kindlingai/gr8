@@ -174,6 +174,15 @@ pub trait Engine {
     fn emit(&self, q: i32, toks: &[i32], row: i32) -> Res<bool>;
     fn has_dfl(&self) -> bool;
     fn dfl(&self, r: &DflReq) -> Res<DflDrafts>;
+    fn has_dfl_batch(&self) -> bool {
+        false
+    }
+    fn dfl_batch(&self, reqs: &[DflReq], out: &mut [DflDrafts]) -> Res<()> {
+        for (r, o) in reqs.iter().zip(out.iter_mut()) {
+            *o = self.dfl(r)?;
+        }
+        Ok(())
+    }
     fn has_dfl_start(&self) -> bool;
     fn dfl_start(&self, q: i32) -> Res<i32>;
     fn has_lp(&self) -> bool;
@@ -706,6 +715,7 @@ pub struct Batch<E: Engine> {
     pub wf_ng_shared_only: bool,
     pub wf_lp: [[f32; DFL_B]; MAX_SLOTS],
     dkv: i32,
+    dfl_multi: bool,
     dfl_verify_cap: f64,
     par: bool,
     fresh_spec: bool,
@@ -751,6 +761,7 @@ impl<E: Engine> Batch<E> {
             wf_ng_shared_only: false,
             wf_lp: [[f32::NAN; DFL_B]; MAX_SLOTS],
             dkv: DFL_B as i32 - 1,
+            dfl_multi: false,
             dfl_verify_cap: 0.0,
             par,
             fresh_spec,
@@ -822,6 +833,12 @@ impl<E: Engine> Batch<E> {
     pub fn dflash(&mut self, kv: i32, sl: SpecLen) {
         self.dkv = kv;
         self.dsl = sl;
+    }
+    pub fn set_dfl_multi(&mut self, on: bool) {
+        self.dfl_multi = on;
+    }
+    pub fn engine_mut(&mut self) -> &mut E {
+        &mut self.e
     }
     pub fn set_dfl_verify_cap(&mut self, cap: f64) {
         self.dfl_verify_cap = if cap.is_finite() && cap > 0.0 { cap.min(1.0) } else { 0.0 };
@@ -1089,6 +1106,9 @@ impl<E: Engine> Batch<E> {
 
     /// a second session is resident: every DFlash2 session goes to MTP (the K-1 chain steps), before the next round
     pub fn demote(&mut self) -> Res<()> {
+        if self.dfl_multi {
+            return Ok(());
+        }
         for q in 0..self.slots as i32 {
             let qu = q as usize;
             if self.st[qu].dfl && self.active(q) {
@@ -1120,7 +1140,7 @@ impl<E: Engine> Batch<E> {
             return Ok(false);
         }
         // With a session cap a round past mtp_max_sess() drafts nothing, so it needs one row a session
-        let rows = if self.mtp_sessions > 0 || (self.waterfill && act.len() >= 2) { act.len() as i64 } else { act.len() as i64 * (self.k as i64 + 1) };
+        let rows = if self.mtp_sessions > 0 || self.dfl_multi || (self.waterfill && act.len() >= 2) { act.len() as i64 } else { act.len() as i64 * (self.k as i64 + 1) };
         if rows > self.max_rows as i64 {
             return Err(Stop::Refused(format!(
                 "s2: {} sessions need {} rows > max rows {}",
@@ -1150,6 +1170,8 @@ impl<E: Engine> Batch<E> {
         }
         if live.len() == 1 && self.st[live.v[0] as usize].dfl {
             self.round_dfl(live.v[0])?;
+        } else if self.dfl_multi && live.as_slice().iter().any(|&q| self.st[q as usize].dfl) {
+            self.round_dfl_multi(live.as_slice())?;
         } else {
             self.demote()?;
             if self.ks.solo && live.len() > 1 && !self.waterfill {
@@ -1565,6 +1587,110 @@ impl<E: Engine> Batch<E> {
     /// one round of solo DFlash2 session q (dflash.cuh dflash_sequence's round): verify k + 1 rows, accept, emit. Then
     /// the MTP first-form pass and the drafter step run over the a + 1 accepted rows. On MTP (x.mtp) the round verifies the
     /// MTP drafts, the drafter step takes the rows as context only, and the chain steps follow.
+    /// Multi-stream stateless drafter round (e.g. Hy4 built-in DFly2): verifies up to k_cap drafts for every
+    /// active session in one shared MAIN step, commits/emits each slot, then runs one batched dfl_batch pass
+    /// across all surviving drafting sessions so drafter weights are read once per round.
+    fn round_dfl_multi(&mut self, act: &[i32]) -> Res<()> {
+        let (cur_round, cur_active) = (self.cur_round, self.cur_active);
+        let n_dfl = act.iter().filter(|&&q| self.st[q as usize].dfl).count() as i32;
+        let n_plain = act.len() as i32 - n_dfl;
+        let avail_for_dfl = (self.max_rows - n_plain).max(n_dfl);
+        let k_cap = if n_dfl > 0 {
+            self.dkv.min(((avail_for_dfl / n_dfl) - 1).max(0))
+        } else {
+            0
+        };
+        let mut base = [0i32; MAX_SLOTS];
+        let mut kq = [0i32; MAX_SLOTS];
+        self.sm.begin(MAIN, cur_round, cur_active);
+        for &q in act {
+            if self.st[q as usize].rounds == 0 {
+                self.sm.event = DECODE1;
+                break;
+            }
+        }
+        for &q in act {
+            let qu = q as usize;
+            let x = &self.st[qu];
+            base[qu] = x.base();
+            let k = if x.dfl { k_cap } else { 0 };
+            kq[qu] = k;
+            let ev = if x.rounds == 0 { DECODE1 } else { ROUND };
+            self.sm.open(q, ev);
+            for r in 0..=k {
+                let tok = if r > 0 { x.dd[r as usize] } else { x.tokens[base[qu] as usize] };
+                self.sm.r.push(Row { sess: q, tok, pos: base[qu] + r, spos: base[qu] + r + 1, tgt: -1 });
+            }
+            self.sm.close();
+        }
+        self.sm.cls = row_class(self.sm.m());
+        self.check(&self.sm)?;
+        run_step(&self.e, &self.sm, &mut self.tm)?;
+
+        let mut reqs = [DflReq::default(); MAX_SLOTS];
+        let mut n_reqs: usize = 0;
+        for i in 0..self.sm.sess.len() {
+            let q = self.sm.sess[i];
+            let qu = q as usize;
+            let r0 = self.sm.row0[i] as usize;
+            let kv = kq[qu];
+            let mut a = 0;
+            {
+                let x = &self.st[qu];
+                let so = &self.tm[r0..];
+                while a < kv && x.dd[(a + 1) as usize] == so[a as usize] {
+                    a += 1;
+                }
+            }
+            let (c, kept) = commit(&mut self.st[qu], &mut self.stats[qu], &self.tm[r0..r0 + (a + 1) as usize]);
+            if self.e.has_round() {
+                self.e.round(q, self.stats[qu].rounds, base[qu], a, kv)?;
+            }
+            {
+                let s = &mut self.stats[qu];
+                s.rounds += 1;
+                s.tokens += (a + 1) as i64;
+                if s.acc.len() <= a as usize {
+                    s.acc.resize(a as usize + 1, 0);
+                }
+                s.acc[a as usize] += 1;
+                s.drafted += kv as i64;
+                if kv > 0 {
+                    s.dfl_rounds += 1;
+                }
+            }
+            self.st[qu].rounds += 1;
+            let b1 = (base[qu] + 1) as usize;
+            if self.e.has_emit() && self.e.emit(q, &self.st[qu].tokens[b1..b1 + c as usize], self.sm.row0[i])? {
+                self.st[qu].done = true;
+                continue;
+            }
+            if self.st[qu].dfl && self.st[qu].force < 0 {
+                reqs[n_reqs] = DflReq {
+                    sess: q,
+                    rows: kept.min(a) + 1,
+                    pos0: base[qu],
+                    tok0: self.tm[r0 + a as usize],
+                    lo: self.st[qu].lo,
+                    query: true,
+                    phase: 0,
+                };
+                n_reqs += 1;
+            }
+        }
+        if n_reqs > 0 {
+            let mut outs = [DflDrafts::default(); MAX_SLOTS];
+            self.e.dfl_batch(&reqs[..n_reqs], &mut outs[..n_reqs])?;
+            for j in 0..n_reqs {
+                let qu = reqs[j].sess as usize;
+                let x = &mut self.st[qu];
+                x.dd[1..DFL_B].copy_from_slice(&outs[j].tok[1..DFL_B]);
+                x.dl[1..DFL_B].copy_from_slice(&outs[j].lp[1..DFL_B]);
+            }
+        }
+        Ok(())
+    }
+
     fn round_dfl(&mut self, q: i32) -> Res<()> {
         let qu = q as usize;
         let (cur_round, cur_active) = (self.cur_round, self.cur_active);
@@ -2546,6 +2672,7 @@ pub(crate) mod tests {
             wf_ng_shared_only: _, // agreed setting in optional facade learn record
             wf_lp: _, // exported by g6s2_batch_waterfill_lp
             dkv: _,
+            dfl_multi: _,
             dfl_verify_cap: _,
             par: _,
             fresh_spec: _,
@@ -3060,5 +3187,100 @@ pub(crate) mod tests {
         counting::COUNTING.with(|c| c.set(false));
         assert_eq!(counting::ALLOCS.with(|a| a.get()), 0);
         assert_eq!(b.stats[3].rounds, 550);
+    }
+
+    #[test]
+    fn multi_stream_dfl_batches_and_matches_solo_tokens() {
+        use std::cell::RefCell;
+
+        #[derive(Default)]
+        struct MockMulti {
+            batch_calls: RefCell<usize>,
+            max_batch_reqs: RefCell<usize>,
+        }
+        impl MockMulti {
+            fn target_next(sess: i32, pos: i32) -> i32 {
+                // Deterministic per-session sequence; drafter matches 3 of 5 drafts per round
+                1000 + sess * 100 + (pos + 1)
+            }
+            fn draft_seq(sess: i32, anchor: i32, tok0: i32) -> DflDrafts {
+                let mut o = DflDrafts::default();
+                o.tok[0] = tok0;
+                for j in 1..=5 {
+                    let exact = Self::target_next(sess, anchor + j as i32 - 1);
+                    o.tok[j] = if j <= 3 { exact } else { exact + 777 };
+                }
+                o
+            }
+        }
+        impl Engine for MockMulti {
+            fn run(&self, s: &StepBuf, out: &mut [i32]) -> Res<()> {
+                assert_eq!(s.kind, MAIN, "multi-stream dfl with K=0 should emit MAIN steps only");
+                for (i, r) in s.r.iter().enumerate() {
+                    out[i] = Self::target_next(r.sess, r.pos);
+                }
+                Ok(())
+            }
+            fn has_round(&self) -> bool { false }
+            fn round(&self, _: i32, _: i64, _: i32, _: i32, _: i32) -> Res<()> { Ok(()) }
+            fn has_prompt(&self) -> bool { false }
+            fn prompt(&self, _: i32, _: i32, _: i32) -> Res<()> { Ok(()) }
+            fn has_emit(&self) -> bool { false }
+            fn emit(&self, _: i32, _: &[i32], _: i32) -> Res<bool> { Ok(false) }
+            fn has_dfl(&self) -> bool { true }
+            fn dfl(&self, r: &DflReq) -> Res<DflDrafts> {
+                Ok(Self::draft_seq(r.sess, r.pos0 + r.rows, r.tok0))
+            }
+            fn has_dfl_batch(&self) -> bool { true }
+            fn dfl_batch(&self, reqs: &[DflReq], out: &mut [DflDrafts]) -> Res<()> {
+                *self.batch_calls.borrow_mut() += 1;
+                let mut mx = self.max_batch_reqs.borrow_mut();
+                if reqs.len() > *mx { *mx = reqs.len(); }
+                for (r, o) in reqs.iter().zip(out.iter_mut()) {
+                    *o = Self::draft_seq(r.sess, r.pos0 + r.rows, r.tok0);
+                }
+                Ok(())
+            }
+            fn has_dfl_start(&self) -> bool { true }
+            fn dfl_start(&self, _: i32) -> Res<i32> { Ok(0) }
+            fn has_lp(&self) -> bool { false }
+            fn lp(&self, _: i32) -> Res<f32> { Ok(0.0) }
+        }
+
+        // Run 8 concurrent streams with K=0 (no MTP) and DFly2 kv=5, max_rows=64
+        let mut b = Batch::new(0, 64, 8, false, false, Cost::default(), MockMulti::default());
+        b.dflash(5, SpecLen::default());
+        b.set_dfl_multi(true);
+        let prompts: Vec<Vec<i32>> = (0..8).map(|q| vec![10 + q, 20 + q, 30 + q]).collect();
+        let sess: Vec<SessIn> = (0..8)
+            .map(|q| SessIn {
+                prompt: &prompts[q],
+                first: 0,
+                chunk: 4,
+                n_gen: 12 + q as i32,
+                dflash: true,
+                ins_after: -1,
+                ins_unless: -1,
+                ins_tokens: &[],
+            })
+            .collect();
+        let qs: Vec<i32> = (0..8).collect();
+        b.admit(&qs, &sess).unwrap();
+        // demote must be a no-op under dfl_multi
+        b.demote().unwrap();
+        while b.round(&qs).unwrap() {}
+        assert!(*b.engine_mut().batch_calls.borrow() >= 3);
+        assert_eq!(*b.engine_mut().max_batch_reqs.borrow(), 8);
+        for q in 0..8 {
+            let st = &b.stats[q as usize];
+            assert!(st.dfl_rounds >= 2, "slot {q} expected dfl_rounds >= 2, got {}", st.dfl_rounds);
+            let res = b.result(q);
+            let want = 12 + q as usize;
+            assert_eq!(res.len(), want, "slot {q} length mismatch");
+            let plen = prompts[q as usize].len();
+            for j in 0..want {
+                assert_eq!(res[j], MockMulti::target_next(q, (plen + j) as i32 - 1), "slot {q} gen {j}");
+            }
+        }
     }
 }

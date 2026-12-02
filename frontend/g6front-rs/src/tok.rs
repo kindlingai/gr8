@@ -250,6 +250,14 @@ impl Tok {
         Ok(())
     }
 
+    /// Hy4-flash opens reasoning with `<think:opensource>` and closes it with `</think:opensource>` (no surrounding
+    /// newlines).
+    pub fn use_hy4_thinking(&mut self) {
+        self.think_start = self.tk.token_to_id("<think:opensource>");
+        self.think_end = self.tk.token_to_id("</think:opensource>");
+        self.think_close = self.think_end.into_iter().collect();
+    }
+
     /// Stop on the tokenizer's own `eos_token` too, after the release's `eos_token_id`. Inkling-2's config names
     /// `<|content_model_end_sampling|>` and its tokenizer `<|endoftext|>`; a reply can end on either.
     pub fn add_tokenizer_eos(&mut self) {

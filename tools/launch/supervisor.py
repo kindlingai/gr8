@@ -2315,9 +2315,9 @@ def fabric_needed(o):
 
 def engine_bin(o):
     """The model's engine binary under bin/ for KV_FORMAT: g6m4 (the fp8 KV row) or g6m4-int4 (docs/KV4.md) for
-    GLM-5.3, g6m4_flash for GLM-5.3-Flash."""
-    name = models.of(o).engine
-    return name + '-int4' if o.get('KV_FORMAT') == 'int4' else name
+    compile-time INT4 builds (GLM-5.3, GLM-5.3-Flash); runtime INT4 models (Hy4-flash) use their single binary."""
+    m = models.of(o)
+    return m.engine + '-int4' if o.get('KV_FORMAT') == 'int4' and not m.int4_runtime else m.engine
 
 
 def engine_build(home, name='g6m4'):

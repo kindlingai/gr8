@@ -19,6 +19,9 @@
 #                                         unless GR8_WIDTHS or GR8_NR says otherwise
 #   MODEL=ink2 scripts/build.sh bin       only OUT_DIR/g6m4_ink2 and OUT_DIR/m4sim_ink2: Inkling-2-Small
 #                                         (-DG6_MODEL_INK2=1, engine/model_geom_ink2.h); TP = 1, 4 or 6
+#   MODEL=hy4 scripts/build.sh bin        only OUT_DIR/g6m4_hy4 and OUT_DIR/m4sim_hy4: Tencent Hy4-flash
+#                                         (-DG6_MODEL_HY4=1, engine/model_geom_hy4.h); TP = 1 or 2; single binary
+#                                         supports fp8, int4 and bf16 KV at runtime (GR8_HY4_KV_FORMAT / --kv-format)
 #   GR8_DS_TRUNK_BF16=0 MODEL=ds41      the DS41 engine with the FP32 mHC trunk. Unset or 1 (the default): the BF16 trunk
 #                                         (-DDS_MHC_TRUNK_BF16, the same bits, half the trunk traffic and memory;
 #                                         scripts/ds41_build_flags.sh)
@@ -140,7 +143,7 @@ flash ckpt share: now' ;;
       BUILD_WHAT_ENV=QW38_WHAT ;;
     hy4)
       BUILD_ENGINE=g6m4_hy4 BUILD_SIM=m4sim_hy4 BUILD_WIDTHS='1 2'
-      BUILD_DEFINE=G6_MODEL_HY4 BUILD_FC2GL=4 BUILD_INT4=0
+      BUILD_DEFINE=G6_MODEL_HY4 BUILD_FC2GL=4 BUILD_INT4=runtime BUILD_INT4_ROW=GR8_HY4_KV_FORMAT
       BUILD_WHAT_ENV=HY4_WHAT ;;
     embed)
       BUILD_ENGINE=g6embed BUILD_SIM= BUILD_WIDTHS=1
@@ -177,14 +180,18 @@ fi
 case "${KV_FORMAT:-fp8}" in
   fp8) ;;
   int4)
-    [ "$BUILD_INT4" = 1 ] || { echo "MODEL=${MODEL:-glm}: KV_FORMAT=fp8 only"; exit 2; }
-    obj="$OUT/${MODEL:-glm}-int4"
-    WIDTHS="$WIDTHS" EXTRA="$fx -DG6_KV4=1 ${EXTRA:-}" OUT="$obj" bash build_m4.sh "${ARCH:-121a}" g6
-    mv "$obj/g6m4" "$OUT/$BUILD_ENGINE-int4" && rm -rf "$obj"
-    strings "$OUT/$BUILD_ENGINE-int4" | grep -q "$BUILD_INT4_ROW" || { echo "$BUILD_ENGINE-int4: wrong KV row"; exit 1; }
-    md5sum "$OUT/$BUILD_ENGINE-int4"
-    widths_ok "$OUT/$BUILD_ENGINE-int4"
-    exit 0 ;;
+    case "$BUILD_INT4" in
+      runtime) ;;
+      1)
+        obj="$OUT/${MODEL:-glm}-int4"
+        WIDTHS="$WIDTHS" EXTRA="$fx -DG6_KV4=1 ${EXTRA:-}" OUT="$obj" bash build_m4.sh "${ARCH:-121a}" g6
+        mv "$obj/g6m4" "$OUT/$BUILD_ENGINE-int4" && rm -rf "$obj"
+        strings "$OUT/$BUILD_ENGINE-int4" | grep -q "$BUILD_INT4_ROW" || { echo "$BUILD_ENGINE-int4: wrong KV row"; exit 1; }
+        md5sum "$OUT/$BUILD_ENGINE-int4"
+        widths_ok "$OUT/$BUILD_ENGINE-int4"
+        exit 0 ;;
+      *) echo "MODEL=${MODEL:-glm}: KV_FORMAT=fp8 only"; exit 2 ;;
+    esac ;;
   *) echo "KV_FORMAT=$KV_FORMAT: fp8 or int4"; exit 2 ;;
 esac
 if [ -n "$BUILD_DEFINE" ]; then
@@ -201,6 +208,9 @@ if [ -n "$BUILD_DEFINE" ]; then
     [ -n "$marker" ] || continue
     grep -c -a -F "$marker" "$OUT/$BUILD_ENGINE" > /dev/null || { echo "$BUILD_ENGINE lacks '$marker'"; exit 1; }
   done <<< "$BUILD_MARKERS"
+  if [ "$BUILD_INT4" = runtime ] && [ -n "$BUILD_INT4_ROW" ]; then
+    grep -c -a -F "$BUILD_INT4_ROW" "$OUT/$BUILD_ENGINE" > /dev/null || { echo "$BUILD_ENGINE lacks '$BUILD_INT4_ROW'"; exit 1; }
+  fi
   exit 0
 fi
 case "${GR8_TESTS:-1}" in 0|1|only|ship) ;; *) echo "GR8_TESTS=$GR8_TESTS: 0, 1, only or ship"; exit 2 ;; esac

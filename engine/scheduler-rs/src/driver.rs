@@ -211,6 +211,7 @@ pub struct Driver {
     cp_capped: Cell<bool>,
     cp_rounds: Cell<u64>,
     active_decode: Cell<bool>, // the quantum in flight is a decode round
+    dfl_multi: Cell<bool>,     // opt-in multi-stream stateless drafter (e.g. Hy4 DFly2)
     busy: Cell<bool>,          // in apply or step
     err: Cell<&'static str>,
 }
@@ -300,6 +301,7 @@ impl Driver {
             cp_capped: Cell::new(false),
             cp_rounds: Cell::new(0),
             active_decode: Cell::new(false),
+            dfl_multi: Cell::new(false),
             busy: Cell::new(false),
             err: Cell::new(""),
         })
@@ -653,7 +655,7 @@ impl Driver {
                 require(!self.initialized[i].get(), "duplicate prompt tail")?;
                 let dp = self.decode_prompt[i].get();
                 let mut dfl = false;
-                if self.h.has_dfl_ok && Self::live(s) == 1 && !dp {
+                if self.h.has_dfl_ok && (Self::live(s) == 1 || self.dfl_multi.get()) && !dp {
                     // SAFETY: as prefill
                     ok(unsafe { self.h.dfl_ok.ok_or_else(missing)?(self.h.ctx, &k, &mut dfl) })?;
                 }
@@ -703,7 +705,7 @@ impl Driver {
                     require(on, "scheduler/Batch active mismatch")?;
                     *o = k as i32;
                 }
-                if Self::live(s) > 1 {
+                if Self::live(s) > 1 && !self.dfl_multi.get() {
                     // another session is resident (perhaps still prefilling): the shared path
                     // SAFETY: the facade's trampoline
                     ok(unsafe { self.p.demote.ok_or_else(missing)?(self.p.ctx) })?;
@@ -805,6 +807,11 @@ pub unsafe extern "C" fn g6s2_driver_new(
         Some(d) => Box::into_raw(Box::new(d)),
         None => std::ptr::null_mut(),
     }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn g6s2_driver_set_dfl_multi(d: *mut Driver, on: bool) {
+    (*d).dfl_multi.set(on);
 }
 
 #[no_mangle]

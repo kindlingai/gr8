@@ -150,8 +150,9 @@ case $cmd in
     # MODEL here is scripts/build.sh's (glm or flash), not the launcher's release
     MODEL=$build_model KV_FORMAT=fp8 "$SCRIPTS/build.sh" "$out"
     # GLM TP=4 (also before a fresh clone is configured) needs int4; Flash still needs KV_FORMAT=int4.
-    # Keep the fp8 engine too for rollback: int4 is a second full g6m4 build.
-    if [ "$KV_FORMAT" = int4 ]; then MODEL=$build_model KV_FORMAT=int4 "$SCRIPTS/build.sh" "$out"; fi
+    # Keep the fp8 engine too for rollback: int4 is a second full g6m4 build (skip when one binary switches KV at runtime).
+    int4_rt=$(python3 "$REPO/tools/launch/launch.py" model-get "$model" int4_runtime) || exit 2
+    if [ "$KV_FORMAT" = int4 ] && [ "$int4_rt" != 1 ]; then MODEL=$build_model KV_FORMAT=int4 "$SCRIPTS/build.sh" "$out"; fi
     exec "$SCRIPTS/build_front.sh" "$out" ;;
   *)
     echo "unknown command: $cmd" >&2; usage >&2; exit 2 ;;

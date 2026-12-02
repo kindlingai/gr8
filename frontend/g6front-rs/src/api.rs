@@ -578,6 +578,7 @@ async fn chat_prepare(st: &'static State, body: &Map<String, Value>, raw: &[u8])
             let (th, e) = dialect::resolve_inkling(body, st.thinking, st.ink_effort.as_ref())?;
             (th, st.ds_effort, None, e)
         }
+        Dialect::Hy4 => (dialect::resolve_hy4(body, &st.tpl().levels, st.thinking)?, st.ds_effort, None, None),
         Dialect::Glm => (st.tpl().resolve_thinking(body, st.thinking)?, st.ds_effort, None, None),
     };
     let agp_val = body.get("add_generation_prompt").cloned().unwrap_or(Value::Bool(true));
@@ -741,6 +742,7 @@ async fn chat_prepare(st: &'static State, body: &Map<String, Value>, raw: &[u8])
         Dialect::Hf => choice.forced_ids_hf(&st.tok, close)?,
         Dialect::Qwen => choice.forced_ids_qwen(&st.tok, close)?,
         Dialect::Inkling => choice.forced_ids_ink(tools.as_ref(), &st.tok, close)?,
+        Dialect::Hy4 => choice.forced_ids_hy4(&st.tok, close)?,
         Dialect::Glm => choice.forced_ids(&st.tok, close)?,
     };
     params.gen.system_tokens = system;
@@ -789,10 +791,21 @@ fn image_model(st: &State) -> crate::vision::Model {
     if st.engine.embeddings() && matches!(st.dialect, Dialect::Hf | Dialect::Qwen) {
         return crate::vision::Model::Qwen3Vl;
     }
+    if let Some(vm) = st.engine.vision_model() {
+        match vm.as_str() {
+            "hy4" => return crate::vision::Model::Hy4,
+            "qw38" => return crate::vision::Model::Qw38,
+            "ink2" => return crate::vision::Model::Ink2,
+            "glm5v" => return crate::vision::Model::Glm5v,
+            "ds41" => return crate::vision::Model::Ds41,
+            _ => {}
+        }
+    }
     match st.dialect {
         Dialect::Ds41 => crate::vision::Model::Ds41,
         Dialect::Inkling => crate::vision::Model::Ink2,
         Dialect::Qwen => crate::vision::Model::Qw38,
+        Dialect::Hy4 => crate::vision::Model::Hy4,
         _ => crate::vision::Model::Glm5v,
     }
 }
@@ -986,9 +999,9 @@ async fn chat(st: &'static State, req: Request<Incoming>) -> Response<HttpBody> 
     };
     let prompt_think_open = cr.prompt_think_open;
     let thinking_off = cr.thinking_off;
-    // the repeated-tool-call guard (guard.rs): GLM's parser, tools offered, no forced call (that is the client's own)
+    // the repeated-tool-call guard (guard.rs): GLM/Hy4 parser, tools offered, no forced call (that is the client's own)
     let guard_on = body.get("tool_repeat_guard").filter(|v| !v.is_null()).map_or(st.guard.on, |v| truthy(Some(v)));
-    let mut guard = (st.dialect == Dialect::Glm && cr.tools.is_some() && cr.force.is_empty())
+    let mut guard = (matches!(st.dialect, Dialect::Glm | Dialect::Hy4) && cr.tools.is_some() && cr.force.is_empty())
         .then(|| guard::Guard::new(st.guard, guard_on, body.get("messages")))
         .flatten();
     let guard_names = guard.as_ref().map(guard::Guard::names).unwrap_or_default();
@@ -2948,6 +2961,7 @@ async fn tokenize(st: &'static State, req: Request<Incoming>) -> Response<HttpBo
                         let (th, e) = dialect::resolve_inkling(&body, st.thinking, st.ink_effort.as_ref())?;
                         (th, None, e)
                     }
+                    Dialect::Hy4 => (dialect::resolve_hy4(&body, &st.tpl().levels, st.thinking)?, None, None),
                     _ => (st.tpl().resolve_thinking(&body, st.thinking)?, None, None),
                 };
                 let agp_on = truthy(Some(&agp));
@@ -4872,6 +4886,334 @@ mod http_tokenize_chat_tests {
         );
 
         let _ = std::fs::remove_dir_all(&voices_dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn hy4_dialect_chat_stream_tool_calls_thinking_and_tokenize() {
+        let dir = std::env::temp_dir().join(format!("g6front-hy4-api-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let added = |id: u32, c: &str, special: bool| {
+            json!({"id": id, "content": c, "single_word": false, "lstrip": false, "rstrip": false,
+                   "normalized": false, "special": special})
+        };
+        let mut vocab = serde_json::Map::new();
+        for b in 32u8..=126u8 {
+            let k = if b == b' ' { "Ġ".to_string() } else { (b as char).to_string() };
+            vocab.insert(k, json!(b - 32));
+        }
+        vocab.insert("Ċ".into(), json!(95));
+        let tk = json!({
+            "version": "1.0", "truncation": null, "padding": null,
+            "added_tokens": [
+                added(96, "<｜hy_start:opensource｜>", true),
+                added(97, "<｜hy_middle:opensource｜>", true),
+                added(98, "<｜hy_end:opensource｜>", true),
+                added(99, "<｜reasoning_mode:opensource｜>", true),
+                added(100, "<think:opensource>", false),
+                added(101, "</think:opensource>", false),
+                added(102, "<tool_call:opensource>", false),
+                added(103, "</tool_call:opensource>", false),
+                added(104, "<tool_calls:opensource>", false),
+                added(105, "</tool_calls:opensource>", false),
+                added(106, "<arg_key:opensource>", false),
+                added(107, "</arg_key:opensource>", false),
+                added(108, "<arg_value:opensource>", false),
+                added(109, "</arg_value:opensource>", false),
+            ],
+            "normalizer": null,
+            "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true},
+            "post_processor": null,
+            "decoder": {"type": "ByteLevel", "add_prefix_space": true, "trim_offsets": true, "use_regex": true},
+            "model": {"type": "BPE", "dropout": null, "unk_token": null, "continuing_subword_prefix": null,
+                      "end_of_word_suffix": null, "fuse_unk": false, "byte_fallback": false, "ignore_merges": false,
+                      "vocab": vocab, "merges": []}
+        });
+        std::fs::write(dir.join("tokenizer.json"), tk.to_string()).unwrap();
+        std::fs::write(dir.join("tokenizer_config.json"), r#"{"eos_token": "<｜hy_end:opensource｜>"}"#).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"architectures": ["HYV4FlashForCausalLM"], "model_type": "hy_v4_flash"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("chat_template.jinja"),
+            concat!(
+                "{%- if not reasoning_effort is defined -%}{%- set reasoning_effort = 'high' -%}",
+                "{%- elif reasoning_effort not in ['max', 'high', 'no_think'] -%}",
+                "{{- raise_exception('bad reasoning_effort: ' ~ reasoning_effort) -}}{%- endif -%}",
+                "<｜hy_start:opensource｜>system<｜hy_middle:opensource｜>",
+                "<｜reasoning_mode:opensource｜>reasoning_effort:{{ reasoning_effort }}<｜hy_end:opensource｜>",
+                "{%- for m in messages -%}",
+                "<｜hy_start:opensource｜>{{ m.role }}<｜hy_middle:opensource｜>",
+                "{%- if m.content is string -%}{{ m.content }}{%- else -%}{%- for p in m.content -%}{{ p.text }}{%- endfor -%}{%- endif -%}",
+                "<｜hy_end:opensource｜>",
+                "{%- endfor -%}",
+                "{%- if add_generation_prompt -%}",
+                "<｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜>",
+                "{%- if reasoning_effort == 'no_think' -%}<think:opensource></think:opensource>",
+                "{%- else -%}<think:opensource>{%- endif -%}",
+                "{%- endif -%}"
+            ),
+        )
+        .unwrap();
+
+        let mut tok = crate::tok::Tok::load(&dir).unwrap();
+        tok.use_hy4_thinking();
+        assert_eq!(Dialect::detect(&dir, false), Dialect::Hy4);
+        assert_eq!((tok.think_start, tok.think_end, tok.think_close.as_slice()), (Some(100), Some(101), &[101][..]));
+        let template = crate::template::ChatTemplate::load(&dir, tok.eos_token.clone(), tok.pad_token.clone()).unwrap();
+        assert_eq!(template.levels, vec!["max", "high"]);
+        let grammars = crate::grammar::Grammars::load(&dir, tok.vocab_size).unwrap();
+
+        let tool_reply = tok
+            .encode(
+                "plan</think:opensource><tool_calls:opensource><tool_call:opensource>get_weather\
+                 <arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Paris</arg_value:opensource>\
+                 <arg_key:opensource>days</arg_key:opensource><arg_value:opensource>3</arg_value:opensource>\
+                 </tool_call:opensource></tool_calls:opensource>",
+                false,
+            )
+            .unwrap();
+        let plain_reply = tok.encode("4", false).unwrap();
+
+        // Fake engine that advertises inserts=true and streams 1 token per frame (choosing plain_reply when thinking is closed).
+        let sock_path = std::path::PathBuf::from(format!("/tmp/g6f-hy4-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let gens = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let g2 = gens.clone();
+        let tr = tool_reply.clone();
+        let pr = plain_reply.clone();
+        tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let (rd, mut wr) = sock.into_split();
+            wr.write_all(&frame(json!({"type": "hello", "version": 1, "max_model_len": 1 << 20, "insert": true})))
+                .await
+                .unwrap();
+            let mut r = FrameReader::new(rd);
+            while let Ok(Some(f)) = r.next().await {
+                let v: Value = serde_json::from_slice(&f).unwrap();
+                if v["type"] != "generate" {
+                    continue;
+                }
+                g2.lock().unwrap().push(v.clone());
+                let prompt = v["prompt"].as_array().unwrap();
+                let closed = prompt.last().and_then(Value::as_u64) == Some(101);
+                let seq = if closed { &pr } else { &tr };
+                let id = v["id"].clone();
+                for &tid in seq {
+                    wr.write_all(&frame(json!({"type": "tokens", "id": id, "ids": [tid]}))).await.unwrap();
+                }
+                let fin = json!({"type": "finish", "id": id, "reason": "stop", "stop_id": 98,
+                                 "cached_tokens": 0, "completion_tokens": seq.len()});
+                wr.write_all(&frame(fin)).await.unwrap();
+            }
+        });
+        let engine = Engine::new(sock_path.to_string_lossy().into_owned());
+        engine.start();
+        for _ in 0..100 {
+            if engine.ready() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(engine.ready());
+
+        let st: &'static State = Box::leak(Box::new(State {
+            tok,
+            template: Some(template),
+            dialect: Dialect::Hy4,
+            ds_effort: dialect::DS_DEFAULT_EFFORT,
+            ds_thinking_default: true,
+            forced_tool_thinking: false,
+            ink_effort: None,
+            engine,
+            served: vec!["hy4-flash".into(), "hy4".into()],
+            model_name: "hy4-flash".into(),
+            model_dir: dir.to_string_lossy().into_owned(),
+            reasoning_fields: &["reasoning_content"],
+            prompt_tokens_details: true,
+            max_model_len_override: 0,
+            default_max_tokens: 0,
+            share_tokens: 0,
+            clamp_max_tokens: false,
+            thinking: thinking::Defaults { effort: None, budget: sampling::Limit::Tokens(0), allow_off: true },
+            grammars,
+            emit_undeclared: true,
+            guard: guard::Config::default(),
+            penalties: sampling::Penalties::default(),
+            boost: None,
+            sequence: None,
+            started: now_secs(),
+            supervisor: None,
+            sessions: None,
+            voices_dir: crate::tts::default_voices_dir(),
+        }));
+        let http_listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = http_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (sock, peer) = http_listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req| route(st, req, peer));
+                    let _ = hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(sock), svc).await;
+                });
+            }
+        });
+
+        let tools = json!([{
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}, "days": {"type": "integer"}}
+                }
+            }
+        }]);
+
+        // 1. Non-stream tool call with thinking split
+        let (code, body) = post(
+            addr,
+            "/v1/chat/completions",
+            &json!({
+                "model": "hy4-flash",
+                "messages": [{"role": "user", "content": "Paris weather?"}],
+                "tools": tools,
+                "max_tokens": 128
+            }),
+        )
+        .await;
+        assert_eq!(code, 200, "{body}");
+        let ch = &body["choices"][0];
+        assert_eq!(ch["finish_reason"], "tool_calls");
+        assert_eq!(ch["message"]["reasoning_content"], "plan");
+        assert!(ch["message"]["content"].is_null(), "leaked content: {body}");
+        assert_eq!(ch["message"]["tool_calls"][0]["function"]["name"], "get_weather");
+        assert_eq!(ch["message"]["tool_calls"][0]["function"]["arguments"], r#"{"city": "Paris", "days": 3}"#);
+
+        // 2. Streaming tool call (1 token per frame)
+        let (code, raw_sse) = post_raw(
+            addr,
+            "/v1/chat/completions",
+            &json!({
+                "model": "hy4-flash",
+                "messages": [{"role": "user", "content": "Paris weather?"}],
+                "tools": tools,
+                "stream": true,
+                "max_tokens": 128
+            }),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let sse = String::from_utf8(raw_sse).unwrap();
+        assert!(!sse.contains(":opensource>"), "raw tag leaked into SSE: {sse}");
+        let (mut r_acc, mut c_acc, mut name_acc, mut args_acc, mut fin) =
+            (String::new(), String::new(), String::new(), String::new(), String::new());
+        for line in sse.lines() {
+            if let Some(data) = line.strip_prefix("data: ") {
+                if data == "[DONE]" {
+                    continue;
+                }
+                let v: Value = serde_json::from_str(data).unwrap();
+                let c0 = &v["choices"][0];
+                if let Some(r) = c0["delta"]["reasoning_content"].as_str() {
+                    r_acc.push_str(r);
+                }
+                if let Some(c) = c0["delta"]["content"].as_str() {
+                    c_acc.push_str(c);
+                }
+                if let Some(tcs) = c0["delta"]["tool_calls"].as_array() {
+                    for tc in tcs {
+                        if let Some(n) = tc["function"]["name"].as_str() {
+                            name_acc.push_str(n);
+                        }
+                        if let Some(a) = tc["function"]["arguments"].as_str() {
+                            args_acc.push_str(a);
+                        }
+                    }
+                }
+                if let Some(f) = c0["finish_reason"].as_str() {
+                    fin = f.to_string();
+                }
+            }
+        }
+        assert_eq!((r_acc.as_str(), c_acc.as_str(), name_acc.as_str(), args_acc.as_str(), fin.as_str()),
+            ("plan", "", "get_weather", r#"{"city": "Paris", "days": 3}"#, "tool_calls"));
+
+        // 3. Thinking off (enable_thinking: false / reasoning_effort: none / no_think) -> native no_think + content_first
+        for extra in [
+            json!({"chat_template_kwargs": {"enable_thinking": false}}),
+            json!({"reasoning_effort": "none"}),
+            json!({"reasoning_effort": "no_think"}),
+        ] {
+            let mut req = json!({
+                "model": "hy4-flash",
+                "messages": [{"role": "user", "content": "2+2?"}],
+                "max_tokens": 32
+            });
+            for (k, v) in extra.as_object().unwrap() {
+                req[k] = v.clone();
+            }
+            let (code, body) = post(addr, "/v1/chat/completions", &req).await;
+            assert_eq!(code, 200, "{extra}: {body}");
+            assert_eq!(body["choices"][0]["message"]["content"], "4", "{extra}: {body}");
+            assert!(body["choices"][0]["message"]["reasoning_content"].is_null(), "{extra}: {body}");
+            let last_prompt = gens.lock().unwrap().last().unwrap()["prompt"].as_array().unwrap().clone();
+            assert_eq!(last_prompt.last().and_then(Value::as_u64), Some(101), "expected closed think token: {extra}");
+        }
+
+        // 4. Forced tool_choice (required + named) inserts </think:opensource><tool_calls:opensource><tool_call:opensource>...
+        let (code, _) = post(
+            addr,
+            "/v1/chat/completions",
+            &json!({
+                "model": "hy4-flash",
+                "messages": [{"role": "user", "content": "Paris?"}],
+                "tools": tools,
+                "tool_choice": "required",
+                "max_tokens": 64
+            }),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let ins = gens.lock().unwrap().last().unwrap()["insert"][0].clone();
+        assert_eq!(ins["tokens"], json!([101, 104, 102]));
+
+        // 5. thinking_budget inserts </think:opensource> (101)
+        let (code, _) = post(
+            addr,
+            "/v1/chat/completions",
+            &json!({
+                "model": "hy4-flash",
+                "messages": [{"role": "user", "content": "Think briefly"}],
+                "thinking_budget": 12,
+                "max_tokens": 64
+            }),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let ins_b = gens.lock().unwrap().last().unwrap()["insert"][0].clone();
+        assert_eq!(ins_b, json!({"after_tokens": 11, "unless_emitted": 101, "tokens": [101]}));
+
+        // 6. /tokenize agrees with /v1/chat/completions for low/max/none
+        for effort in ["low", "max", "none"] {
+            let req = json!({
+                "model": "hy4-flash",
+                "messages": [{"role": "user", "content": "hi"}],
+                "reasoning_effort": effort,
+                "max_tokens": 16
+            });
+            let (c1, b1) = post(addr, "/tokenize", &req).await;
+            let (c2, _) = post(addr, "/v1/chat/completions", &req).await;
+            assert_eq!((c1, c2), (200, 200), "{effort}: {b1}");
+            let chat_prompt = gens.lock().unwrap().last().unwrap()["prompt"].clone();
+            assert_eq!(b1["tokens"], chat_prompt, "tokenize mismatch for {effort}");
+        }
+
+        let _ = std::fs::remove_file(&sock_path);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

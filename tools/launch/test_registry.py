@@ -178,7 +178,7 @@ mkdir -p "$OUT"
 for binary in g6m4 m4sim; do
   cat > "$OUT/$binary" <<'BIN'
 #!/bin/bash
-# int4g32h int4nope G6_CP_PF_HASH2 build
+# int4g32h int4nope GR8_HY4_KV_FORMAT G6_CP_PF_HASH2 build
 # flash kv: borrow-idle, %u of
 # flash ckpt share: now
 n=1
@@ -211,7 +211,9 @@ chmod +x "$2"
                      (models.DS41, 'fp8', {'DS41_WHAT': 'sim'}),
                      (models.DS41, 'int4', {}),
                      (models.QW38, 'fp8', {}), (models.QW38, 'fp8', {'QW38_WHAT': 'sim'}),
-                     (models.QW38, 'int4', {})]
+                     (models.QW38, 'int4', {}),
+                     (models.HY4, 'fp8', {}), (models.HY4, 'int4', {}),
+                     (models.HY4, 'fp8', {'HY4_WHAT': 'sim'})]
 
             def run_case(model, fmt, changes, index):
                 out = work / ('out-' + str(index))
@@ -242,7 +244,8 @@ chmod +x "$2"
                     self.assertFalse((out / 'sampler_u01_test').exists())
                     return
                 sim_only = bool(model.build_what_env and changes.get(model.build_what_env) == 'sim')
-                binary = model.simulator if sim_only else model.engine + ('-int4' if fmt == 'int4' else '')
+                separate_int4 = fmt == 'int4' and not model.int4_runtime
+                binary = model.simulator if sim_only else model.engine + ('-int4' if separate_int4 else '')
                 content = (out / binary).read_text()
                 self.assertIn(' '.join(model.build_widths) + '|', content)
                 self.assertIn('-DPF_FC2GL=' + str(model.build_fc2gl), content)
@@ -252,7 +255,9 @@ chmod +x "$2"
                 if model.build_flags_script:
                     self.assertIn('-DDS_MHC_TRUNK_BF16', content)
                     self.assertIn('-DG6_MX=' + changes.get('DS41_MX', '48'), content)
-                self.assertEqual((out / model.simulator).exists(), fmt == 'fp8')
+                self.assertEqual((out / model.simulator).exists(), not separate_int4)
+                if model.int4_runtime:
+                    self.assertFalse((out / (model.engine + '-int4')).exists())
                 if sim_only:
                     self.assertFalse((out / model.engine).exists())
 
