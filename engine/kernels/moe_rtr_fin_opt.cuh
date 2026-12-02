@@ -1017,19 +1017,41 @@ inline bool launch_mlp(const State& s, const bind::Layer& L, const bind::K1Ovl* 
             {
                 if (k.a.M > 8)
                 {
-                    if (k.b1 <= 256) k1_tr3_fc1_ovl_nt_gs<true, K1_V(K2), K1_V(CB), 256, 2><<<(g1 < 384 ? g1 : 384), k.b1, k.sm1, st>>>(k.a);
+                    if (k.b1 <= 256)
+                    {
+                        if constexpr (!K1_V(K2)) k1_tr3_fc1_ovl_nt_gs<true, false, K1_V(CB), 256, 3><<<(g1 < 384 ? g1 : 384), k.b1, k.sm1, st>>>(k.a);
+                        else k1_tr3_fc1_ovl_nt_gs<true, true, K1_V(CB), 256, 2><<<(g1 < 384 ? g1 : 384), k.b1, k.sm1, st>>>(k.a);
+                    }
                     else k1_tr3_fc1_ovl_nt<true, K1_V(K2), 2, K1_V(CB)><<<g1, k.b1, k.sm1, st>>>(k.a);
                     if (ovl->mode == 1)
                     {
-                        if (k.a.M > 16) k1_tr3_fc2_ovl_nt_gs<true, K1_V(K2), K1_V(CB), 512, 1><<<(g2 < 384 ? g2 : 384), k.b2, k.sm2, st>>>(k.a);
-                        else k1_tr3_fc2_ovl_nt<true, K1_V(K2), 2, K1_V(CB), 512, 1><<<g2, k.b2, k.sm2, st>>>(k.a);
+                        const bool use_fc2_256 = (k.a.M <= 16) || (!K1_V(K2) && k.a.M >= 27);
+                        if (use_fc2_256) k1_tr3_fc2_ovl_nt_gs<true, K1_V(K2), K1_V(CB), 256, 2><<<(g2 < 384 ? g2 : 384), 256, static_cast<size_t>(g6mx::tiles(k.a.M) < 4 ? g6mx::tiles(k.a.M) : 4) * 2048, st>>>(k.a);
+                        else k1_tr3_fc2_ovl_nt_gs<true, K1_V(K2), K1_V(CB), 512, 1><<<(g2 < 384 ? g2 : 384), k.b2, k.sm2, st>>>(k.a);
                     }
                     return;
                 }
             }
-            if (k.b1 <= 256) k1_tr3_fc1_ovl<true, K1_V(K2), 2, K1_V(CB), 256, 2><<<g1, k.b1, k.sm1, st>>>(k.a);
+            if (k.b1 <= 256)
+            {
+                if (k.a.M <= 3) k1_tr3_fc1_ovl_gs<true, K1_V(K2), K1_V(CB), 256, 2><<<(g1 < 192 ? g1 : 192), k.b1, k.sm1, st>>>(k.a);
+                else k1_tr3_fc1_ovl<true, K1_V(K2), 2, K1_V(CB), 256, 2><<<g1, k.b1, k.sm1, st>>>(k.a);
+            }
             else k1_tr3_fc1_ovl<true, K1_V(K2), 2, K1_V(CB)><<<g1, k.b1, k.sm1, st>>>(k.a);
-            if (ovl->mode == 1) k1_tr3_fc2_ovl<true, K1_V(K2), 2, K1_V(CB)><<<g2, k.b2, k.sm2, st>>>(k.a);
+            if (ovl->mode == 1)
+            {
+                if constexpr (!K1_V(K2))
+                {
+                    if (k.a.M >= 2 && k.a.M <= 5)
+                    {
+                        K1Args a2 = k.a;
+                        if (a2.M <= 3 && a2.NS2 == 8) a2.NS2 = 2;
+                        k1_tr3_fc2_ovl<true, false, 2, K1_V(CB), 256, 4><<<a2.n_slots * a2.B * a2.NS2, 256, 2048, st>>>(a2);
+                        return;
+                    }
+                }
+                k1_tr3_fc2_ovl<true, K1_V(K2), 2, K1_V(CB)><<<g2, k.b2, k.sm2, st>>>(k.a);
+            }
         });
         cudaStreamWaitEvent(st, ovl->join, 0);
         if (ovl->mode != 1) bind::launch_k1_fc2(k, st);

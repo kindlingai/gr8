@@ -628,6 +628,65 @@ __device__ __forceinline__ void tr3_fc2_body(const K1Args& A, int plan, int unit
 
     {
         const __half* v2 = A.t_v2 + row * 3 * 128 + lane * 4;
+        if (nwarps == 8)
+        {
+            const int m = warp;
+            const bool active = ((mask >> m) & 1) != 0;
+            float v[4] = {0.f, 0.f, 0.f, 0.f};
+            if (active)
+            {
+                auto reduce_mat = [&](int mat, float (&out)[4]) {
+                    const float* gp = A.gpart + (((static_cast<size_t>(slot) * A.B + b) * 2 + mat) * GPMAX * 8) * 128 + m * 128 + lane * 4;
+                    float4 s = make_float4(0.f, 0.f, 0.f, 0.f);
+                    if (GP == 4)
+                    {
+                        float4 w[4];
+                        #pragma unroll
+                        for (int p = 0; p < 4; ++p) w[p] = __ldcg(reinterpret_cast<const float4*>(gp + static_cast<size_t>(p) * 8 * 128));
+                        #pragma unroll
+                        for (int p = 0; p < 4; ++p) { s.x += w[p].x; s.y += w[p].y; s.z += w[p].z; s.w += w[p].w; }
+                    }
+                    else if (GP == 8)
+                    {
+                        for (int p0 = 0; p0 < 8; p0 += 4)
+                        {
+                            float4 w[4];
+                            #pragma unroll
+                            for (int p = 0; p < 4; ++p) w[p] = __ldcg(reinterpret_cast<const float4*>(gp + static_cast<size_t>(p0 + p) * 8 * 128));
+                            #pragma unroll
+                            for (int p = 0; p < 4; ++p) { s.x += w[p].x; s.y += w[p].y; s.z += w[p].z; s.w += w[p].w; }
+                        }
+                    }
+                    else
+                    {
+                        for (int p = 0; p < GP; ++p)
+                        {
+                            const float4 w = __ldcg(reinterpret_cast<const float4*>(gp + static_cast<size_t>(p) * 8 * 128));
+                            s.x += w.x; s.y += w.y; s.z += w.z; s.w += w.w;
+                        }
+                    }
+                    float y[4] = {rnd_h(s.x), rnd_h(s.y), rnd_h(s.z), rnd_h(s.w)};
+                    had128(y, lane);
+                    const uint2 sr = *reinterpret_cast<const uint2*>(v2 + mat * 128);
+                    const float2 s01 = __half22float2(as_h2(sr.x)), s23 = __half22float2(as_h2(sr.y));
+                    out[0] = rnd_h(y[0] * s01.x); out[1] = rnd_h(y[1] * s01.y);
+                    out[2] = rnd_h(y[2] * s23.x); out[3] = rnd_h(y[3] * s23.y);
+                };
+                float g0[4], g1[4];
+                reduce_mat(0, g0);
+                reduce_mat(1, g1);
+                const uint2 sr = *reinterpret_cast<const uint2*>(v2 + 2 * 128);
+                const float2 s01 = __half22float2(as_h2(sr.x)), s23 = __half22float2(as_h2(sr.y));
+                v[0] = rnd_h(swiglu_f(g0[0], g1[0])) * s01.x;
+                v[1] = rnd_h(swiglu_f(g0[1], g1[1])) * s01.y;
+                v[2] = rnd_h(swiglu_f(g0[2], g1[2])) * s23.x;
+                v[3] = rnd_h(swiglu_f(g0[3], g1[3])) * s23.y;
+                had128(v, lane);
+            }
+            store_frag_row(smem, 0, m, lane, v);
+        }
+        else
+        {
         const int m = warp & 7, mat = warp >> 3;
         const bool active = ((mask >> m) & 1) != 0;
         float gu0[4] = {0.f, 0.f, 0.f, 0.f};
@@ -687,6 +746,7 @@ __device__ __forceinline__ void tr3_fc2_body(const K1Args& A, int plan, int unit
                 had128(v, lane);
             }
             store_frag_row(smem, 0, m, lane, v);
+        }
         }
     }
     __syncthreads();
@@ -1068,10 +1128,32 @@ __device__ __forceinline__ void tr3_fc2_body_nt(const K1Args& A, int ss0, int b,
                 auto reduce_mat = [&](int mat, float (&out)[4]) {
                     const float* gp = A.gpart + (((static_cast<size_t>(ss) * A.B + b) * 2 + mat) * GPMAX * 8) * 128 + m * 128 + lane * 4;
                     float4 s = make_float4(0.f, 0.f, 0.f, 0.f);
-                    for (int p = 0; p < GP; ++p)
+                    if (GP == 4)
                     {
-                        const float4 w = __ldcg(reinterpret_cast<const float4*>(gp + static_cast<size_t>(p) * 8 * 128));
-                        s.x += w.x; s.y += w.y; s.z += w.z; s.w += w.w;
+                        float4 w[4];
+                        #pragma unroll
+                        for (int p = 0; p < 4; ++p) w[p] = __ldcg(reinterpret_cast<const float4*>(gp + static_cast<size_t>(p) * 8 * 128));
+                        #pragma unroll
+                        for (int p = 0; p < 4; ++p) { s.x += w[p].x; s.y += w[p].y; s.z += w[p].z; s.w += w[p].w; }
+                    }
+                    else if (GP == 8)
+                    {
+                        for (int p0 = 0; p0 < 8; p0 += 4)
+                        {
+                            float4 w[4];
+                            #pragma unroll
+                            for (int p = 0; p < 4; ++p) w[p] = __ldcg(reinterpret_cast<const float4*>(gp + static_cast<size_t>(p0 + p) * 8 * 128));
+                            #pragma unroll
+                            for (int p = 0; p < 4; ++p) { s.x += w[p].x; s.y += w[p].y; s.z += w[p].z; s.w += w[p].w; }
+                        }
+                    }
+                    else
+                    {
+                        for (int p = 0; p < GP; ++p)
+                        {
+                            const float4 w = __ldcg(reinterpret_cast<const float4*>(gp + static_cast<size_t>(p) * 8 * 128));
+                            s.x += w.x; s.y += w.y; s.z += w.z; s.w += w.w;
+                        }
                     }
                     float y[4] = {rnd_h(s.x), rnd_h(s.y), rnd_h(s.z), rnd_h(s.w)};
                     had128(y, lane);

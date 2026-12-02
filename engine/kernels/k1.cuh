@@ -480,6 +480,33 @@ __global__ __launch_bounds__(MAXT, MINB) void k1_tr3_fc1_ovl(K1Args A)
     if (PART == 2 && blockIdx.x == 0 && threadIdx.x == 0) A.ctl[1] = plan;
 }
 
+// Grid-stride M<=8 routed fc1 (PART==2, 0-ULP exact vs k1_tr3_fc1_ovl; GB10 Suite 13: -0.23..-0.59ms/75L at M=2..3, STACK:0).
+template <bool E4, bool K2, int CB = TR3_MCG, int MAXT = 256, int MINB = 2>
+__global__ __launch_bounds__(MAXT, MINB) void k1_tr3_fc1_ovl_gs(K1Args A)
+{
+    extern __shared__ __align__(16) u32 smem[];
+    const int plan = A.ctl[0];
+    const int ups = A.B * 2 * A.KS1;
+    const int nsh = k1_nsh<true>(A);
+    const int sh_off = nsh * ups;
+    const int live = A.n_slots_dev[plan] * ups;
+    if (A.tlbw)
+    {
+        for (int s = static_cast<int>(blockIdx.x); s < A.n_slots; s += static_cast<int>(gridDim.x))
+            k1_tlbw<true>(A, plan, s + nsh);
+    }
+    for (int u = static_cast<int>(blockIdx.x); u < live; u += static_cast<int>(gridDim.x))
+    {
+        const int cta = u + sh_off;
+        int e, m, ss;
+        const int slot = cta / ups;
+        if (k1_slot<true>(A, plan, slot, e, m, ss))
+            tr3_fc1_any<E4, K2, true, CB>(A, plan, cta + (ss - slot) * ups, e, m, smem);
+        if (u + static_cast<int>(gridDim.x) < live) __syncthreads();
+    }
+    if (blockIdx.x == 0 && threadIdx.x == 0) A.ctl[1] = plan;
+}
+
 template <bool E4, bool K2, int PART, int CB = TR3_MCG, int MAXT = 1024, int MINB = 1>
 __global__ __launch_bounds__(MAXT, MINB) void k1_tr3_fc1_ovl_nt(K1Args A)
 {
@@ -538,8 +565,8 @@ __global__ __launch_bounds__(MAXT, MINB) void k1_tr3_fc1_ovl_nt_gs(K1Args A)
     if (blockIdx.x == 0 && threadIdx.x == 0) A.ctl[1] = plan;
 }
 
-template <bool E4, bool K2, int PART, int CB = TR3_MCG>
-__global__ __launch_bounds__(512, 2) void k1_tr3_fc2_ovl(K1Args A)
+template <bool E4, bool K2, int PART, int CB = TR3_MCG, int MAXT = 512, int MINB = 2>
+__global__ __launch_bounds__(MAXT, MINB) void k1_tr3_fc2_ovl(K1Args A)
 {
     extern __shared__ __align__(16) u32 smem[];
     const int plan = PART == 2 ? A.ctl[1] : A.ctl[0];
