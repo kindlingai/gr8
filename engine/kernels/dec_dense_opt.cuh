@@ -136,18 +136,10 @@ __device__ __forceinline__ void tile_part_cvt_pfb1(const uint8_t* tile, const u3
 template <int NT>
 __device__ __forceinline__ void run_part(const FPart& p, const uint8_t* tile, const u32* bf, int ts, int g0, int g1, float (&acc)[NT][4])
 {
-    if constexpr (NT >= 2)
-    {
-        if (p.codec == C_MX) gv_tile_part_pfb1<Mxfp8, NT>(tile, bf, ts, g0, g1, acc);
-        else if (p.codec == C_BF16) gv_tile_part_pfb1<Bf16w, NT>(tile, bf, ts, g0, g1, acc);
-        else tile_part_cvt_pfb1<NT>(tile, bf, ts, g0, g1, acc);
-    }
-    else
-    {
-        if (p.codec == C_MX) gv_tile_part<Mxfp8, NT>(tile, bf, ts, g0, g1, acc);
-        else if (p.codec == C_BF16) gv_tile_part<Bf16w, NT>(tile, bf, ts, g0, g1, acc);
-        else tile_part_cvt<NT>(tile, bf, ts, g0, g1, acc);
-    }
+    // r2v41 Suite 16: PFB=1 wins over PFB=2 across all M=1..48 on GB10 (REG:64 STACK:0, 0-ULP verified).
+    if (p.codec == C_MX) gv_tile_part_pfb1<Mxfp8, NT>(tile, bf, ts, g0, g1, acc);
+    else if (p.codec == C_BF16) gv_tile_part_pfb1<Bf16w, NT>(tile, bf, ts, g0, g1, acc);
+    else tile_part_cvt_pfb1<NT>(tile, bf, ts, g0, g1, acc);
 }
 
 __device__ __forceinline__ void ring_bell(const dslot::Slot& s)

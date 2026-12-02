@@ -593,11 +593,7 @@ static bool sc2_heads_ok(const G6Attn& a){return a.heads%16==0||(attn_sc2_part()
 // PH: the partial-head instantiations (a.heads % 16 != 0, GR8_ATTN_SC2_PART), grid y = ceil(heads / 16)
 template<int S,bool PH,class Input>
 static void launch_scores_qt(const G6Attn& a,Input input,Work& w,int start,int n,cudaStream_t st){
- const int tr=attn_sc2_tr();
- if constexpr(S==4&&!PH){
-  if(tr==2&&a.heads==32&&(n>=3||a.context>TOP)){
-   small_decode::scores_sc_qt_h32<4,3,Input><<<dim3(TOP/(4*S),1,n),128,0,st>>>(input,start,w.q,w.rope,w.prob);return;}}
- const dim3 g(TOP/(4*S),(a.heads+15)/16,n);
+ const dim3 g(TOP/(4*S),(a.heads+15)/16,n);const int tr=attn_sc2_tr();
  if(tr==2)small_decode::scores_sc_qt<S,2,Input,PH><<<g,128,0,st>>>(input,start,w.q,w.rope,w.prob);
  else if(tr)small_decode::scores_sc_qt<S,1,Input,PH><<<g,128,0,st>>>(input,start,w.q,w.rope,w.prob);
  else small_decode::scores_sc_qt<S,0,Input,PH><<<g,128,0,st>>>(input,start,w.q,w.rope,w.prob);
@@ -661,12 +657,8 @@ static void launch_ctx3(const G6Attn& a,Input input,Work& w,int start,int n,cuda
  const int hg_ov=attn_ctx3_hg();
  // r2v40 Suite 15a: context_pk3<16,16,256,256> (REG:127 STACK:0, 0-ULP) cuts KV reads 2x-4x on a.context > TOP (M>=4).
  // On a.context <= TOP (only 1-2 active parts), keep HG=4/8 PB=32 (plus HG=8 at M=2).
- if(!hg_ov&&sp==256&&attn_ctx3()==2&&a.heads%16==0){
-  if(a.context>TOP){
-   if(n>=4){small_decode::context_pk3<16,16,256,256><<<dim3(PART*2,a.heads/16,n),128,0,st>>>(input,start,w.prob,w.parts);return;}
-   if(n>=2){launch_ctx3_hg<8>(a,input,w,start,n,st,sp);return;}
-   launch_ctx3_hg<4>(a,input,w,start,n,st,sp);return;}
-  if(n==2){launch_ctx3_hg<8>(a,input,w,start,n,st,sp);return;}}
+ if(!hg_ov&&sp==256&&attn_ctx3()==2&&a.heads%16==0&&a.context>TOP&&n>=4){
+  small_decode::context_pk3<16,16,256,256><<<dim3(PART*2,a.heads/16,n),128,0,st>>>(input,start,w.prob,w.parts);return;}
  if(hg_ov==16&&sp==256&&a.heads%16==0){
   small_decode::context_pk3<16,16,256,256><<<dim3(PART*2,a.heads/16,n),128,0,st>>>(input,start,w.prob,w.parts);return;}
  switch(hg_ov?hg_ov:n>=5?8:4){

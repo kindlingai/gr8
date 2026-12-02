@@ -767,7 +767,7 @@ inline bool launch_o_proj(const State& s, const bind::Layer& b, const bind::Scra
     if (K16 % (8 * stock_parts) != 0) return false;
     const int nt = g6mx::tiles(M);
     const size_t smem = op_sub2_smem(stock_parts, M, nt);
-    const bool use_sub2 = (smem <= static_cast<size_t>(dtr::SMEM_MAX)) && !(stock_parts == 4 && M >= 2 && M != 4 && M != 8 && dec_dense_opt::dtrg_smem(M) <= static_cast<size_t>(dtr::SMEM_MAX));
+    const bool use_sub2 = (smem <= static_cast<size_t>(dtr::SMEM_MAX)) && !(stock_parts == 4 && M >= 8 && dec_dense_opt::dtrg_smem(M) <= static_cast<size_t>(dtr::SMEM_MAX));
     const size_t smem_gb10 = dec_dense_opt::dtrg_smem(M);
     if (!use_sub2 && smem_gb10 > static_cast<size_t>(dtr::SMEM_MAX)) return false;
 

@@ -346,10 +346,12 @@ __device__ __forceinline__ float block_sum512(float v, float* sh)
     return s;
 }
 
-__device__ __forceinline__ float cluster_sum_sq(const float (&x)[8])
+// r2v41 Suite 16: 1-CTA 768t sum of squares (8*3 warps, exact cluster_sum_sq FP32 order, zero cluster overhead).
+__device__ __forceinline__ float cta1_sum_sq(const float (&x)[8])
 {
-    __shared__ float s_w[glue::RN_T / 32];
-    __shared__ float s_c;
+    constexpr int WPC = glue::RN_T / 32;
+    __shared__ float s_w[glue::RN_CL * WPC];
+    __shared__ float s_tot;
     float s = 0.f;
     #pragma unroll
     for (int k = 0; k < 8; ++k) s += x[k] * x[k];
@@ -359,18 +361,19 @@ __device__ __forceinline__ float cluster_sum_sq(const float (&x)[8])
     __syncthreads();
     if (threadIdx.x == 0)
     {
-        float t = 0.f;
+        float total = 0.f;
         #pragma unroll
-        for (int i = 0; i < glue::RN_T / 32; ++i) t += s_w[i];
-        s_c = t;
+        for (int r = 0; r < glue::RN_CL; ++r)
+        {
+            float t = 0.f;
+            #pragma unroll
+            for (int i = 0; i < WPC; ++i) t += s_w[r * WPC + i];
+            total += t;
+        }
+        s_tot = total;
     }
-    cooperative_groups::cluster_group cl = cooperative_groups::this_cluster();
-    cl.sync();
-    float total = 0.f;
-    #pragma unroll
-    for (int i = 0; i < glue::RN_CL; ++i) total += *cl.map_shared_rank(&s_c, i);
-    cl.sync();
-    return total;
+    __syncthreads();
+    return s_tot;
 }
 
 
@@ -406,12 +409,13 @@ __device__ __forceinline__ void dsp_xfrag_put_u4(u32* xf, u32* xb, int r, int co
     if (xf) { xf[base] = o.x; xf[base + 2] = o.y; xf[base + 4] = o.z; xf[base + 6] = o.w; }
     if (xb) { xb[base] = dsp_h2_to_bf2(o.x); xb[base + 2] = dsp_h2_to_bf2(o.y); xb[base + 4] = dsp_h2_to_bf2(o.z); xb[base + 6] = dsp_h2_to_bf2(o.w); }
 }
-// Bit-exact match with glue::cluster_rms_store, fused with B=16 xfrag store (eliminates separate dsp_xfrag kernel launch).
-__device__ __forceinline__ void dsp_cluster_rms_store_xf(const float (&x)[8], const __nv_bfloat16* w, float eps,
-                                                         __half* out_row, int m, int col0, u32* xf, u32* xb)
+// r2v41 Suite 16: 1-CTA 768t bit-exact RMSNorm + fused xfrag store (0-ULP match with glue::cluster_rms_store).
+__device__ __forceinline__ void dsp_cta1_rms_store_xf(const float (&x)[8], const __nv_bfloat16* w, float eps,
+                                                      __half* out_row, int m, int col0, u32* xf, u32* xb)
 {
-    __shared__ float wsum[glue::RN_T / 32];
-    __shared__ float cta_ss;
+    constexpr int WPC = glue::RN_T / 32;
+    __shared__ float wsum[glue::RN_CL * WPC];
+    __shared__ float s_inv;
     float ss = 0.f;
     #pragma unroll
     for (int k = 0; k < 8; ++k) ss = fmaf(x[k], x[k], ss);
@@ -421,17 +425,19 @@ __device__ __forceinline__ void dsp_cluster_rms_store_xf(const float (&x)[8], co
     __syncthreads();
     if (threadIdx.x == 0)
     {
-        float t = 0.f;
+        float tot = 0.f;
         #pragma unroll
-        for (int i = 0; i < glue::RN_T / 32; ++i) t += wsum[i];
-        cta_ss = t;
+        for (int r = 0; r < glue::RN_CL; ++r)
+        {
+            float t = 0.f;
+            #pragma unroll
+            for (int i = 0; i < WPC; ++i) t += wsum[r * WPC + i];
+            tot += t;
+        }
+        s_inv = rsqrtf(tot * (1.f / HID) + eps);
     }
-    cooperative_groups::cluster_group cl = cooperative_groups::this_cluster();
-    cl.sync();
-    float tot = 0.f;
-    #pragma unroll
-    for (int r = 0; r < glue::RN_CL; ++r) tot += *cl.map_shared_rank(&cta_ss, r);
-    const float inv = rsqrtf(tot * (1.f / HID) + eps);
+    __syncthreads();
+    const float inv = s_inv;
     uint4 wv = *reinterpret_cast<const uint4*>(w + col0);
     float wf[8];
     glue::bf16x8_to_f(wv, wf);
@@ -442,40 +448,29 @@ __device__ __forceinline__ void dsp_cluster_rms_store_xf(const float (&x)[8], co
     o.w = dsp_pack_h2(x[6] * inv * wf[6], x[7] * inv * wf[7]);
     *reinterpret_cast<uint4*>(out_row + col0) = o;
     dsp_xfrag_put_u4(xf, xb, m, col0, HID, o);
-    cl.sync();
 }
 
-// Fused peer-tail wait for DSpine cluster kernels (exact #582 glue.cuh cluster-acquire pattern; 0-ULP bit-exact)
-__device__ __forceinline__ void dsp_cluster_wait(const g6::FabricDev& f, u64 step, int c, size_t payload, unsigned wait_code)
+// Fused peer-tail wait for 1-CTA 768t DSpine kernels (zero cluster barrier overhead; 0-ULP bit-exact).
+__device__ __forceinline__ void dsp_cta1_wait(const g6::FabricDev& f, u64 step, int c, size_t payload, unsigned wait_code)
 {
     if (!wait_code) return;
     const u64 seq = g6::coll_seq(step, c, f.ncoll);
-    const cooperative_groups::cluster_group cl = cooperative_groups::this_cluster();
-    if (cl.block_rank() == 0)
-        glue::wait_peers(f, step, c, seq, payload, wait_code, blockIdx.y == 0);
-    cl.sync();
-    if (cl.block_rank() != 0)
-    {
-        const int p = threadIdx.x;
-        if (p < f.nr && p != f.rank)
-            (void)glue::ld_acquire_sys(reinterpret_cast<const u64*>(glue::peer_slot(f, step, c, p) + payload));
-        __syncthreads();
-    }
+    glue::wait_peers(f, step, c, seq, payload, wait_code, blockIdx.x == 0);
 }
 
-// collective 0: fc slices [B][NFR] fp32 -> full rows -> hidden_norm -> fp16 + fused xfrag. grid (RN_CL, B), block RN_T
+// collective 0: fc slices [B][NFR] fp32 -> full rows -> hidden_norm -> fp16 + fused xfrag. grid B, block 768
 struct CtxArgs { g6::FabricDev f; const u64* stepp; int c; const __nv_bfloat16* w; __half* out; u32* xf; u32* xb; float eps; size_t wait_bytes = 0; unsigned wait_code = 0; };
-__global__ void __cluster_dims__(glue::RN_CL, 1, 1) __launch_bounds__(glue::RN_T) k_ctx_norm(CtxArgs a)
+__global__ void __launch_bounds__(glue::RN_CL * glue::RN_T, 2) k_ctx_norm(CtxArgs a)
 {
     const u64 step = *a.stepp;
-    dsp_cluster_wait(a.f, step, a.c, a.wait_bytes, a.wait_code);
-    const int m = blockIdx.y, col0 = blockIdx.x * glue::RN_COLS + threadIdx.x * 8;
+    dsp_cta1_wait(a.f, step, a.c, a.wait_bytes, a.wait_code);
+    const int m = blockIdx.x, col0 = threadIdx.x * 8;
     const int p = col0 / NFR, lc = col0 % NFR;
     const char* src = glue::peer_slot(a.f, step, a.c, p) + ((size_t)m * NFR + lc) * 4;
     const float4 v0 = __ldcv(reinterpret_cast<const float4*>(src)), v1 = __ldcv(reinterpret_cast<const float4*>(src) + 1);
     constexpr float u = 1.f / FEAT_SCALE;
     float x[8] = {v0.x * u, v0.y * u, v0.z * u, v0.w * u, v1.x * u, v1.y * u, v1.z * u, v1.w * u};
-    dsp_cluster_rms_store_xf(x, a.w, a.eps, a.out + (size_t)m * HID, m, col0, a.xf, a.xb);
+    dsp_cta1_rms_store_xf(x, a.w, a.eps, a.out + (size_t)m * HID, m, col0, a.xf, a.xb);
 }
 
 __device__ __forceinline__ void rope_cs(int pos, int d, float theta, float& c, float& s)
@@ -678,28 +673,61 @@ struct ArConvNormArgs
     unsigned wait_code = 0;
     const uint8_t* is_anchor = nullptr;
 };
-__global__ void __cluster_dims__(glue::RN_CL, 1, 1) __launch_bounds__(glue::RN_T) k_ar_conv_norm(ArConvNormArgs a)
+__global__ void __launch_bounds__(glue::RN_CL * glue::RN_T, 2) k_ar_conv_norm(ArConvNormArgs a)
 {
     const u64 step = *a.stepp;
-    dsp_cluster_wait(a.f, step, a.c, a.wait_bytes, a.wait_code);
-    const int m = blockIdx.y;
+    dsp_cta1_wait(a.f, step, a.c, a.wait_bytes, a.wait_code);
+    const int m = blockIdx.x;
     const bool has_prev = a.is_anchor ? (a.is_anchor[m] == 0) : (m > 0);
-    const int col0 = blockIdx.x * glue::RN_COLS + threadIdx.x * 8, g = col0 / GS;
+    const int col0 = threadIdx.x * 8, g = col0 / GS;
     float y[8] = {}, yp[8] = {};
-    for (int p = 0; p < a.f.nr; ++p)
+    if (a.f.nr == g6nr::NR)
     {
-        const char* sl = glue::peer_slot(a.f, step, a.c, p);
-        float b[8];
-        glue::bf16x8_to_f(__ldcv(reinterpret_cast<const uint4*>(sl + ((size_t)m * HID + col0) * 2)), b);
+        const size_t off0 = ((size_t)m * HID + col0) * 2;
+        uint4 v[g6nr::NR];
         #pragma unroll
-        for (int k = 0; k < 8; ++k) y[k] += b[k];
+        for (int p = 0; p < g6nr::NR; ++p)
+            v[p] = __ldcv(reinterpret_cast<const uint4*>(glue::peer_slot(a.f, step, a.c, p) + off0));
+        #pragma unroll
+        for (int p = 0; p < g6nr::NR; ++p)
+        {
+            float b[8];
+            glue::bf16x8_to_f(v[p], b);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) y[k] += b[k];
+        }
         if (has_prev)
         {
-            glue::bf16x8_to_f(__ldcv(reinterpret_cast<const uint4*>(sl + ((size_t)(m - 1) * HID + col0) * 2)), b);
+            const size_t off1 = ((size_t)(m - 1) * HID + col0) * 2;
+            uint4 vp[g6nr::NR];
             #pragma unroll
-            for (int k = 0; k < 8; ++k) yp[k] += b[k];
+            for (int p = 0; p < g6nr::NR; ++p)
+                vp[p] = __ldcv(reinterpret_cast<const uint4*>(glue::peer_slot(a.f, step, a.c, p) + off1));
+            #pragma unroll
+            for (int p = 0; p < g6nr::NR; ++p)
+            {
+                float b[8];
+                glue::bf16x8_to_f(vp[p], b);
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) yp[k] += b[k];
+            }
         }
     }
+    else
+        for (int p = 0; p < a.f.nr; ++p)
+        {
+            const char* sl = glue::peer_slot(a.f, step, a.c, p);
+            float b[8];
+            glue::bf16x8_to_f(__ldcv(reinterpret_cast<const uint4*>(sl + ((size_t)m * HID + col0) * 2)), b);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) y[k] += b[k];
+            if (has_prev)
+            {
+                glue::bf16x8_to_f(__ldcv(reinterpret_cast<const uint4*>(sl + ((size_t)(m - 1) * HID + col0) * 2)), b);
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) yp[k] += b[k];
+            }
+        }
     const float* dl = a.dlt + (size_t)m * CPO + 2 * NG;
     const __nv_bfloat16* b0 = a.base + 2 * HID + col0;
     const __nv_bfloat16* b1 = a.base + 3 * HID + col0;
@@ -715,7 +743,7 @@ __global__ void __cluster_dims__(glue::RN_CL, 1, 1) __launch_bounds__(glue::RN_T
     }
     r[0] = make_float4(x[0], x[1], x[2], x[3]);
     r[1] = make_float4(x[4], x[5], x[6], x[7]);
-    dsp_cluster_rms_store_xf(x, a.w, a.eps, a.out + (size_t)m * HID, m, col0, a.xf, a.xb);
+    dsp_cta1_rms_store_xf(x, a.w, a.eps, a.out + (size_t)m * HID, m, col0, a.xf, a.xb);
 }
 
 // MLP all-reduce + side-1 causal conv finish + residual add -> pre_inj / rms_buf / norm2_out / x_br. grid (RN_CL, B), block RN_T
@@ -738,28 +766,61 @@ struct ArConvPreBridgeArgs
     unsigned wait_code = 0;
     const uint8_t* is_anchor = nullptr;
 };
-__global__ void __cluster_dims__(glue::RN_CL, 1, 1) __launch_bounds__(glue::RN_T) k_ar_conv_pre_bridge(ArConvPreBridgeArgs a)
+__global__ void __launch_bounds__(glue::RN_CL * glue::RN_T, 2) k_ar_conv_pre_bridge(ArConvPreBridgeArgs a)
 {
     const u64 step = *a.stepp;
-    dsp_cluster_wait(a.f, step, a.c, a.wait_bytes, a.wait_code);
-    const int m = blockIdx.y;
+    dsp_cta1_wait(a.f, step, a.c, a.wait_bytes, a.wait_code);
+    const int m = blockIdx.x;
     const bool has_prev = a.is_anchor ? (a.is_anchor[m] == 0) : (m > 0);
-    const int col0 = blockIdx.x * glue::RN_COLS + threadIdx.x * 8, g = col0 / GS;
+    const int col0 = threadIdx.x * 8, g = col0 / GS;
     float y[8] = {}, yp[8] = {};
-    for (int p = 0; p < a.f.nr; ++p)
+    if (a.f.nr == g6nr::NR)
     {
-        const char* sl = glue::peer_slot(a.f, step, a.c, p);
-        float b[8];
-        glue::bf16x8_to_f(__ldcv(reinterpret_cast<const uint4*>(sl + ((size_t)m * HID + col0) * 2)), b);
+        const size_t off0 = ((size_t)m * HID + col0) * 2;
+        uint4 v[g6nr::NR];
         #pragma unroll
-        for (int k = 0; k < 8; ++k) y[k] += b[k];
+        for (int p = 0; p < g6nr::NR; ++p)
+            v[p] = __ldcv(reinterpret_cast<const uint4*>(glue::peer_slot(a.f, step, a.c, p) + off0));
+        #pragma unroll
+        for (int p = 0; p < g6nr::NR; ++p)
+        {
+            float b[8];
+            glue::bf16x8_to_f(v[p], b);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) y[k] += b[k];
+        }
         if (has_prev)
         {
-            glue::bf16x8_to_f(__ldcv(reinterpret_cast<const uint4*>(sl + ((size_t)(m - 1) * HID + col0) * 2)), b);
+            const size_t off1 = ((size_t)(m - 1) * HID + col0) * 2;
+            uint4 vp[g6nr::NR];
             #pragma unroll
-            for (int k = 0; k < 8; ++k) yp[k] += b[k];
+            for (int p = 0; p < g6nr::NR; ++p)
+                vp[p] = __ldcv(reinterpret_cast<const uint4*>(glue::peer_slot(a.f, step, a.c, p) + off1));
+            #pragma unroll
+            for (int p = 0; p < g6nr::NR; ++p)
+            {
+                float b[8];
+                glue::bf16x8_to_f(vp[p], b);
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) yp[k] += b[k];
+            }
         }
     }
+    else
+        for (int p = 0; p < a.f.nr; ++p)
+        {
+            const char* sl = glue::peer_slot(a.f, step, a.c, p);
+            float b[8];
+            glue::bf16x8_to_f(__ldcv(reinterpret_cast<const uint4*>(sl + ((size_t)m * HID + col0) * 2)), b);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) y[k] += b[k];
+            if (has_prev)
+            {
+                glue::bf16x8_to_f(__ldcv(reinterpret_cast<const uint4*>(sl + ((size_t)(m - 1) * HID + col0) * 2)), b);
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) yp[k] += b[k];
+            }
+        }
     const float* dl = a.dlt + (size_t)m * CPO + 2 * NG;
     const __nv_bfloat16* b0 = a.base + 2 * HID + col0;
     const __nv_bfloat16* b1 = a.base + 3 * HID + col0;
@@ -780,7 +841,7 @@ __global__ void __cluster_dims__(glue::RN_CL, 1, 1) __launch_bounds__(glue::RN_T
         float4* pi = reinterpret_cast<float4*>(a.pre_inj + (size_t)m * HID + col0);
         pi[0] = r[0]; pi[1] = r[1];
     }
-    const float ss = cluster_sum_sq(x);
+    const float ss = cta1_sum_sq(x);
     const float rms = sqrtf(fmaxf(ss * (1.f / HID), 1e-12f));
     const float inv = 1.f / (rms + a.br_eps);
     uint4 o;
@@ -790,7 +851,7 @@ __global__ void __cluster_dims__(glue::RN_CL, 1, 1) __launch_bounds__(glue::RN_T
     o.w = dsp_pack_h2(x[6] * inv, x[7] * inv);
     *reinterpret_cast<uint4*>(a.x_br + (size_t)m * HID + col0) = o;
     dsp_xfrag_put_u4(a.xf, a.xb, m, col0, HID, o);
-    if (blockIdx.x == 0 && threadIdx.x == 0)
+    if (threadIdx.x == 0)
     {
         a.rms_buf[m] = rms;
         if (a.norm2_out) a.norm2_out[m] = ss;
@@ -812,25 +873,42 @@ struct ArNormArgs
     size_t wait_bytes = 0;
     unsigned wait_code = 0;
 };
-__global__ void __cluster_dims__(glue::RN_CL, 1, 1) __launch_bounds__(glue::RN_T) k_ar_norm(ArNormArgs a)
+__global__ void __launch_bounds__(glue::RN_CL * glue::RN_T, 2) k_ar_norm(ArNormArgs a)
 {
     const u64 step = *a.stepp;
-    dsp_cluster_wait(a.f, step, a.c, a.wait_bytes, a.wait_code);
-    const int m = blockIdx.y, col0 = blockIdx.x * glue::RN_COLS + threadIdx.x * 8;
+    dsp_cta1_wait(a.f, step, a.c, a.wait_bytes, a.wait_code);
+    const int m = blockIdx.x, col0 = threadIdx.x * 8;
     float4* r = reinterpret_cast<float4*>(a.resid + (size_t)m * HID + col0);
     const float4 r0 = r[0], r1 = r[1];
     float x[8] = {r0.x, r0.y, r0.z, r0.w, r1.x, r1.y, r1.z, r1.w};
-    for (int p = 0; p < a.f.nr; ++p)
+    if (a.f.nr == g6nr::NR)
     {
-        const char* sl = glue::peer_slot(a.f, step, a.c, p);
-        float b[8];
-        glue::bf16x8_to_f(__ldcv(reinterpret_cast<const uint4*>(sl + ((size_t)m * HID + col0) * 2)), b);
+        const size_t off = ((size_t)m * HID + col0) * 2;
+        uint4 v[g6nr::NR];
         #pragma unroll
-        for (int k = 0; k < 8; ++k) x[k] += b[k];
+        for (int p = 0; p < g6nr::NR; ++p)
+            v[p] = __ldcv(reinterpret_cast<const uint4*>(glue::peer_slot(a.f, step, a.c, p) + off));
+        #pragma unroll
+        for (int p = 0; p < g6nr::NR; ++p)
+        {
+            float b[8];
+            glue::bf16x8_to_f(v[p], b);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) x[k] += b[k];
+        }
     }
+    else
+        for (int p = 0; p < a.f.nr; ++p)
+        {
+            const char* sl = glue::peer_slot(a.f, step, a.c, p);
+            float b[8];
+            glue::bf16x8_to_f(__ldcv(reinterpret_cast<const uint4*>(sl + ((size_t)m * HID + col0) * 2)), b);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) x[k] += b[k];
+        }
     r[0] = make_float4(x[0], x[1], x[2], x[3]);
     r[1] = make_float4(x[4], x[5], x[6], x[7]);
-    dsp_cluster_rms_store_xf(x, a.w, a.eps, a.out + (size_t)m * HID, m, col0, a.xf, a.xb);
+    dsp_cta1_rms_store_xf(x, a.w, a.eps, a.out + (size_t)m * HID, m, col0, a.xf, a.xb);
 }
 
 // SiLU(gate) * up fused with B=16 xfrag write. grid (NIR / 256, B), block 256
@@ -862,22 +940,39 @@ struct ArPreBridgeArgs
     size_t wait_bytes = 0;
     unsigned wait_code = 0;
 };
-__global__ void __cluster_dims__(glue::RN_CL, 1, 1) __launch_bounds__(glue::RN_T) k_ar_pre_bridge(ArPreBridgeArgs a)
+__global__ void __launch_bounds__(glue::RN_CL * glue::RN_T, 2) k_ar_pre_bridge(ArPreBridgeArgs a)
 {
     const u64 step = *a.stepp;
-    dsp_cluster_wait(a.f, step, a.c, a.wait_bytes, a.wait_code);
-    const int m = blockIdx.y, col0 = blockIdx.x * glue::RN_COLS + threadIdx.x * 8;
+    dsp_cta1_wait(a.f, step, a.c, a.wait_bytes, a.wait_code);
+    const int m = blockIdx.x, col0 = threadIdx.x * 8;
     float4* r = reinterpret_cast<float4*>(a.resid + (size_t)m * HID + col0);
     const float4 r0 = r[0], r1 = r[1];
     float x[8] = {r0.x, r0.y, r0.z, r0.w, r1.x, r1.y, r1.z, r1.w};
-    for (int p = 0; p < a.f.nr; ++p)
+    if (a.f.nr == g6nr::NR)
     {
-        const char* sl = glue::peer_slot(a.f, step, a.c, p);
-        float b[8];
-        glue::bf16x8_to_f(__ldcv(reinterpret_cast<const uint4*>(sl + ((size_t)m * HID + col0) * 2)), b);
+        const size_t off = ((size_t)m * HID + col0) * 2;
+        uint4 v[g6nr::NR];
         #pragma unroll
-        for (int k = 0; k < 8; ++k) x[k] += b[k];
+        for (int p = 0; p < g6nr::NR; ++p)
+            v[p] = __ldcv(reinterpret_cast<const uint4*>(glue::peer_slot(a.f, step, a.c, p) + off));
+        #pragma unroll
+        for (int p = 0; p < g6nr::NR; ++p)
+        {
+            float b[8];
+            glue::bf16x8_to_f(v[p], b);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) x[k] += b[k];
+        }
     }
+    else
+        for (int p = 0; p < a.f.nr; ++p)
+        {
+            const char* sl = glue::peer_slot(a.f, step, a.c, p);
+            float b[8];
+            glue::bf16x8_to_f(__ldcv(reinterpret_cast<const uint4*>(sl + ((size_t)m * HID + col0) * 2)), b);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) x[k] += b[k];
+        }
     r[0] = make_float4(x[0], x[1], x[2], x[3]);
     r[1] = make_float4(x[4], x[5], x[6], x[7]);
     if (a.pre_inj)
@@ -885,7 +980,7 @@ __global__ void __cluster_dims__(glue::RN_CL, 1, 1) __launch_bounds__(glue::RN_T
         float4* pi = reinterpret_cast<float4*>(a.pre_inj + (size_t)m * HID + col0);
         pi[0] = r[0]; pi[1] = r[1];
     }
-    const float ss = cluster_sum_sq(x);
+    const float ss = cta1_sum_sq(x);
     const float rms = sqrtf(fmaxf(ss * (1.f / HID), 1e-12f));
     const float inv = 1.f / (rms + a.br_eps);
     uint4 o;
@@ -895,7 +990,7 @@ __global__ void __cluster_dims__(glue::RN_CL, 1, 1) __launch_bounds__(glue::RN_T
     o.w = dsp_pack_h2(x[6] * inv, x[7] * inv);
     *reinterpret_cast<uint4*>(a.x_br + (size_t)m * HID + col0) = o;
     dsp_xfrag_put_u4(a.xf, a.xb, m, col0, HID, o);
-    if (blockIdx.x == 0 && threadIdx.x == 0)
+    if (threadIdx.x == 0)
     {
         a.rms_buf[m] = rms;
         if (a.norm2_out) a.norm2_out[m] = ss;
@@ -1009,9 +1104,9 @@ struct WriteNormArgs
     float eps;
     const uint8_t* is_anchor = nullptr;
 };
-__global__ void __cluster_dims__(glue::RN_CL, 1, 1) __launch_bounds__(glue::RN_T) k_write_norm(WriteNormArgs a)
+__global__ void __launch_bounds__(glue::RN_CL * glue::RN_T, 2) k_write_norm(WriteNormArgs a)
 {
-    const int m = blockIdx.y, col0 = blockIdx.x * glue::RN_COLS + threadIdx.x * 8;
+    const int m = blockIdx.x, col0 = threadIdx.x * 8;
     const bool has_prev = a.is_anchor ? (a.is_anchor[m] == 0) : (m > 0);
     float4* r = reinterpret_cast<float4*>(a.resid + (size_t)m * HID + col0);
     const float4 r0 = r[0], r1 = r[1];
@@ -1026,7 +1121,7 @@ __global__ void __cluster_dims__(glue::RN_CL, 1, 1) __launch_bounds__(glue::RN_T
         r[0] = make_float4(x[0], x[1], x[2], x[3]);
         r[1] = make_float4(x[4], x[5], x[6], x[7]);
     }
-    dsp_cluster_rms_store_xf(x, a.w, a.eps, a.out + (size_t)m * HID, m, col0, a.xf, a.xb);
+    dsp_cta1_rms_store_xf(x, a.w, a.eps, a.out + (size_t)m * HID, m, col0, a.xf, a.xb);
 }
 
 // Exact 2-pass 2048-bin histogram top-16 per row (100% bit-exact match with dflk::k_top_local, ~5x faster).
@@ -3720,7 +3815,7 @@ inline void dsp_build(Dsp& D, const Model& main, const Find& find, const DspMeta
         return static_cast<const __nv_bfloat16*>(t.p);
     };
 
-    gv("D.fc.gv", 2, 8, D.xf_feat, D.xb_feat, D.fco, gv::O_F32, NT * HID, NFR, D.fc);
+    gv("D.fc.gv", 1, 16, D.xf_feat, D.xb_feat, D.fco, gv::O_F32, NT * HID, NFR, D.fc);
     D.hnorm = vec("D.hidden_norm", HID);
     D.norm = vec("D.norm", HID);
     for (int j = 0; j < D.nl; ++j)
@@ -3737,13 +3832,13 @@ inline void dsp_build(Dsp& D, const Model& main, const Find& find, const DspMeta
             y.abase = vec(p + "aconv.base", 4 * HID);
             y.mbase = vec(p + "mconv.base", 4 * HID);
         }
-        gv(p + "q.gv", 2, 8, qxf, qxb, D.q, gv::O_F16, HID, NHR * HD, y.q);
+        gv(p + "q.gv", 1, 16, qxf, qxb, D.q, gv::O_F16, HID, NHR * HD, y.q);
         gv(p + "kv.gv", 1, 16, qxf, qxb, D.kvq, gv::O_F16, HID, 2 * NKR * HD, y.kv);
-        gv(p + "o.gv", 4, 4, D.xf_ao, D.xb_ao, D.part, gv::O_BF16, NHR * HD, HID, y.o);
-        gv(p + "gu.gv", 4, 4, qxf, qxb, D.guo, gv::O_F16, HID, 2 * NIR, y.gu);
-        gv(p + "down.gv", 4, 4, D.xf_act, D.xb_act, D.part, gv::O_BF16, NIR, HID, y.down);
+        gv(p + "o.gv", 2, 8, D.xf_ao, D.xb_ao, D.part, gv::O_BF16, NHR * HD, HID, y.o);
+        gv(p + "gu.gv", 2, 16, qxf, qxb, D.guo, gv::O_F16, HID, 2 * NIR, y.gu);
+        gv(p + "down.gv", 2, 16, D.xf_act, D.xb_act, D.part, gv::O_BF16, NIR, HID, y.down);
         gv(p + "read.gv", 1, 16, D.xf_x, D.xb_x, D.br_read, gv::O_F32, HID, CODE_C, y.read);
-        gv(p + "write.gv", 2, 4, D.xf_br, D.xb_br, D.br_delta, gv::O_F32, CODE_R, HID, y.write);
+        gv(p + "write.gv", 2, 8, D.xf_br, D.xb_br, D.br_delta, gv::O_F32, CODE_R, HID, y.write);
         y.in_norm = vec(p + "in_norm", HID);
         y.post_norm = vec(p + "post_norm", HID);
         y.q_norm = vec(p + "q_norm", HD);
@@ -4358,12 +4453,12 @@ inline void dsp_consume_mlp_bridge(Dsp& D, int j, const __nv_bfloat16* next_norm
     if (!D.fuse_wait) dsp_wait(D, c, wb, st);
     const bool is_last = (j == D.nl - 1);
     if (D.has_conv)
-        dspk::k_ar_conv_pre_bridge<<<dim3(glue::RN_CL, B), glue::RN_T, 0, st>>>(
+        dspk::k_ar_conv_pre_bridge<<<B, glue::RN_CL * glue::RN_T, 0, st>>>(
             dspk::ArConvPreBridgeArgs{D.f, D.stepp, c, D.dlt_m, D.ly[j].mbase, D.resid, is_last ? D.pre_inj : nullptr,
                                       D.rms_buf, is_last ? D.norm2_pre : nullptr, D.x_br, D.xf_x, D.xb_x, D.br_eps,
                                       D.fuse_wait ? wb : 0, D.fuse_wait ? dsp::ERR : 0u});
     else
-        dspk::k_ar_pre_bridge<<<dim3(glue::RN_CL, B), glue::RN_T, 0, st>>>(
+        dspk::k_ar_pre_bridge<<<B, glue::RN_CL * glue::RN_T, 0, st>>>(
             dspk::ArPreBridgeArgs{D.f, D.stepp, c, D.resid, is_last ? D.pre_inj : nullptr, D.rms_buf,
                                   is_last ? D.norm2_pre : nullptr, D.x_br, D.xf_x, D.xb_x, D.br_eps,
                                   D.fuse_wait ? wb : 0, D.fuse_wait ? dsp::ERR : 0u});
@@ -4374,7 +4469,7 @@ inline void dsp_consume_mlp_bridge(Dsp& D, int j, const __nv_bfloat16* next_norm
     const bool fuse_head_xf = is_last && !D.head2_on && D.head.xf_h.on;
     u32* wn_xf = is_last ? (fuse_head_xf ? D.head.xf_h.f16 : nullptr) : D.xf_x;
     u32* wn_xb = is_last ? (fuse_head_xf ? D.head.xf_h.bf16 : nullptr) : D.xb_x;
-    dspk::k_write_norm<<<dim3(glue::RN_CL, B), glue::RN_T, 0, st>>>(
+    dspk::k_write_norm<<<B, glue::RN_CL * glue::RN_T, 0, st>>>(
         dspk::WriteNormArgs{D.resid, D.rms_buf, D.br_delta, next_norm, D.x, wn_xf, wn_xb, D.eps});
 }
 
@@ -4394,7 +4489,7 @@ inline void dsp_ctx_store(Dsp& D, int c, cudaStream_t st)
     using namespace dsp;
     const size_t wb = (size_t)B * NFR * 4;
     if (!D.fuse_wait) dsp_wait(D, c, wb, st);
-    dspk::k_ctx_norm<<<dim3(glue::RN_CL, B), glue::RN_T, 0, st>>>(dspk::CtxArgs{D.f, D.stepp, c, D.hnorm, D.ctxn, D.xf_ctxn, D.xb_ctxn, D.eps, D.fuse_wait ? wb : 0, D.fuse_wait ? dsp::ERR : 0u});
+    dspk::k_ctx_norm<<<B, glue::RN_CL * glue::RN_T, 0, st>>>(dspk::CtxArgs{D.f, D.stepp, c, D.hnorm, D.ctxn, D.xf_ctxn, D.xb_ctxn, D.eps, D.fuse_wait ? wb : 0, D.fuse_wait ? dsp::ERR : 0u});
     dspk::KvArgs ka{};
     for (int j = 0; j < D.nl; ++j)
     {
@@ -4428,7 +4523,7 @@ inline void dsp_phase(Dsp& D, int p, cudaStream_t st, bool query = true)
 #ifdef DEC_SLOT
             ea.M = B; ea.xf16 = D.xf_x; ea.xbf16 = D.xb_x;
 #endif
-            glue::k_embed_norm<<<dim3(glue::RN_CL, B), glue::RN_T, 0, st>>>(ea);
+            glue::k_embed_norm_1cta<<<B, glue::RN_CL * glue::RN_T, 0, st>>>(ea);
             dsp_attn_pre(D, 0, st);
         }
         return;
@@ -4443,7 +4538,7 @@ inline void dsp_phase(Dsp& D, int p, cudaStream_t st, bool query = true)
         // R2v4 bit-exact RDMA overlap #2: only store Layer 0 ctx KV before Layer 0 attn; pipeline Layers 1..L-1 kvc under attn ARs
         const size_t wb0 = (size_t)B * NFR * 4;
         if (!D.fuse_wait) dsp_wait(D, 0, wb0, st);
-        dspk::k_ctx_norm<<<dim3(glue::RN_CL, B), glue::RN_T, 0, st>>>(dspk::CtxArgs{D.f, D.stepp, 0, D.hnorm, D.ctxn, D.xf_ctxn, D.xb_ctxn, D.eps, D.fuse_wait ? wb0 : 0, D.fuse_wait ? dsp::ERR : 0u});
+        dspk::k_ctx_norm<<<B, glue::RN_CL * glue::RN_T, 0, st>>>(dspk::CtxArgs{D.f, D.stepp, 0, D.hnorm, D.ctxn, D.xf_ctxn, D.xb_ctxn, D.eps, D.fuse_wait ? wb0 : 0, D.fuse_wait ? dsp::ERR : 0u});
         dsp_ctx_store_layer(D, 0, st);
         dsp_attn_post(D, 0, st);
         if (D.nl > 1) dsp_ctx_store_layer(D, 1, st);
@@ -4457,11 +4552,11 @@ inline void dsp_phase(Dsp& D, int p, cudaStream_t st, bool query = true)
             const size_t wb = dsp_payload(D, p - 1);
             if (!D.fuse_wait) dsp_wait(D, p - 1, wb, st);
             if (D.has_conv)
-                dspk::k_ar_conv_norm<<<dim3(glue::RN_CL, B), glue::RN_T, 0, st>>>(
+                dspk::k_ar_conv_norm<<<B, glue::RN_CL * glue::RN_T, 0, st>>>(
                     dspk::ArConvNormArgs{D.f, D.stepp, p - 1, D.dlt_a, D.ly[j].abase, D.resid, D.ly[j].post_norm, D.x, D.xf_x, D.xb_x, D.eps,
                                          D.fuse_wait ? wb : 0, D.fuse_wait ? dsp::ERR : 0u});
             else
-                dspk::k_ar_norm<<<dim3(glue::RN_CL, B), glue::RN_T, 0, st>>>(
+                dspk::k_ar_norm<<<B, glue::RN_CL * glue::RN_T, 0, st>>>(
                     dspk::ArNormArgs{D.f, D.stepp, p - 1, D.resid, D.ly[j].post_norm, D.x, D.xf_x, D.xb_x, D.eps,
                                      D.fuse_wait ? wb : 0, D.fuse_wait ? dsp::ERR : 0u});
             dsp_mlp(D, j, st);
@@ -4711,12 +4806,12 @@ inline void dsp_batch_consume_mlp_bridge(Dsp& D, int j, const __nv_bfloat16* nex
     if (!D.fuse_wait) dsp_wait(D, c, wb, st);
     const bool is_last = (j == D.nl - 1);
     if (D.has_conv)
-        dspk::k_ar_conv_pre_bridge<<<dim3(glue::RN_CL, mb_eff), glue::RN_T, 0, st>>>(
+        dspk::k_ar_conv_pre_bridge<<<mb_eff, glue::RN_CL * glue::RN_T, 0, st>>>(
             dspk::ArConvPreBridgeArgs{D.f, D.stepp, c, B_.dlt_m, D.ly[j].mbase, B_.resid, is_last ? B_.pre_inj : nullptr,
                                       B_.rms_buf, is_last ? B_.norm2_pre : nullptr, B_.x_br, B_.xf_x, B_.xb_x, D.br_eps,
                                       D.fuse_wait ? wb : 0, D.fuse_wait ? dsp::ERR : 0u, B_.is_anchor});
     else
-        dspk::k_ar_pre_bridge<<<dim3(glue::RN_CL, mb_eff), glue::RN_T, 0, st>>>(
+        dspk::k_ar_pre_bridge<<<mb_eff, glue::RN_CL * glue::RN_T, 0, st>>>(
             dspk::ArPreBridgeArgs{D.f, D.stepp, c, B_.resid, is_last ? B_.pre_inj : nullptr, B_.rms_buf,
                                   is_last ? B_.norm2_pre : nullptr, B_.x_br, B_.xf_x, B_.xb_x, D.br_eps,
                                   D.fuse_wait ? wb : 0, D.fuse_wait ? dsp::ERR : 0u});
@@ -4728,7 +4823,7 @@ inline void dsp_batch_consume_mlp_bridge(Dsp& D, int j, const __nv_bfloat16* nex
     const bool fuse_head_xf = is_last && B_.head.xf_h.on;
     u32* wn_xf = is_last ? (fuse_head_xf ? B_.head.xf_h.f16 : nullptr) : B_.xf_x;
     u32* wn_xb = is_last ? (fuse_head_xf ? B_.head.xf_h.bf16 : nullptr) : B_.xb_x;
-    dspk::k_write_norm<<<dim3(glue::RN_CL, mb_eff), glue::RN_T, 0, st>>>(
+    dspk::k_write_norm<<<mb_eff, glue::RN_CL * glue::RN_T, 0, st>>>(
         dspk::WriteNormArgs{B_.resid, B_.rms_buf, B_.br_delta, next_norm, B_.x, wn_xf, wn_xb, D.eps, B_.is_anchor});
 }
 inline void dsp_batch_step(Dsp& D, cudaStream_t st, bool query = true, int mb_eff = dsp::MB, DspProf* prof = nullptr)
@@ -4757,14 +4852,14 @@ inline void dsp_batch_step(Dsp& D, cudaStream_t st, bool query = true, int mb_ef
 #ifdef DEC_SLOT
         ea.M = mb_eff; ea.xf16 = B_.xf_x; ea.xbf16 = B_.xb_x;
 #endif
-        glue::k_embed_norm<<<dim3(glue::RN_CL, mb_eff), glue::RN_T, 0, st>>>(ea);
+        glue::k_embed_norm_1cta<<<mb_eff, glue::RN_CL * glue::RN_T, 0, st>>>(ea);
         dsp_batch_attn_pre(D, 0, st, mb_eff);
     }
     if (prof) prof->mark(st);
     // Phase 1: wait c=0 -> ctx_norm -> kvc + kv store
     const size_t wb0 = dsp_batch_payload(D, 0, mb_eff);
     if (!D.fuse_wait) dsp_wait(D, 0, wb0, st);
-    dspk::k_ctx_norm<<<dim3(glue::RN_CL, mb_eff), glue::RN_T, 0, st>>>(
+    dspk::k_ctx_norm<<<mb_eff, glue::RN_CL * glue::RN_T, 0, st>>>(
         dspk::CtxArgs{D.f, D.stepp, 0, D.hnorm, B_.ctxn, B_.xf_ctxn, B_.xb_ctxn, D.eps, D.fuse_wait ? wb0 : 0, D.fuse_wait ? dsp::ERR : 0u});
     if (!query)
     {
@@ -4792,11 +4887,11 @@ inline void dsp_batch_step(Dsp& D, cudaStream_t st, bool query = true, int mb_ef
         const size_t cab = dsp_batch_payload(D, ca, mb_eff);
         if (!D.fuse_wait) dsp_wait(D, ca, cab, st);
         if (D.has_conv)
-            dspk::k_ar_conv_norm<<<dim3(glue::RN_CL, mb_eff), glue::RN_T, 0, st>>>(
+            dspk::k_ar_conv_norm<<<mb_eff, glue::RN_CL * glue::RN_T, 0, st>>>(
                 dspk::ArConvNormArgs{D.f, D.stepp, ca, B_.dlt_a, D.ly[j].abase, B_.resid, D.ly[j].post_norm, B_.x, B_.xf_x, B_.xb_x, D.eps,
                                      D.fuse_wait ? cab : 0, D.fuse_wait ? dsp::ERR : 0u, B_.is_anchor});
         else
-            dspk::k_ar_norm<<<dim3(glue::RN_CL, mb_eff), glue::RN_T, 0, st>>>(
+            dspk::k_ar_norm<<<mb_eff, glue::RN_CL * glue::RN_T, 0, st>>>(
                 dspk::ArNormArgs{D.f, D.stepp, ca, B_.resid, D.ly[j].post_norm, B_.x, B_.xf_x, B_.xb_x, D.eps,
                                  D.fuse_wait ? cab : 0, D.fuse_wait ? dsp::ERR : 0u});
         dsp_batch_mlp(D, j, st, mb_eff);
@@ -4904,7 +4999,7 @@ inline void dsp_pre_step(Dsp& D, cudaStream_t st)
     k_put_publish<<<8, 128, 0, st>>>(reinterpret_cast<const uint4*>(D.fco), D.f, D.stepp, 0, (int)(dsp_payload(D, 0) / 16), D.tickets);
     const size_t wb0 = (size_t)B * NFR * 4;
     if (!D.fuse_wait) dsp_wait(D, 0, wb0, st);
-    dspk::k_ctx_norm<<<dim3(glue::RN_CL, B), glue::RN_T, 0, st>>>(
+    dspk::k_ctx_norm<<<B, glue::RN_CL * glue::RN_T, 0, st>>>(
         dspk::CtxArgs{D.f, D.stepp, 0, D.hnorm, D.ctxn, D.xf_ctxn, D.xb_ctxn, D.eps, D.fuse_wait ? wb0 : 0, D.fuse_wait ? dsp::ERR : 0u});
     for (int j = 0; j < D.nl; ++j) bind::launch(D.ly[j].kvc, st);
 }
@@ -4933,7 +5028,7 @@ inline void dsp_post_step(Dsp& D, cudaStream_t st, bool query = true)
 #ifdef DEC_SLOT
     ea.M = B; ea.xf16 = D.xf_x; ea.xbf16 = D.xb_x;
 #endif
-    glue::k_embed_norm<<<dim3(glue::RN_CL, B), glue::RN_T, 0, st>>>(ea);
+    glue::k_embed_norm_1cta<<<B, glue::RN_CL * glue::RN_T, 0, st>>>(ea);
     dsp_attn(D, 0, st);
     for (int j = 0; j < D.nl; ++j)
     {
@@ -4941,11 +5036,11 @@ inline void dsp_post_step(Dsp& D, cudaStream_t st, bool query = true)
         const size_t cab = dsp_payload(D, ca);
         if (!D.fuse_wait) dsp_wait(D, ca, cab, st);
         if (D.has_conv)
-            dspk::k_ar_conv_norm<<<dim3(glue::RN_CL, B), glue::RN_T, 0, st>>>(
+            dspk::k_ar_conv_norm<<<B, glue::RN_CL * glue::RN_T, 0, st>>>(
                 dspk::ArConvNormArgs{D.f, D.stepp, ca, D.dlt_a, D.ly[j].abase, D.resid, D.ly[j].post_norm, D.x, D.xf_x, D.xb_x, D.eps,
                                      D.fuse_wait ? cab : 0, D.fuse_wait ? dsp::ERR : 0u});
         else
-            dspk::k_ar_norm<<<dim3(glue::RN_CL, B), glue::RN_T, 0, st>>>(
+            dspk::k_ar_norm<<<B, glue::RN_CL * glue::RN_T, 0, st>>>(
                 dspk::ArNormArgs{D.f, D.stepp, ca, D.resid, D.ly[j].post_norm, D.x, D.xf_x, D.xb_x, D.eps,
                                  D.fuse_wait ? cab : 0, D.fuse_wait ? dsp::ERR : 0u});
         dsp_mlp(D, j, st);
@@ -5000,7 +5095,7 @@ inline void dsp_fill_phase(Dsp& D, int p, cudaStream_t st)
         {
             const size_t wbf = (size_t)BF_H * NFR * 4;
             if (!D.fuse_wait) dsp_wait(D, 2 * NT + h, wbf, st);
-            dspk::k_ctx_norm<<<dim3(glue::RN_CL, BF_H), glue::RN_T, 0, st>>>(
+            dspk::k_ctx_norm<<<BF_H, glue::RN_CL * glue::RN_T, 0, st>>>(
                 dspk::CtxArgs{D.f, D.stepp, 2 * NT + h, D.hnorm, D.ctxn_fill, D.xf_ctxn_fill, D.xb_ctxn_fill, D.eps, D.fuse_wait ? wbf : 0, D.fuse_wait ? dsp::ERR : 0u});
             dspk::KvArgs ka{};
             for (int j = 0; j < D.nl; ++j)

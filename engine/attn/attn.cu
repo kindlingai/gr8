@@ -515,6 +515,32 @@ __global__ void __launch_bounds__(256) normalize(Input input,float* scores){
     #pragma unroll
     for(int k=0;k<NTK;k++)p[t+k*256]=(dpos&&x[k]!=0.f)?x[k]/dval:0.f;
 }
+// r2v41 Suite 16: active-partition softmax normalize for a.context <= TOP && !rt_page && !reuse_row_map && ctx3.
+// Slots >= nact*256 have id == -1 (scores == -inf) and context_pk3 never reads probs for dead slots.
+// Breaks the M=48 L2 spill cliff (-5.25 ms @ M=48, -0.83 ms @ M=32, -0.24 ms @ M=16; REG:28 STACK:0, 0-ULP).
+template<class Input>
+__global__ void __launch_bounds__(256) normalize_act(Input input,int start,float* scores){
+    auto a=resolve(input);if(!a.active)return;
+    static_assert(TOP%256==0,"normalize_act: TOP multiple of 256");
+    constexpr int NTK=TOP/256;
+    const int i=blockIdx.x,t=threadIdx.x;
+    const int r=start+i/a.heads;
+    const int pos=a.positions[r];
+    const int nact=pos>=0?min(NTK,pos/256+1):0;
+    float* p=scores+(int64_t)i*TOP;
+    __shared__ float tmp[8],mx,den;
+    float x[NTK],m=-INFINITY;
+    for(int k=0;k<nact;k++){const float v=p[t+k*256];x[k]=v;m=fmaxf(m,v);}
+    m=warp_max(m);if((t&31)==0)tmp[t/32]=m;__syncthreads();
+    if(t==0){mx=-INFINITY;for(int j=0;j<8;j++)mx=fmaxf(mx,tmp[j]);}__syncthreads();
+    const float mval=mx;const bool mfin=isfinite(mval);
+    float s=0;
+    for(int k=0;k<nact;k++){const float v=(mfin&&x[k]!=-INFINITY)?expf(x[k]-mval):0.f;x[k]=v;s+=v;}
+    s=warp_sum(s);if((t&31)==0)tmp[t/32]=s;__syncthreads();
+    if(t==0){den=0;for(int j=0;j<8;j++)den+=tmp[j];if(den==0)error(a,16);}__syncthreads();
+    const float dval=den;const bool dpos=dval>0.f;
+    for(int k=0;k<nact;k++)p[t+k*256]=(dpos&&x[k]!=0.f)?x[k]/dval:0.f;
+}
 template<class Input>
 __global__ void context_parts(Input input,int start,const float* probs,float* parts){
     auto a=resolve(input);if(!a.active)return;
@@ -1210,7 +1236,11 @@ static cudaError_t run_body(const G6Attn& a,Input input,Work& w,cudaStream_t str
         AMARK(3);
         ga::launch_mla_scores(a,input,w,start,n,stream,G6_KV4?kv4_qt:qt);
         AMARK(4);
-        ga::normalize<<<n*a.heads,256,0,stream>>>(input,w.prob);
+        const bool mact=a.context<=TOP&&!a.rt_page&&!a.reuse_row_map;
+        if(mact&&!use_attn_flip(a,n)&&attn_heads()&&!attn_p11()&&use_ctx3(a))
+            ga::normalize_act<<<n*a.heads,256,0,stream>>>(input,start,w.prob);
+        else
+            ga::normalize<<<n*a.heads,256,0,stream>>>(input,w.prob);
         AMARK(5);
         const int sp=ctx_sp(a,n);
         ga::launch_context_parts(a,input,w,start,n,stream,sp);
@@ -1220,7 +1250,6 @@ static cudaError_t run_body(const G6Attn& a,Input input,Work& w,cudaStream_t str
         else
 #endif
         {
-        const bool mact=a.context<=TOP&&!a.rt_page&&!a.reuse_row_map;
         if(sp==64){if(mact)ga::merge_parts_v4<Input,TOP/64,true><<<n*a.heads,128,0,stream>>>(input,start,w.parts,w.context);else ga::merge_parts_v4<Input,TOP/64,false><<<n*a.heads,128,0,stream>>>(input,start,w.parts,w.context);}
         else if(sp==128){if(mact)ga::merge_parts_v4<Input,TOP/128,true><<<n*a.heads,128,0,stream>>>(input,start,w.parts,w.context);else ga::merge_parts_v4<Input,TOP/128,false><<<n*a.heads,128,0,stream>>>(input,start,w.parts,w.context);}
         else{if(mact)ga::merge_parts_v4<Input,PART,true><<<n*a.heads,128,0,stream>>>(input,start,w.parts,w.context);else ga::merge_parts_v4<Input,PART,false><<<n*a.heads,128,0,stream>>>(input,start,w.parts,w.context);}

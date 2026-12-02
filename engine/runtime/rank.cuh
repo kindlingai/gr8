@@ -1427,7 +1427,10 @@ inline void launch_embed(Model& m, int M, cudaStream_t st)
                   ? nullptr : b0.xf_x.bf16;
     }
 #endif
-    glue::k_embed_norm<<<dim3(glue::RN_CL, M), glue::RN_T, 0, st>>>(a);
+    if (M == 8 || M >= 14)
+        glue::k_embed_norm_1cta<<<M, glue::RN_CL * glue::RN_T, 0, st>>>(a);
+    else
+        glue::k_embed_norm<<<dim3(glue::RN_CL, M), glue::RN_T, 0, st>>>(a);
 }
 
 #ifdef DEC_SLOT
@@ -2069,7 +2072,10 @@ inline void launch_consume(Model& m, int c, int M, const __nv_bfloat16* w, __hal
     {
         a.wait_code = glue::ERR_AR;
     }
-    glue::k_ar_add_norm<<<dim3(glue::RN_CL, M), glue::RN_T, 0, st>>>(a);
+    if ((M == 8 || M >= 14) && !a.steer.dir)
+        glue::k_ar_add_norm_1cta<<<M, glue::RN_CL * glue::RN_T, 0, st>>>(a);
+    else
+        glue::k_ar_add_norm<<<dim3(glue::RN_CL, M), glue::RN_T, 0, st>>>(a);
     dmark(c % 2 == 0 ? DP_NORM_A : DP_NORM_M, st);
 }
 

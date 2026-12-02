@@ -306,6 +306,54 @@ __device__ __forceinline__ void cluster_rms_store(const float (&x)[8], const __n
     cl.sync();   // peers may still be reading our cta_ss
 }
 
+// r2v41 Suite 16: 1-CTA 768-thread RMSNorm (8*3 warps, zero cluster/DSM overhead, 0-ULP identical reduction order).
+__device__ __forceinline__ void cta1_rms_store(const float (&x)[8], const __nv_bfloat16* w, float eps,
+                                               __half* out_row, int col0, __half* out2_row = nullptr
+#ifdef DEC_SLOT
+                                               , uint4* o_ret = nullptr
+#endif
+                                               )
+{
+    constexpr int WPC = RN_T / 32;
+    __shared__ float wsum[RN_CL * WPC];
+    __shared__ float s_inv;
+    float ss = 0.f;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) ss = fmaf(x[k], x[k], ss);
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+    if ((threadIdx.x & 31) == 0) wsum[threadIdx.x >> 5] = ss;
+    __syncthreads();
+    if (threadIdx.x == 0)
+    {
+        float tot = 0.f;
+        #pragma unroll
+        for (int r = 0; r < RN_CL; ++r)
+        {
+            float t = 0.f;
+            #pragma unroll
+            for (int i = 0; i < WPC; ++i) t += wsum[r * WPC + i];
+            tot += t;
+        }
+        s_inv = rsqrtf(tot * (1.f / HID) + eps);
+    }
+    __syncthreads();
+    const float inv = s_inv;
+    uint4 wv = *reinterpret_cast<const uint4*>(w + col0);
+    float wf[8];
+    bf16x8_to_f(wv, wf);
+    uint4 o;
+    o.x = pack_h2(x[0] * inv * wf[0], x[1] * inv * wf[1]);
+    o.y = pack_h2(x[2] * inv * wf[2], x[3] * inv * wf[3]);
+    o.z = pack_h2(x[4] * inv * wf[4], x[5] * inv * wf[5]);
+    o.w = pack_h2(x[6] * inv * wf[6], x[7] * inv * wf[7]);
+    if (out_row) *reinterpret_cast<uint4*>(out_row + col0) = o;
+    if (out2_row) *reinterpret_cast<uint4*>(out2_row + col0) = o;
+#ifdef DEC_SLOT
+    if (o_ret) *o_ret = o;
+#endif
+}
+
 // Project the writer before adding the incoming residual, then normalize the actual stored result.
 // Subtracting large squared norms to infer this norm loses the surviving component of near-collinear rows.
 // Both reductions stay inside the existing consume launch; inactive rows use the original stock body below.
@@ -413,6 +461,38 @@ __global__ void __cluster_dims__(RN_CL, 1, 1) __launch_bounds__(RN_T) k_embed_no
 #endif
 }
 
+// grid M, block RN_CL * RN_T (768): 1-CTA bit-exact counterpart of k_embed_norm (wins at M==8, M>=14 on GB10).
+__global__ void __launch_bounds__(RN_CL * RN_T, 2) k_embed_norm_1cta(EmbedArgs a)
+{
+    const int m = blockIdx.x;
+    const int col0 = threadIdx.x * 8;
+    float x[8];
+    if (a.emb_i8)
+    {
+        const int tid = a.tok[m];
+        const float sc = a.emb_scale[tid];
+        const int8_t* p = a.emb_i8 + (size_t)tid * HID + col0;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) x[i] = static_cast<float>(p[i]) * sc;
+    }
+    else
+    {
+        const uint4 v = *reinterpret_cast<const uint4*>(a.emb + (size_t)a.tok[m] * HID + col0);
+        bf16x8_to_f(v, x);
+    }
+    float4* r = reinterpret_cast<float4*>(a.resid + (size_t)m * HID + col0);
+    r[0] = make_float4(x[0], x[1], x[2], x[3]);
+    r[1] = make_float4(x[4], x[5], x[6], x[7]);
+#ifdef DEC_SLOT
+    uint4 o;
+    __half* out_row = a.out ? (a.out + (size_t)m * HID) : nullptr;
+    cta1_rms_store(x, a.w, a.eps, out_row, col0, nullptr, &o);
+    if (a.xf16 || a.xbf16) frag_store(o, col0, m, a.M, a.xf16, a.xbf16);
+#else
+    cta1_rms_store(x, a.w, a.eps, a.out + (size_t)m * HID, col0);
+#endif
+}
+
 // ---------------------------------------------------------------- all-reduce consume + residual + RMSNorm
 
 struct ArNormArgs
@@ -512,6 +592,62 @@ __global__ void __cluster_dims__(RN_CL, 1, 1) __launch_bounds__(RN_T) k_ar_add_n
         r[1] = make_float4(x[4], x[5], x[6], x[7]);
         cluster_rms_store(x, a.w, a.eps, a.out + (size_t)m * HID, col0);
     }
+#endif
+    if (a.f.xt && threadIdx.x == 0)
+        atomicMax(reinterpret_cast<unsigned long long*>(xt_rec(a.f, step, a.c) + g6::XT_RED), (unsigned long long)xt_now());
+}
+
+// grid M, block RN_CL * RN_T (768): 1-CTA bit-exact counterpart of k_ar_add_norm for non-steered rows.
+// Wins over 8-CTA cluster by -0.06..-0.92 ms/step at M==8 and M>=14 on GB10 (REG:40 STACK:0, 0-ULP memcmp verified).
+__global__ void __launch_bounds__(RN_CL * RN_T, 2) k_ar_add_norm_1cta(ArNormArgs a)
+{
+    const u64 step = *a.stepp;
+    if (a.wait_code)
+    {
+        const size_t payload = (size_t)a.M * HID * 2;
+        const u64 seq = g6::coll_seq(step, a.c, a.f.ncoll);
+        wait_peers(a.f, step, a.c, seq, payload, a.wait_code, blockIdx.x == 0);
+    }
+    const int m = blockIdx.x;
+    const int col0 = threadIdx.x * 8;
+    const size_t off = ((size_t)m * HID + col0) * 2;
+    float x[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    float4* r = reinterpret_cast<float4*>(a.resid + (size_t)m * HID + col0);
+    if (a.f.nr == g6nr::NR)
+    {
+        uint4 v[g6nr::NR];
+        #pragma unroll
+        for (int p = 0; p < g6nr::NR; ++p) v[p] = __ldcv(reinterpret_cast<const uint4*>(peer_slot(a.f, step, a.c, p) + off));
+        #pragma unroll
+        for (int p = 0; p < g6nr::NR; ++p)
+        {
+            float b[8];
+            bf16x8_to_f(v[p], b);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) x[k] += b[k];
+        }
+    }
+    else
+        for (int p = 0; p < a.f.nr; ++p)
+        {
+            const uint4 v = __ldcv(reinterpret_cast<const uint4*>(peer_slot(a.f, step, a.c, p) + off));
+            float b[8];
+            bf16x8_to_f(v, b);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) x[k] += b[k];
+        }
+    const float4 r0 = r[0], r1 = r[1];
+    x[0] += r0.x; x[1] += r0.y; x[2] += r0.z; x[3] += r0.w;
+    x[4] += r1.x; x[5] += r1.y; x[6] += r1.z; x[7] += r1.w;
+    r[0] = make_float4(x[0], x[1], x[2], x[3]);
+    r[1] = make_float4(x[4], x[5], x[6], x[7]);
+#ifdef DEC_SLOT
+    uint4 o;
+    __half* out_row = a.out ? (a.out + (size_t)m * HID) : nullptr;
+    cta1_rms_store(x, a.w, a.eps, out_row, col0, nullptr, &o);
+    if (a.xf16 || a.xbf16) frag_store(o, col0, m, a.M, a.xf16, a.xbf16);
+#else
+    cta1_rms_store(x, a.w, a.eps, a.out + (size_t)m * HID, col0);
 #endif
     if (a.f.xt && threadIdx.x == 0)
         atomicMax(reinterpret_cast<unsigned long long*>(xt_rec(a.f, step, a.c) + g6::XT_RED), (unsigned long long)xt_now());

@@ -1279,7 +1279,10 @@ inline void pf_inputs(Prefill& P, int M, const int* tok, const int* pos)
 inline void pf_embed(Model& m, Prefill& P, int M, cudaStream_t st)
 {
     glue::EmbedArgs a{P.tok, m.emb, m.layers[0].attn_norm, P.resid, P.x, glue::RMS_EPS, m.emb_i8, m.emb_scale};
-    glue::k_embed_norm<<<dim3(glue::RN_CL, M), glue::RN_T, 0, st>>>(a);
+    if (M == 8 || M >= 14)
+        glue::k_embed_norm_1cta<<<M, glue::RN_CL * glue::RN_T, 0, st>>>(a);
+    else
+        glue::k_embed_norm<<<dim3(glue::RN_CL, M), glue::RN_T, 0, st>>>(a);
 }
 inline void pf_set_step(Prefill& P, u64 ls, cudaStream_t st) { k_set_step<<<1, 1, 0, st>>>(P.stepp, ls); }
 // GR8_PF_RSHASH=1 (measurement only, synchronizes the stream): FNV of every owner slice of the RS send slot just filled
@@ -1645,7 +1648,10 @@ inline void pf_consume(Prefill& P, int c, int M, const __nv_bfloat16* w, __half*
     glue::ArNormArgs a{P.f, P.stepp, c, M, P.resid, w, out, glue::RMS_EPS};
     a.steer = steer;
     glue::k_wait_peers<<<1, 32, 0, st>>>(P.f, P.stepp, c, (size_t)M * HID * 2, glue::ERR_AR);
-    glue::k_ar_add_norm<<<dim3(glue::RN_CL, M), glue::RN_T, 0, st>>>(a);
+    if ((M == 8 || M >= 14) && !a.steer.dir)
+        glue::k_ar_add_norm_1cta<<<M, glue::RN_CL * glue::RN_T, 0, st>>>(a);
+    else
+        glue::k_ar_add_norm<<<dim3(glue::RN_CL, M), glue::RN_T, 0, st>>>(a);
     pf_mark(4, st);
 }
 // ---- the consume of the MLP partial of layer i (collectives c2 / c3 in the RS form), GR8_PF_OWN aware
