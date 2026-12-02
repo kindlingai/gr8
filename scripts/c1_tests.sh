@@ -184,6 +184,10 @@ if [ "$TEST" = all ] || [ "$TEST" = prefill_fp8_test ]; then
   with_flags "$K1H2_FLAGS -DG6_NR=4" build_run attn/tests/prefill_fp8_test "$REPO/engine/attn/bind.cu" "$REPO/engine/attn/kvchunks.cu" -lcublas || { r=$?; [ "$rc" = 0 ] && rc=$r; }
   with_flags "$K1H2_FLAGS -DG6_NR=4 -DG6_KV4=1" build_run attn/tests/prefill_fp8_test "$REPO/engine/attn/bind.cu" "$REPO/engine/attn/kvchunks.cu" -lcublas || { r=$?; [ "$rc" = 0 ] && rc=$r; }
 fi
+if [ "$TEST" = all ] || [ "$TEST" = dec_idx_e4m3_test ]; then
+  [ "$TEST" = all ] && ARGS=()
+  with_flags "$K1H2_FLAGS -DG6_NR=2 -DG6_KV4=1 -DDEC_S2" build_run attn/tests/dec_idx_e4m3_test "$REPO/engine/attn/bind.cu" "$REPO/engine/attn/kvchunks.cu" -lcublas || { r=$?; [ "$rc" = 0 ] && rc=$r; }
+fi
 if [ "$TEST" = all ] || [ "$TEST" = comm_fp8_test ]; then
   [ "$TEST" = all ] && ARGS=()
   build_run comm_fp8_test || { r=$?; [ "$rc" = 0 ] && rc=$r; }

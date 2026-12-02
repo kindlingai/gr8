@@ -913,11 +913,11 @@ static bool idx31_ok(const G6Attn& a,int n){
     return n<=IDX31_ROWS;
 }
 template<class Input>
-static void launch_index_scores31(const G6Attn& a,Input input,Work& w,int start,int n,cudaStream_t st,bool write_tail=true){
-    if(idx31_ok(a,n))launch_index_scores_m(a,input,w,start,n,st,write_tail);
+static void launch_index_scores31(const G6Attn& a,Input input,Work& w,int start,int n,cudaStream_t st,bool write_tail=true,bool allow_e4m3=true){
+    if(idx31_ok(a,n))launch_index_scores_m(a,input,w,start,n,st,write_tail,allow_e4m3);
     else if(attn_idx_grp()||s2_batched_step(a)){
         const int G=attn_idx_grp()?attn_idx_grp():16;
-        launch_index_scores_g(a,input,w,start,n,G,st,/*write_ids=*/false,write_tail);
+        launch_index_scores_g(a,input,w,start,n,G,st,/*write_ids=*/false,write_tail,allow_e4m3);
     }else launch_index_scores(a,input,w,start,n,st);
 }
 template<class Input>
@@ -942,7 +942,11 @@ static bool idx_keys_shared(const G6Attn&,int){return false;}
 template<class Input>
 static cudaError_t make_index(const G6Attn& a,Input input,Work& w,int start,int count,cudaStream_t stream,float* diagnostic){
     prep_index<<<dim3(count,32),128,0,stream>>>(input,start,w.iq,w.weights);
+#if defined(DEC_IDX31) && DEC_IDX31
+    launch_index_scores31(a,input,w,start,count,stream,true,!diagnostic);
+#else
     LAUNCH_INDEX_SCORES(a,input,w,start,count,stream);
+#endif
     if(diagnostic)return cudaMemcpyAsync(diagnostic+(int64_t)start*a.context,w.si,(size_t)count*a.context*4,cudaMemcpyDeviceToDevice,stream);
     return SELECT_INDEX(a,input,w,start,count,stream);
 }
