@@ -18,6 +18,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
+#include <algorithm>
 #include <cstdint>
 #include <cmath>
 #include "../kernels/qw38_hc.cuh"
@@ -684,13 +685,16 @@ inline void qsa_k_update_seg_fast(const __nv_bfloat16* idx_qk, const __nv_bfloat
 
 // QSA Indexer scoring + top-512 block selection per query row m.
 // Only runs work when num_complete_blocks = (pos + 1) / 4 > 512; otherwise sets sel_counts[m] = -1 (dense).
-// Grid: (M), Block: 256 threads.
-__global__ void k_qsa_score_blocks(const __nv_bfloat16* __restrict__ idx_q,
-                                   const __nv_bfloat16* __restrict__ idx_pages,
-                                   const int* __restrict__ row_slot,
-                                   const int* __restrict__ row_pos,
-                                   float* __restrict__ idx_scores,
-                                   int max_pages, int max_blocks, int M) {
+// Grid: (M, qsa_y), Block: 256 threads (8 warps, 1 warp per key block).
+// Keeps all IDX_HEADS=4 query heads for this lane's 4 dims in registers (zero smem / zero sync)
+// and reads each 128-BF16 key block via a single coalesced uint2 (256 B/warp) transaction.
+__global__ void __launch_bounds__(256) k_qsa_score_blocks(const __nv_bfloat16* __restrict__ idx_q,
+                                                          const __nv_bfloat16* __restrict__ idx_pages,
+                                                          const int* __restrict__ row_slot,
+                                                          const int* __restrict__ row_pos,
+                                                          float* __restrict__ idx_scores,
+                                                          int max_pages, int max_blocks, int M) {
+    static_assert(geom::IDX_HEADS == 4, "k_qsa_score_blocks assumes IDX_HEADS == 4");
     const int m = blockIdx.x;
     if (m >= M) return;
     const int pos = row_pos[m];
@@ -698,32 +702,42 @@ __global__ void k_qsa_score_blocks(const __nv_bfloat16* __restrict__ idx_q,
     if (nblk <= geom::IDX_TOP_BLOCKS) return;
 
     const int slot = row_slot[m];
-    __shared__ float sq[geom::IDX_HEADS][128];
-    for (int i = threadIdx.x; i < geom::IDX_HEADS * 128; i += blockDim.x) {
-        sq[i >> 7][i & 127] = __bfloat162float(idx_q[static_cast<size_t>(m) * geom::IDX_HEADS * 128 + i]);
-    }
-    __syncthreads();
-
-    constexpr float inv_sqrt_d = 0.08838834764831845f; // 1 / sqrt(128)
-    float* out = idx_scores + static_cast<size_t>(m) * max_blocks;
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int nwarps = blockDim.x >> 5;
+
+    // Load this lane's 4 contiguous query dims [lane*4 .. lane*4+3] for all 4 heads into registers.
+    float q0[geom::IDX_HEADS], q1[geom::IDX_HEADS], q2[geom::IDX_HEADS], q3[geom::IDX_HEADS];
+    const __nv_bfloat16* qm = idx_q + static_cast<size_t>(m) * geom::IDX_HEADS * 128;
+    #pragma unroll
+    for (int h = 0; h < geom::IDX_HEADS; ++h) {
+        const uint2 qv = reinterpret_cast<const uint2*>(qm + h * 128)[lane];
+        const __nv_bfloat162* qp = reinterpret_cast<const __nv_bfloat162*>(&qv);
+        const float2 f0 = __bfloat1622float2(qp[0]);
+        const float2 f1 = __bfloat1622float2(qp[1]);
+        q0[h] = f0.x;
+        q1[h] = f0.y;
+        q2[h] = f1.x;
+        q3[h] = f1.y;
+    }
+
+    constexpr float inv_sqrt_d = 0.08838834764831845f; // 1 / sqrt(128)
+    float* out = idx_scores + static_cast<size_t>(m) * max_blocks;
+    const __nv_bfloat16* slot_pages = idx_pages + static_cast<size_t>(slot) * max_pages * 16 * 128;
     const int b0 = static_cast<int>(blockIdx.y) * nwarps + warp;
     const int bstride = static_cast<int>(gridDim.y) * nwarps;
 
     for (int b = b0; b < nblk; b += bstride) {
-        const int page = b >> 4;
-        const int boff = b & 15;
-        const __nv_bfloat16* kb = idx_pages + ((static_cast<size_t>(slot) * max_pages + page) * 16 + boff) * 128;
-        float k0 = __bfloat162float(kb[lane]);
-        float k1 = __bfloat162float(kb[lane + 32]);
-        float k2 = __bfloat162float(kb[lane + 64]);
-        float k3 = __bfloat162float(kb[lane + 96]);
+        // ((page * 16 + boff) * 128) == (b * 128) since 16 blocks/page and page = b >> 4, boff = b & 15.
+        const __nv_bfloat16* kb = slot_pages + static_cast<size_t>(b) * 128;
+        const uint2 kv = reinterpret_cast<const uint2*>(kb)[lane];
+        const __nv_bfloat162* kp = reinterpret_cast<const __nv_bfloat162*>(&kv);
+        const float2 k01 = __bfloat1622float2(kp[0]);
+        const float2 k23 = __bfloat1622float2(kp[1]);
         float score = 0.0f;
         #pragma unroll
         for (int h = 0; h < geom::IDX_HEADS; ++h) {
-            float dot = sq[h][lane] * k0 + sq[h][lane + 32] * k1 + sq[h][lane + 64] * k2 + sq[h][lane + 96] * k3;
+            float dot = fmaf(q0[h], k01.x, fmaf(q1[h], k01.y, fmaf(q2[h], k23.x, q3[h] * k23.y)));
             dot = warp_sum(dot);
             if (dot > 0.0f) score += dot;
         }
@@ -739,12 +753,14 @@ __device__ __forceinline__ uint32_t qsa_score_key(float v) {
 // via 3-pass IEEE-754 radix histogram (11 + 10 + 10 bits) + CTA prefix-sum compaction.
 // Ties are broken deterministically by smallest block index, and sel_blocks is emitted
 // in strictly ascending block-index order (zero atomicAdd on output -> bit-exact across runs
-// and sequential KV-page locality). Grid: (M), Block: 256 threads.
-__global__ void __launch_bounds__(256) k_qsa_select_top512(const float* __restrict__ idx_scores,
-                                                           const int* __restrict__ row_pos,
-                                                           int* __restrict__ sel_blocks,
-                                                           int* __restrict__ sel_counts,
-                                                           int max_blocks, int M) {
+// and sequential KV-page locality). Grid: (M), Block: 1024 threads (32 warps, float4 vectorized).
+__global__ void __launch_bounds__(1024) k_qsa_select_top512(const float* __restrict__ idx_scores,
+                                                            const int* __restrict__ row_pos,
+                                                            int* __restrict__ sel_blocks,
+                                                            int* __restrict__ sel_counts,
+                                                            int max_blocks, int M) {
+    constexpr int NT = 1024;
+    constexpr int NW = NT / 32; // 32 warps
     const int m = blockIdx.x;
     if (m >= M) return;
     const int pos = row_pos[m];
@@ -759,9 +775,12 @@ __global__ void __launch_bounds__(256) k_qsa_select_top512(const float* __restri
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
+    const bool aligned4 = ((reinterpret_cast<uintptr_t>(sc) & 15u) == 0u);
+    const int nvec = aligned4 ? (nblk >> 2) : 0;
+    const float4* sc4 = reinterpret_cast<const float4*>(sc);
 
     __shared__ int hist[2048];
-    __shared__ int w_tot[8];
+    __shared__ int w_tot[NW];
     __shared__ int s_p1, s_need1, s_cnt1;
     __shared__ int s_p2, s_need2, s_cnt2;
     __shared__ uint32_t s_strict_thr, s_eq_thr;
@@ -769,19 +788,23 @@ __global__ void __launch_bounds__(256) k_qsa_select_top512(const float* __restri
     __shared__ int s_out_pos, s_eq_used;
 
     // Pass 1: 11-bit histogram on bits [30:20]
-    for (int i = tid; i < 2048; i += 256) hist[i] = 0;
+    for (int i = tid; i < 2048; i += NT) hist[i] = 0;
     __syncthreads();
-    for (int b = tid; b < nblk; b += 256) {
+    for (int v = tid; v < nvec; v += NT) {
+        const float4 f = sc4[v];
+        atomicAdd(&hist[(qsa_score_key(f.x) >> 20) & 2047], 1);
+        atomicAdd(&hist[(qsa_score_key(f.y) >> 20) & 2047], 1);
+        atomicAdd(&hist[(qsa_score_key(f.z) >> 20) & 2047], 1);
+        atomicAdd(&hist[(qsa_score_key(f.w) >> 20) & 2047], 1);
+    }
+    for (int b = (nvec << 2) + tid; b < nblk; b += NT) {
         atomicAdd(&hist[(qsa_score_key(sc[b]) >> 20) & 2047], 1);
     }
     __syncthreads();
 
     {
-        int my_sum = 0;
-        const int b_hi = 2047 - tid * 8;
-        #pragma unroll
-        for (int k = 0; k < 8; ++k) my_sum += hist[b_hi - k];
-        int ws = my_sum;
+        const int b_hi = 2047 - tid * 2;
+        int ws = hist[b_hi] + hist[b_hi - 1];
         #pragma unroll
         for (int off = 1; off < 32; off <<= 1) {
             const int n = __shfl_up_sync(0xffffffffu, ws, off);
@@ -790,13 +813,13 @@ __global__ void __launch_bounds__(256) k_qsa_select_top512(const float* __restri
         if (lane == 31) w_tot[warp] = ws;
         __syncthreads();
         if (tid == 0) {
-            int run = 0, target_w = 7;
-            for (int w = 0; w < 8; ++w) {
+            int run = 0, target_w = NW - 1;
+            for (int w = 0; w < NW; ++w) {
                 if (run + w_tot[w] >= geom::IDX_TOP_BLOCKS) { target_w = w; break; }
                 run += w_tot[w];
             }
             int p1 = 0;
-            for (int b = 2047 - target_w * 256; b >= 0; --b) {
+            for (int b = 2047 - target_w * 64; b >= 0; --b) {
                 if (run + hist[b] >= geom::IDX_TOP_BLOCKS) { p1 = b; break; }
                 run += hist[b];
             }
@@ -815,19 +838,27 @@ __global__ void __launch_bounds__(256) k_qsa_select_top512(const float* __restri
     // Pass 2: 10-bit histogram on bits [19:10] within pivot bin p1 (only if needed)
     if (s_cnt1 > s_need1) {
         const uint32_t p1 = static_cast<uint32_t>(s_p1);
-        for (int i = tid; i < 1024; i += 256) hist[i] = 0;
+        for (int i = tid; i < 1024; i += NT) hist[i] = 0;
         __syncthreads();
-        for (int b = tid; b < nblk; b += 256) {
+        for (int v = tid; v < nvec; v += NT) {
+            const float4 f = sc4[v];
+            const uint32_t u0 = qsa_score_key(f.x);
+            const uint32_t u1 = qsa_score_key(f.y);
+            const uint32_t u2 = qsa_score_key(f.z);
+            const uint32_t u3 = qsa_score_key(f.w);
+            if ((u0 >> 20) == p1) atomicAdd(&hist[(u0 >> 10) & 1023], 1);
+            if ((u1 >> 20) == p1) atomicAdd(&hist[(u1 >> 10) & 1023], 1);
+            if ((u2 >> 20) == p1) atomicAdd(&hist[(u2 >> 10) & 1023], 1);
+            if ((u3 >> 20) == p1) atomicAdd(&hist[(u3 >> 10) & 1023], 1);
+        }
+        for (int b = (nvec << 2) + tid; b < nblk; b += NT) {
             const uint32_t u = qsa_score_key(sc[b]);
             if ((u >> 20) == p1) atomicAdd(&hist[(u >> 10) & 1023], 1);
         }
         __syncthreads();
 
-        int my_sum = 0;
-        const int b_hi = 1023 - tid * 4;
-        #pragma unroll
-        for (int k = 0; k < 4; ++k) my_sum += hist[b_hi - k];
-        int ws = my_sum;
+        const int b_hi = 1023 - tid;
+        int ws = hist[b_hi];
         #pragma unroll
         for (int off = 1; off < 32; off <<= 1) {
             const int n = __shfl_up_sync(0xffffffffu, ws, off);
@@ -836,13 +867,13 @@ __global__ void __launch_bounds__(256) k_qsa_select_top512(const float* __restri
         if (lane == 31) w_tot[warp] = ws;
         __syncthreads();
         if (tid == 0) {
-            int run = 0, target_w = 7;
-            for (int w = 0; w < 8; ++w) {
+            int run = 0, target_w = NW - 1;
+            for (int w = 0; w < NW; ++w) {
                 if (run + w_tot[w] >= s_need1) { target_w = w; break; }
                 run += w_tot[w];
             }
             int p2 = 0;
-            for (int b = 1023 - target_w * 128; b >= 0; --b) {
+            for (int b = 1023 - target_w * 32; b >= 0; --b) {
                 if (run + hist[b] >= s_need1) { p2 = b; break; }
                 run += hist[b];
             }
@@ -860,18 +891,26 @@ __global__ void __launch_bounds__(256) k_qsa_select_top512(const float* __restri
         // Pass 3: low 10-bit histogram on bits [9:0] within (p1, p2) (only if needed)
         if (s_cnt2 > s_need2) {
             const uint32_t p12 = (p1 << 10) | static_cast<uint32_t>(s_p2);
-            for (int i = tid; i < 1024; i += 256) hist[i] = 0;
+            for (int i = tid; i < 1024; i += NT) hist[i] = 0;
             __syncthreads();
-            for (int b = tid; b < nblk; b += 256) {
+            for (int v = tid; v < nvec; v += NT) {
+                const float4 f = sc4[v];
+                const uint32_t u0 = qsa_score_key(f.x);
+                const uint32_t u1 = qsa_score_key(f.y);
+                const uint32_t u2 = qsa_score_key(f.z);
+                const uint32_t u3 = qsa_score_key(f.w);
+                if ((u0 >> 10) == p12) atomicAdd(&hist[u0 & 1023], 1);
+                if ((u1 >> 10) == p12) atomicAdd(&hist[u1 & 1023], 1);
+                if ((u2 >> 10) == p12) atomicAdd(&hist[u2 & 1023], 1);
+                if ((u3 >> 10) == p12) atomicAdd(&hist[u3 & 1023], 1);
+            }
+            for (int b = (nvec << 2) + tid; b < nblk; b += NT) {
                 const uint32_t u = qsa_score_key(sc[b]);
                 if ((u >> 10) == p12) atomicAdd(&hist[u & 1023], 1);
             }
             __syncthreads();
 
-            int my_sum3 = 0;
-            #pragma unroll
-            for (int k = 0; k < 4; ++k) my_sum3 += hist[b_hi - k];
-            int ws3 = my_sum3;
+            int ws3 = hist[b_hi];
             #pragma unroll
             for (int off = 1; off < 32; off <<= 1) {
                 const int n = __shfl_up_sync(0xffffffffu, ws3, off);
@@ -880,13 +919,13 @@ __global__ void __launch_bounds__(256) k_qsa_select_top512(const float* __restri
             if (lane == 31) w_tot[warp] = ws3;
             __syncthreads();
             if (tid == 0) {
-                int run = 0, target_w = 7;
-                for (int w = 0; w < 8; ++w) {
+                int run = 0, target_w = NW - 1;
+                for (int w = 0; w < NW; ++w) {
                     if (run + w_tot[w] >= s_need2) { target_w = w; break; }
                     run += w_tot[w];
                 }
                 int p3 = 0;
-                for (int b = 1023 - target_w * 128; b >= 0; --b) {
+                for (int b = 1023 - target_w * 32; b >= 0; --b) {
                     if (run + hist[b] >= s_need2) { p3 = b; break; }
                     run += hist[b];
                 }
@@ -917,7 +956,7 @@ __global__ void __launch_bounds__(256) k_qsa_select_top512(const float* __restri
     }
     __syncthreads();
 
-    for (int base = 0; base < nblk; base += 256) {
+    for (int base = 0; base < nblk; base += NT) {
         if (s_out_pos >= geom::IDX_TOP_BLOCKS) break;
         const int b = base + tid;
         const bool valid = (b < nblk);
@@ -933,7 +972,7 @@ __global__ void __launch_bounds__(256) k_qsa_select_top512(const float* __restri
             __syncthreads();
             int w_off = 0, c_tot = 0;
             #pragma unroll
-            for (int w = 0; w < 8; ++w) {
+            for (int w = 0; w < NW; ++w) {
                 if (w < warp) w_off += w_tot[w];
                 c_tot += w_tot[w];
             }
@@ -951,7 +990,7 @@ __global__ void __launch_bounds__(256) k_qsa_select_top512(const float* __restri
             __syncthreads();
             int w_off = 0, c_tot = 0;
             #pragma unroll
-            for (int w = 0; w < 8; ++w) {
+            for (int w = 0; w < NW; ++w) {
                 if (w < warp) w_off += w_tot[w];
                 c_tot += w_tot[w];
             }
@@ -1889,10 +1928,11 @@ inline void full_attn_forward(cublasHandle_t blas, const FullAttnWeights& w, Ful
                     segs[s].row0, segs[s].len, segs[s].slot, segs[s].pos0);
             }
         } else {
-            const int qsa_y = (M <= 16) ? 32 : 1;
+            const int max_nblk = (max_pos + 1) / geom::IDX_COMPRESS;
+            const int qsa_y = (M > 0 && M <= 16) ? std::min(std::max(48, (96 + M - 1) / M), std::max(1, (max_nblk + 7) / 8)) : 1;
             k_qsa_score_blocks<<<dim3(M, qsa_y), 256, 0, st>>>(sc.idx_q, kv.idx_pages, row_slot_dev, row_pos_dev, sc.idx_scores, max_pages, max_blocks, M);
         }
-        k_qsa_select_top512<<<M, 256, 0, st>>>(sc.idx_scores, row_pos_dev, sc.sel_blocks, sc.sel_counts, max_blocks, M);
+        k_qsa_select_top512<<<M, 1024, 0, st>>>(sc.idx_scores, row_pos_dev, sc.sel_blocks, sc.sel_counts, max_blocks, M);
     }
 
     // 4. GQA-12 FlashAttention:
