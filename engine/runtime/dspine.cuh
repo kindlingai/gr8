@@ -565,22 +565,46 @@ __global__ void __launch_bounds__(512) k_attn(AttnArgs a)
     const __half* kb = a.kr + roff + (size_t)hk * RING * HD + l * 4;
     const __half* vb = a.vr + roff + (size_t)hk * RING * HD + l * 4;
     float m = -INFINITY, sum = 0.f, acc[4] = {0.f, 0.f, 0.f, 0.f};
-    for (int kt = s_k0; kt < s_k1; kt += 16)
+    if (s_k1 - s_k0 > 64)
     {
-        const int ki = kt + w;
-        if (ki < s_k1)
+        for (int kt = s_k0; kt < s_k1; kt += 16)
         {
-            const size_t o = (size_t)(ki & (RING - 1)) * HD;
-            s_k[w][l] = *reinterpret_cast<const uint2*>(kb + o);
-            s_v[w][l] = *reinterpret_cast<const uint2*>(vb + o);
+            const int ki = kt + w;
+            if (ki < s_k1)
+            {
+                const size_t o = (size_t)(ki & (RING - 1)) * HD;
+                s_k[w][l] = *reinterpret_cast<const uint2*>(kb + o);
+                s_v[w][l] = *reinterpret_cast<const uint2*>(vb + o);
+            }
+            __syncthreads();
+            const int j0 = max(k0, kt) - kt;
+            const int j1 = min(k1, min(s_k1, kt + 16)) - kt;
+            for (int j = j0; j < j1; ++j)
+            {
+                const uint2 kk = s_k[j][l];
+                const uint2 vv = s_v[j][l];
+                const float2 k01 = __half22float2(as_h2(kk.x)), k23 = __half22float2(as_h2(kk.y));
+                float d = qv.x * k01.x + qv.y * k01.y + qv.z * k23.x + qv.w * k23.y;
+                #pragma unroll
+                for (int x = 16; x > 0; x >>= 1) d += __shfl_xor_sync(0xffffffffu, d, x);
+                d *= sc;
+                const float mn = fmaxf(m, d), cf = __expf(m - mn), p = __expf(d - mn);
+                const float2 v01 = __half22float2(as_h2(vv.x)), v23 = __half22float2(as_h2(vv.y));
+                sum = sum * cf + p;
+                acc[0] = acc[0] * cf + p * v01.x; acc[1] = acc[1] * cf + p * v01.y;
+                acc[2] = acc[2] * cf + p * v23.x; acc[3] = acc[3] * cf + p * v23.y;
+                m = mn;
+            }
+            __syncthreads();
         }
-        __syncthreads();
-        const int j0 = max(k0, kt) - kt;
-        const int j1 = min(k1, min(s_k1, kt + 16)) - kt;
-        for (int j = j0; j < j1; ++j)
+    }
+    else
+    {
+        for (int k = k0; k < k1; ++k)
         {
-            const uint2 kk = s_k[j][l];
-            const uint2 vv = s_v[j][l];
+            const size_t o = (size_t)(k & (RING - 1)) * HD;
+            const uint2 kk = *reinterpret_cast<const uint2*>(kb + o);
+            const uint2 vv = *reinterpret_cast<const uint2*>(vb + o);
             const float2 k01 = __half22float2(as_h2(kk.x)), k23 = __half22float2(as_h2(kk.y));
             float d = qv.x * k01.x + qv.y * k01.y + qv.z * k23.x + qv.w * k23.y;
             #pragma unroll
@@ -593,7 +617,6 @@ __global__ void __launch_bounds__(512) k_attn(AttnArgs a)
             acc[2] = acc[2] * cf + p * v23.x; acc[3] = acc[3] * cf + p * v23.y;
             m = mn;
         }
-        __syncthreads();
     }
     float* o = a.part + (((size_t)h * SPLIT + s) * B + w) * (HD + 4);
     *reinterpret_cast<float4*>(o + l * 4) = make_float4(acc[0], acc[1], acc[2], acc[3]);

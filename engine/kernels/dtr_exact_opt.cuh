@@ -721,7 +721,7 @@ inline bool launch_qb_idxq(const State& s, const bind::Layer& b, const bind::Scr
         }
     }
 
-    if (qb_ks1_ok && M >= 16)
+    if (qb_ks1_ok && M >= 9)
     {
         const dec_dense_opt::DtrG d = make_qb_args(b, sc, M, 1);
         const size_t smem = qb_ks1_smem(M);

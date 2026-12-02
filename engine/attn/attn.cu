@@ -648,6 +648,77 @@ __global__ void __launch_bounds__(256) value_project_m(Input input,int start,int
         }
     }
 }
+// value_project_m2<R,MINB,F8>: 0-ULP multi-output value_project_m (R outputs/warp, grid (32/R, heads), block 256).
+// Identical fmaf chain (m=0..15), warp_sum, and __float2half_rn per (row, h, d) -> bit-exact with value_project_m,
+// while cutting context smem reloads & CTA launches by R (Suite 14b GB10: -0.63ms@M4..-2.42ms@M16..-7.34ms@M48).
+template<int R,int MINB,bool F8=false,class Input>
+__global__ void __launch_bounds__(256,MINB) value_project_m2(Input input,int start,int n,const float* context){
+    auto a=resolve(input);if(!a.active)return;
+    const int h=blockIdx.y,warp=threadIdx.x>>5,d0=blockIdx.x*8*R+warp,lane=threadIdx.x&31,t=threadIdx.x;
+    __shared__ __align__(16) float ctx[AVP_ROWS][512];
+    __shared__ __align__(16) half out_s[AVP_ROWS][8*R];
+    float u[R][16];
+    if constexpr(F8){
+        #pragma unroll
+        for(int r=0;r<R;r++){
+            const int d=d0+8*r;
+            const uint8_t* up=(const uint8_t*)a.uv+((int64_t)h*256+d)*512+lane;
+            const float* sp=a.uvs+((int64_t)h*256+d)*4;
+            float sv[4];
+            if((((uintptr_t)sp)&15u)==0u){const float4 sc=*(const float4*)sp;sv[0]=sc.x;sv[1]=sc.y;sv[2]=sc.z;sv[3]=sc.w;}
+            else{sv[0]=sp[0];sv[1]=sp[1];sv[2]=sp[2];sv[3]=sp[3];}
+            #pragma unroll
+            for(int m=0;m<16;m++)u[r][m]=kvb8(__ldg(up+32*m),sv[m>>2]);
+        }
+    }else{
+        #pragma unroll
+        for(int r=0;r<R;r++){
+            const int d=d0+8*r;
+            #pragma unroll
+            for(int m=0;m<16;m++)u[r][m]=wuv<false>(a,h,d,lane+32*m);
+        }
+    }
+    const bool ctx_al16=(((uintptr_t)context)&15u)==0u;
+    const bool out_al16=(((uintptr_t)a.output)&15u)==0u;
+    for(int c=0;c<n;c+=AVP_ROWS){const int nc=min(AVP_ROWS,n-c);
+        if(c)__syncthreads();
+        if(ctx_al16){
+            for(int i=t;i<nc*128;i+=256){const int row=i>>7,k4=(i&127)<<2;
+                *(float4*)&ctx[row][k4]=*(const float4*)(context+((int64_t)(c+row)*a.heads+h)*512+k4);}
+        }else{
+            for(int i=t;i<nc*512;i+=256){const int row=i>>9,k=i&511;ctx[row][k]=context[((int64_t)(c+row)*a.heads+h)*512+k];}
+        }
+        __syncthreads();
+        for(int row=0;row<nc;row++){
+            float s[R];
+            #pragma unroll
+            for(int r=0;r<R;r++){
+                float sum=0;
+                #pragma unroll
+                for(int m=0;m<16;m++)sum=fmaf(ctx[row][lane+32*m],u[r][m],sum);
+                s[r]=sum;
+            }
+            #pragma unroll
+            for(int r=0;r<R;r++)s[r]=warp_sum(s[r]);
+            if(lane==0){
+                #pragma unroll
+                for(int r=0;r<R;r++)out_s[row][8*r+warp]=__float2half_rn(s[r]);
+            }
+        }
+        __syncthreads();
+        if(out_al16){
+            if(t<nc*R){
+                const int row=t/R,seg=t%R;
+                *(uint4*)((half*)a.output+((int64_t)(start+c+row)*a.heads+h)*256+blockIdx.x*8*R+seg*8)=*(const uint4*)&out_s[row][seg*8];
+            }
+        }else{
+            for(int i=t;i<nc*8*R;i+=256){
+                const int row=i/(8*R),j=i%(8*R);
+                ((half*)a.output)[((int64_t)(start+c+row)*a.heads+h)*256+blockIdx.x*8*R+j]=out_s[row][j];
+            }
+        }
+    }
+}
 // absorb_m2<R,QT>: absorb_m with R outputs per warp and the q_b rows staged in one round trip.
 // Warp w of block x owns d = 8R x + w + 8i (i < R): its R lane-strided weight rows are loaded first (6R loads in flight);
 // a chunk of <= AVP_ROWS q_b rows is staged with 16 B loads, each half converted by __half2float (= hfloat; absorb_m's
@@ -659,7 +730,7 @@ __global__ void __launch_bounds__(256) value_project_m(Input input,int start,int
 // Launched with R = 1, QT = true only (launch_absorb_m2, under GR8_ATTN_QT).
 // grid (64/R + 1, heads), block 256; registers capped for one wave (R <= 4: 6 blocks / SM, 64/R + 1 blocks per head; R = 8: 3).
 template<int R,bool QT,bool F8=false,class Input>
-__global__ void __launch_bounds__(256,R==8?3:6) absorb_m2(Input input,int start,int n,float* q,float* rope){
+__global__ void __launch_bounds__(256,R==8?3:(R==4?4:6)) absorb_m2(Input input,int start,int n,float* q,float* rope){
     auto a=resolve(input);if(!a.active)return;
     const int h=blockIdx.y,w=threadIdx.x/32,lane=threadIdx.x%32,t=threadIdx.x;
     if(blockIdx.x==gridDim.x-1){
@@ -1033,10 +1104,13 @@ static void launch_absorb_m(const G6Attn& a,Input input,Work& w,int start,int n,
     if(a.uks)absorb_m<true><<<dim3(64,a.heads),256,0,st>>>(input,start,n,w.q,w.rope);else absorb_m<<<dim3(64,a.heads),256,0,st>>>(input,start,n,w.q,w.rope);}
 template<class Input>
 static void launch_value_project_m(const G6Attn& a,Input input,Work& w,int start,int n,cudaStream_t st){
-    if(a.uvs)value_project_m<true><<<dim3(32,a.heads),256,0,st>>>(input,start,n,w.context);else value_project_m<<<dim3(32,a.heads),256,0,st>>>(input,start,n,w.context);}
+    if(a.uvs){
+        if(n<=2)value_project_m2<2,3,true><<<dim3(16,a.heads),256,0,st>>>(input,start,n,w.context);
+        else value_project_m2<4,2,true><<<dim3(8,a.heads),256,0,st>>>(input,start,n,w.context);
+    }else value_project_m<<<dim3(32,a.heads),256,0,st>>>(input,start,n,w.context);}
 template<class Input>   // GR8_ATTN_QT (tests call it regardless of the build flag); q_b 16 B aligned
 static void launch_absorb_m2(const G6Attn& a,Input input,Work& w,int start,int n,cudaStream_t st){
-    if(a.uks)absorb_m2<2,true,true><<<dim3(64/2+1,a.heads),256,0,st>>>(input,start,n,w.q,w.rope);
+    if(a.uks)absorb_m2<4,true,true><<<dim3(64/4+1,a.heads),256,0,st>>>(input,start,n,w.q,w.rope);
     else absorb_m2<1,true><<<dim3(64+1,a.heads),256,0,st>>>(input,start,n,w.q,w.rope);
 }
 #if defined(DEC_AVP) && DEC_AVP

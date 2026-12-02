@@ -937,8 +937,8 @@ inline void launch_k1_ovl(const K1& k, const K1Ovl& o, cudaStream_t st)
                 else k1_tr3_fc1_ovl_nt<true, K1_V(K2), 2, K1_V(CB)><<<g1, k.b1, k.sm1, st>>>(k.a);
                 if (o.mode == 1)
                 {
-                    const bool use_fc2_256 = (k.a.M <= 16) || (!K1_V(K2) && k.a.M >= 27);
-                    if (use_fc2_256) k1_tr3_fc2_ovl_nt_gs<true, K1_V(K2), K1_V(CB), 256, 2><<<(g2 < 384 ? g2 : 384), 256, static_cast<size_t>(g6mx::tiles(k.a.M) < 4 ? g6mx::tiles(k.a.M) : 4) * 2048, st>>>(k.a);
+                    if (k.a.M <= 16) k1_tr3_fc2_ovl_nt<true, K1_V(K2), 2, K1_V(CB), 512, 1><<<g2, k.b2, k.sm2, st>>>(k.a);
+                    else if (!K1_V(K2) && k.a.M >= 27) k1_tr3_fc2_ovl_nt_gs<true, K1_V(K2), K1_V(CB), 256, 2><<<(g2 < 384 ? g2 : 384), 256, static_cast<size_t>(g6mx::tiles(k.a.M) < 4 ? g6mx::tiles(k.a.M) : 4) * 2048, st>>>(k.a);
                     else k1_tr3_fc2_ovl_nt_gs<true, K1_V(K2), K1_V(CB), 512, 1><<<(g2 < 384 ? g2 : 384), k.b2, k.sm2, st>>>(k.a);
                 }
                 return;
