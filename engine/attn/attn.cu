@@ -786,14 +786,15 @@ static int& attn_posidx(){static int v=knob::attn_posidx();return v;}
 static bool use_posidx(const G6Attn& a){return attn_posidx()&&!a.reuse_indices&&a.context<=TOP;}
 static bool al16(const void* p){return ((uintptr_t)p&15)==0;}
 struct Work {
-    float *q,*rope,*weights,*si,*so,*prob,*parts,*context;
-    half* iq;int *ii,*io,*offsets;uint64_t* selected;SelectionState* selection;int* histogram;void* temp;size_t temp_bytes,total;
+    float *q,*rope,*weights,*iweff,*si,*so,*prob,*parts,*context;
+    half* iq;uint8_t* iq_e4;int *ii,*io,*offsets;uint64_t* selected;SelectionState* selection;int* histogram;void* temp;size_t temp_bytes,total;
 };
 static bool valid(const G6Attn& a){return a.rows>0&&(a.heads==g6nr::HMIN||a.heads==g6nr::HMAX)&&a.context>0&&a.page_size>0&&!(a.page_size&(a.page_size-1))&&a.page_count>0&&a.table_size>0&&a.query_tile>0&&a.query_tile<=64&&a.context<=INT_MAX/a.query_tile;}
 static Work workspace(const G6Attn& a,void* base){
     Work w{};size_t n=0;const size_t R=std::min(a.rows,a.query_tile),H=a.heads,T=a.context;
     auto alloc=[&](size_t bytes){size_t old=n;n=(n+bytes+255)&~size_t(255);return (void*)((uintptr_t)base+old);};
     w.q=(float*)alloc(R*H*512*4);w.rope=(float*)alloc(R*H*64*4);w.iq=(half*)alloc(R*32*128*2);w.weights=(float*)alloc(R*32*4);
+    w.iq_e4=(uint8_t*)alloc(R*32*128);w.iweff=(float*)alloc(R*32*4);
 #ifdef SEL32
     // select_index never sorts past 32768 here: so holds only threshold_compact32's bins, and io, offsets and the CUB
     // temp are unused
@@ -913,11 +914,11 @@ static bool idx31_ok(const G6Attn& a,int n){
     return n<=IDX31_ROWS;
 }
 template<class Input>
-static void launch_index_scores31(const G6Attn& a,Input input,Work& w,int start,int n,cudaStream_t st,bool write_tail=true){
-    if(idx31_ok(a,n))launch_index_scores_m(a,input,w,start,n,st,write_tail);
+static void launch_index_scores31(const G6Attn& a,Input input,Work& w,int start,int n,cudaStream_t st,bool write_tail=true,bool allow_e4m3=true){
+    if(idx31_ok(a,n))launch_index_scores_m(a,input,w,start,n,st,write_tail,allow_e4m3);
     else if(attn_idx_grp()||s2_batched_step(a)){
         const int G=attn_idx_grp()?attn_idx_grp():16;
-        launch_index_scores_g(a,input,w,start,n,G,st,/*write_ids=*/false,write_tail);
+        launch_index_scores_g(a,input,w,start,n,G,st,/*write_ids=*/false,write_tail,allow_e4m3);
     }else launch_index_scores(a,input,w,start,n,st);
 }
 template<class Input>
@@ -942,7 +943,11 @@ static bool idx_keys_shared(const G6Attn&,int){return false;}
 template<class Input>
 static cudaError_t make_index(const G6Attn& a,Input input,Work& w,int start,int count,cudaStream_t stream,float* diagnostic){
     prep_index<<<dim3(count,32),128,0,stream>>>(input,start,w.iq,w.weights);
+#if defined(DEC_IDX31) && DEC_IDX31
+    launch_index_scores31(a,input,w,start,count,stream,true,!diagnostic);
+#else
     LAUNCH_INDEX_SCORES(a,input,w,start,count,stream);
+#endif
     if(diagnostic)return cudaMemcpyAsync(diagnostic+(int64_t)start*a.context,w.si,(size_t)count*a.context*4,cudaMemcpyDeviceToDevice,stream);
     return SELECT_INDEX(a,input,w,start,count,stream);
 }

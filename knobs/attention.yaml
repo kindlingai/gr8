@@ -157,6 +157,15 @@ knobs:
     doc: >-
       In S2 batched decode steps the per-row indexer reads each key tile once for up to this many rows of one session,
       with the same bits. 0 is off.
+  GR8_DEC_IDX_E4M3:
+    scope: agree
+    kind: flag
+    default: "0"
+    values: "0|1"
+    legacy: []
+    doc: >-
+      Use native FP8 E4M3 tensor-core MMA (mma.m16n8k32, 64 keys per CTA) for decode DSA indexer scoring
+      (index_scores_m and index_scores_g, page_size >= 64). 0 runs the bit-exact FP16 WMMA indexer.
   GR8_IDX_VEC:
     scope: agree
     kind: flag

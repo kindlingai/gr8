@@ -49,8 +49,145 @@ __global__ void index_scores_m(Input input,int start,int n,const half* q,const f
         __syncthreads();
     }
 }
+static int& dec_idx_e4m3(){static int v=knob::dec_idx_e4m3()?1:0;return v;}
+__device__ __forceinline__ uint32_t dec_idx_saddr(const void* p){return static_cast<uint32_t>(__cvta_generic_to_shared(p));}
+__device__ __forceinline__ void dec_idx_ldsm4(uint32_t d[4],uint32_t addr){
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 :"=r"(d[0]),"=r"(d[1]),"=r"(d[2]),"=r"(d[3]):"r"(addr));
+}
+__device__ __forceinline__ void dec_idx_mma16832_e4(
+    float* c,uint32_t a0,uint32_t a1,uint32_t a2,uint32_t a3,uint32_t b0,uint32_t b1){
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 :"+f"(c[0]),"+f"(c[1]),"+f"(c[2]),"+f"(c[3])
+                 :"r"(a0),"r"(a1),"r"(a2),"r"(a3),"r"(b0),"r"(b1));
+}
+__device__ __forceinline__ uint32_t dec_idx_f2_e4m3x2(float a,float b){
+    uint32_t r;
+    asm("{ .reg .b16 t; cvt.rn.satfinite.e4m3x2.f32 t, %2, %1; cvt.u32.u16 %0, t; }":"=r"(r):"f"(a),"f"(b));
+    return r;
+}
+// Quantize decode indexer Q [n, 32, 128] FP16 -> E4M3 + per-head effective weight w_eff = weight * (amax / 448).
+// Propagates any non-finite Q element into w_eff = NaN so the scoring epilogue raises error(a, 4).
+__global__ void __launch_bounds__(128) quant_idx_q_e4m3_dec(
+    int n,const half* __restrict__ q,const float* __restrict__ weight,
+    uint8_t* __restrict__ q_e4,float* __restrict__ w_eff){
+    const int row=blockIdx.x,h=blockIdx.y*4+(threadIdx.x>>5),l=threadIdx.x&31;
+    if(row>=n||h>=32)return;
+    const half* src=q+((int64_t)row*32+h)*128;
+    const uint2 raw=*reinterpret_cast<const uint2*>(src+l*4);
+    const float2 f0=__half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+    const float2 f1=__half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+    const bool bad=!isfinite(f0.x)||!isfinite(f0.y)||!isfinite(f1.x)||!isfinite(f1.y);
+    const bool any_bad=__any_sync(0xffffffffu,bad);
+    float am=fmaxf(fmaxf(fabsf(f0.x),fabsf(f0.y)),fmaxf(fabsf(f1.x),fabsf(f1.y)));
+    #pragma unroll
+    for(int o=16;o>0;o>>=1)am=fmaxf(am,__shfl_xor_sync(0xffffffffu,am,o));
+    const float qscale=am*(1.f/448.f);
+    const float inv=qscale>0.f?(448.f/am):0.f;
+    const uint32_t p0=dec_idx_f2_e4m3x2(f0.x*inv,f0.y*inv);
+    const uint32_t p1=dec_idx_f2_e4m3x2(f1.x*inv,f1.y*inv);
+    reinterpret_cast<uint32_t*>(q_e4+((int64_t)row*32+h)*128)[l]=p0|(p1<<16);
+    if(l==0)w_eff[(int64_t)row*32+h]=any_bad?NAN:(weight[(int64_t)row*32+h]*qscale);
+}
+// Native E4M3 x E4M3 mma.m16n8k32 decode indexer (64 keys/CTA, 4 warps x 16 keys, zero FP8->FP16 key conversion).
+// Requires page_size >= 64 (power of two), so one 64-key tile lies within one contiguous page.
+template<bool WRITE_TAIL=true,class Input>
+__global__ void __launch_bounds__(128,4) index_scores_m_e4m3(
+    Input input,int start,int n,const uint8_t* __restrict__ q_e4,const float* __restrict__ w_eff,float* __restrict__ scores){
+    auto a=resolve(input);if(!a.active)return;
+    const int t0=blockIdx.x*64,t=threadIdx.x,w=t>>5,l=t&31,g=l>>2,c=l&3;
+    int pmax=-1;for(int row=0;row<n;row++)pmax=max(pmax,a.positions[start+row]);
+    const bool skip=t0>pmax||!CP_MINE(a,t0);
+    if(skip){
+        if constexpr(WRITE_TAIL){if(t<64&&t0+t<a.context)for(int row=0;row<n;row++)scores[(int64_t)row*a.context+t0+t]=-INFINITY;}
+        return;
+    }
+    __shared__ __align__(32) uint8_t B[64*128];
+    __shared__ __align__(32) float2 O[4][32][8];
+    __shared__ float scales[64];
+    const int live=min(64,max(0,a.live_context-t0));
+    float s_dummy=0.f;
+    const uint8_t* src=live>0?ik_at(a,t0,s_dummy):nullptr;
+    const float* sc_ptr=src?reinterpret_cast<const float*>(src-(t0%a.page_size)*128+a.page_size*128)+(t0%a.page_size):nullptr;
+    #pragma unroll
+    for(int u=0;u<4;++u){
+        const int i=t+u*128,krow=i>>3,ch=i&7;
+        const int4 v=(src&&krow<live)?__ldg(reinterpret_cast<const int4*>(src+(int64_t)krow*128+ch*16)):make_int4(0,0,0,0);
+        *reinterpret_cast<int4*>(B+(krow*8+(ch^(krow&7)))*16)=v;
+    }
+    if(t<64)scales[t]=(sc_ptr&&t<live)?__ldg(sc_ptr+t):0.f;
+    __syncthreads();
+    const uint32_t b_base=dec_idx_saddr(B);
+    const int b_krow_lo=(l&7)+((l>>4)&1)*8,b_ch_bit=(l>>3)&1,b_xor=l&7,k_warp=w*16;
+    for(int row=0;row<n;++row){
+        const int r=start+row,pos=a.positions[r];
+        float* out=scores+(int64_t)row*a.context;
+        if(t0>pos){
+            if constexpr(WRITE_TAIL){if(l<16&&t0+k_warp+l<a.context)out[t0+k_warp+l]=-INFINITY;}
+            continue;
+        }
+        const float w_mine=__ldg(w_eff+(int64_t)row*32+l);
+        const uint8_t* q0_base=q_e4+((int64_t)row*32)*128;
+        const uint8_t* q1_base=q0_base+16*128;
+        float C00[4]={0.f,0.f,0.f,0.f},C01[4]={0.f,0.f,0.f,0.f},C10[4]={0.f,0.f,0.f,0.f},C11[4]={0.f,0.f,0.f,0.f};
+        #pragma unroll
+        for(int k=0;k<128;k+=32){
+            const uint32_t a0_0=__ldg(reinterpret_cast<const uint32_t*>(q0_base+g*128+k+4*c));
+            const uint32_t a0_1=__ldg(reinterpret_cast<const uint32_t*>(q0_base+(g+8)*128+k+4*c));
+            const uint32_t a0_2=__ldg(reinterpret_cast<const uint32_t*>(q0_base+g*128+k+4*c+16));
+            const uint32_t a0_3=__ldg(reinterpret_cast<const uint32_t*>(q0_base+(g+8)*128+k+4*c+16));
+            const uint32_t a1_0=__ldg(reinterpret_cast<const uint32_t*>(q1_base+g*128+k+4*c));
+            const uint32_t a1_1=__ldg(reinterpret_cast<const uint32_t*>(q1_base+(g+8)*128+k+4*c));
+            const uint32_t a1_2=__ldg(reinterpret_cast<const uint32_t*>(q1_base+g*128+k+4*c+16));
+            const uint32_t a1_3=__ldg(reinterpret_cast<const uint32_t*>(q1_base+(g+8)*128+k+4*c+16));
+            const int ch_sw=((k>>4)+b_ch_bit)^b_xor;
+            uint32_t b[4];
+            dec_idx_ldsm4(b,b_base+(((k_warp+b_krow_lo)*8)+ch_sw)*16u);
+            dec_idx_mma16832_e4(C00,a0_0,a0_1,a0_2,a0_3,b[0],b[1]);
+            dec_idx_mma16832_e4(C10,a1_0,a1_1,a1_2,a1_3,b[0],b[1]);
+            dec_idx_mma16832_e4(C01,a0_0,a0_1,a0_2,a0_3,b[2],b[3]);
+            dec_idx_mma16832_e4(C11,a1_0,a1_1,a1_2,a1_3,b[2],b[3]);
+        }
+        const int col0=c^g,col1=(4+c)^g;
+        O[w][g][col0]=make_float2(C00[0],C00[1]);O[w][g+8][col0]=make_float2(C00[2],C00[3]);
+        O[w][g+16][col0]=make_float2(C10[0],C10[1]);O[w][g+24][col0]=make_float2(C10[2],C10[3]);
+        O[w][g][col1]=make_float2(C01[0],C01[1]);O[w][g+8][col1]=make_float2(C01[2],C01[3]);
+        O[w][g+16][col1]=make_float2(C11[0],C11[1]);O[w][g+24][col1]=make_float2(C11[2],C11[3]);
+        __syncwarp();
+        const int k_sub=l&15,h_half=(l>>4)*16,col2=k_sub>>1,sub=k_sub&1;
+        float x=0.f;
+        #pragma unroll
+        for(int dh=0;dh<16;++dh){
+            const int h=h_half+dh;
+            const float wh=__shfl_sync(0xffffffffu,w_mine,h);
+            const float2 fv=O[w][h][col2^(h&7)];
+            x+=fmaxf(sub?fv.y:fv.x,0.f)*wh;
+        }
+        x+=__shfl_xor_sync(0xffffffffu,x,16);
+        if(l<16){
+            const int k_local=k_warp+l,key_pos=t0+k_local;
+            if(key_pos<a.context){
+                float s=x*scales[k_local];
+                if(key_pos>pos||!CP_MINE(a,key_pos))s=-INFINITY;
+                else if(!isfinite(s)){error(a,4);s=-INFINITY;}
+                out[key_pos]=s;
+            }
+        }
+        __syncwarp();
+    }
+}
+static bool dec_idx_e4m3_ok(const G6Attn& a,const Work& w){
+    return dec_idx_e4m3()&&a.page_size>=64&&!(a.page_size&63)&&w.iq_e4&&w.iweff;
+}
 template<class Input>
-static void launch_index_scores_m(const G6Attn& a,Input input,Work& w,int start,int n,cudaStream_t st,bool write_tail=true){
+static void launch_index_scores_m(const G6Attn& a,Input input,Work& w,int start,int n,cudaStream_t st,bool write_tail=true,bool allow_e4m3=true){
+    if(allow_e4m3&&dec_idx_e4m3_ok(a,w)){
+        quant_idx_q_e4m3_dec<<<dim3(n,8),128,0,st>>>(n,w.iq,w.weights,w.iq_e4,w.iweff);
+        if(write_tail)index_scores_m_e4m3<true><<<(a.context+63)/64,128,0,st>>>(input,start,n,w.iq_e4,w.iweff,w.si);
+        else index_scores_m_e4m3<false><<<(a.context+63)/64,128,0,st>>>(input,start,n,w.iq_e4,w.iweff,w.si);
+        return;
+    }
     if(write_tail)index_scores_m<true><<<(a.context+31)/32,128,0,st>>>(input,start,n,w.iq,w.weights,w.si);
     else index_scores_m<false><<<(a.context+31)/32,128,0,st>>>(input,start,n,w.iq,w.weights,w.si);
 }
@@ -146,8 +283,127 @@ __global__ void __launch_bounds__(128) index_scores_g(Input input,int start,int 
         __syncwarp();
     }
 }
+template<bool WRITE_IDS=true,bool WRITE_TAIL=true,class Input>
+__global__ void __launch_bounds__(128,4) index_scores_g_e4m3(
+    Input input,int start,int n,int G,const uint8_t* __restrict__ q_e4,const float* __restrict__ w_eff,float* __restrict__ scores,int* __restrict__ ids){
+    auto a=resolve(input);if(!a.active)return;
+    const int t0=blockIdx.x*64,row0=blockIdx.y,r0=start+row0,t=threadIdx.x,w=t>>5,l=t&31,g_m=l>>2,c=l&3;
+    if(row0%G&&same_session(input,r0-1,r0))return;
+    int g=1;while(row0+g<n&&(row0+g)%G&&same_session(input,r0,r0+g))g++;
+    FOR_ROW(a,input,r0);
+    int pmax=-1;for(int k=0;k<g;k++)pmax=max(pmax,a.positions[r0+k]);
+    const bool skip=(t0>pmax)||!CP_MINE(a,t0);
+    if(skip){
+        if constexpr(WRITE_TAIL){
+            if(l<16){
+                const int key_pos=t0+w*16+l;
+                if(key_pos<a.context){
+                    for(int k=0;k<g;++k){
+                        const int row=row0+k;
+                        scores[(int64_t)row*a.context+key_pos]=-INFINITY;
+                        if constexpr(WRITE_IDS)ids[(int64_t)row*a.context+key_pos]=key_pos;
+                    }
+                }
+            }
+        }
+        return;
+    }
+    __shared__ __align__(32) uint8_t B[64*128];
+    __shared__ __align__(32) float2 O[4][32][8];
+    __shared__ float scales[64];
+    const int live=min(64,max(0,a.live_context-t0));
+    float s_dummy=0.f;
+    const uint8_t* src=live>0?ik_at(a,t0,s_dummy):nullptr;
+    const float* sc_ptr=src?reinterpret_cast<const float*>(src-(t0%a.page_size)*128+a.page_size*128)+(t0%a.page_size):nullptr;
+    #pragma unroll
+    for(int u=0;u<4;++u){
+        const int i=t+u*128,krow=i>>3,ch=i&7;
+        const int4 v=(src&&krow<live)?__ldg(reinterpret_cast<const int4*>(src+(int64_t)krow*128+ch*16)):make_int4(0,0,0,0);
+        *reinterpret_cast<int4*>(B+(krow*8+(ch^(krow&7)))*16)=v;
+    }
+    if(t<64)scales[t]=(sc_ptr&&t<live)?__ldg(sc_ptr+t):0.f;
+    __syncthreads();
+    const uint32_t b_base=dec_idx_saddr(B);
+    const int b_krow_lo=(l&7)+((l>>4)&1)*8,b_ch_bit=(l>>3)&1,b_xor=l&7,k_warp=w*16;
+    for(int k=0;k<g;++k){
+        const int row=row0+k,r=start+row,pos=a.positions[r];
+        if(t0>pos){
+            if constexpr(WRITE_TAIL){
+                if(l<16){
+                    const int key_pos=t0+k_warp+l;
+                    if(key_pos<a.context){
+                        scores[(int64_t)row*a.context+key_pos]=-INFINITY;
+                        if constexpr(WRITE_IDS)ids[(int64_t)row*a.context+key_pos]=key_pos;
+                    }
+                }
+            }
+            continue;
+        }
+        const float w_mine=__ldg(w_eff+(int64_t)row*32+l);
+        const uint8_t* q0_base=q_e4+((int64_t)row*32)*128;
+        const uint8_t* q1_base=q0_base+16*128;
+        float C00[4]={0.f,0.f,0.f,0.f},C01[4]={0.f,0.f,0.f,0.f},C10[4]={0.f,0.f,0.f,0.f},C11[4]={0.f,0.f,0.f,0.f};
+        #pragma unroll
+        for(int kk=0;kk<128;kk+=32){
+            const uint32_t a0_0=__ldg(reinterpret_cast<const uint32_t*>(q0_base+g_m*128+kk+4*c));
+            const uint32_t a0_1=__ldg(reinterpret_cast<const uint32_t*>(q0_base+(g_m+8)*128+kk+4*c));
+            const uint32_t a0_2=__ldg(reinterpret_cast<const uint32_t*>(q0_base+g_m*128+kk+4*c+16));
+            const uint32_t a0_3=__ldg(reinterpret_cast<const uint32_t*>(q0_base+(g_m+8)*128+kk+4*c+16));
+            const uint32_t a1_0=__ldg(reinterpret_cast<const uint32_t*>(q1_base+g_m*128+kk+4*c));
+            const uint32_t a1_1=__ldg(reinterpret_cast<const uint32_t*>(q1_base+(g_m+8)*128+kk+4*c));
+            const uint32_t a1_2=__ldg(reinterpret_cast<const uint32_t*>(q1_base+g_m*128+kk+4*c+16));
+            const uint32_t a1_3=__ldg(reinterpret_cast<const uint32_t*>(q1_base+(g_m+8)*128+kk+4*c+16));
+            const int ch_sw=((kk>>4)+b_ch_bit)^b_xor;
+            uint32_t b[4];
+            dec_idx_ldsm4(b,b_base+(((k_warp+b_krow_lo)*8)+ch_sw)*16u);
+            dec_idx_mma16832_e4(C00,a0_0,a0_1,a0_2,a0_3,b[0],b[1]);
+            dec_idx_mma16832_e4(C10,a1_0,a1_1,a1_2,a1_3,b[0],b[1]);
+            dec_idx_mma16832_e4(C01,a0_0,a0_1,a0_2,a0_3,b[2],b[3]);
+            dec_idx_mma16832_e4(C11,a1_0,a1_1,a1_2,a1_3,b[2],b[3]);
+        }
+        const int col0=c^g_m,col1=(4+c)^g_m;
+        O[w][g_m][col0]=make_float2(C00[0],C00[1]);O[w][g_m+8][col0]=make_float2(C00[2],C00[3]);
+        O[w][g_m+16][col0]=make_float2(C10[0],C10[1]);O[w][g_m+24][col0]=make_float2(C10[2],C10[3]);
+        O[w][g_m][col1]=make_float2(C01[0],C01[1]);O[w][g_m+8][col1]=make_float2(C01[2],C01[3]);
+        O[w][g_m+16][col1]=make_float2(C11[0],C11[1]);O[w][g_m+24][col1]=make_float2(C11[2],C11[3]);
+        __syncwarp();
+        const int k_sub=l&15,h_half=(l>>4)*16,col2=k_sub>>1,sub=k_sub&1;
+        float x=0.f;
+        #pragma unroll
+        for(int dh=0;dh<16;++dh){
+            const int h=h_half+dh;
+            const float wh=__shfl_sync(0xffffffffu,w_mine,h);
+            const float2 fv=O[w][h][col2^(h&7)];
+            x+=fmaxf(sub?fv.y:fv.x,0.f)*wh;
+        }
+        x+=__shfl_xor_sync(0xffffffffu,x,16);
+        if(l<16){
+            const int k_local=k_warp+l,key_pos=t0+k_local;
+            if(key_pos<a.context){
+                float s=x*scales[k_local];
+                if(key_pos>pos||!CP_MINE(a,key_pos))s=-INFINITY;
+                else if(!isfinite(s)){error(a,4);s=-INFINITY;}
+                scores[(int64_t)row*a.context+key_pos]=s;
+                if constexpr(WRITE_IDS)ids[(int64_t)row*a.context+key_pos]=key_pos;
+            }
+        }
+        __syncwarp();
+    }
+}
 template<class Input>
-static void launch_index_scores_g(const G6Attn& a,Input input,Work& w,int start,int n,int G,cudaStream_t st,bool write_ids=true,bool write_tail=true){
+static void launch_index_scores_g(const G6Attn& a,Input input,Work& w,int start,int n,int G,cudaStream_t st,bool write_ids=true,bool write_tail=true,bool allow_e4m3=true){
+    if(allow_e4m3&&dec_idx_e4m3_ok(a,w)){
+        quant_idx_q_e4m3_dec<<<dim3(n,8),128,0,st>>>(n,w.iq,w.weights,w.iq_e4,w.iweff);
+        const dim3 grid((a.context+63)/64,n);
+        if(write_ids){
+            if(write_tail)index_scores_g_e4m3<true,true><<<grid,128,0,st>>>(input,start,n,G,w.iq_e4,w.iweff,w.si,w.ii);
+            else index_scores_g_e4m3<true,false><<<grid,128,0,st>>>(input,start,n,G,w.iq_e4,w.iweff,w.si,w.ii);
+        }else{
+            if(write_tail)index_scores_g_e4m3<false,true><<<grid,128,0,st>>>(input,start,n,G,w.iq_e4,w.iweff,w.si,w.ii);
+            else index_scores_g_e4m3<false,false><<<grid,128,0,st>>>(input,start,n,G,w.iq_e4,w.iweff,w.si,w.ii);
+        }
+        return;
+    }
     const dim3 grid((a.context+31)/32,n);
     if(write_ids){
         if(write_tail)index_scores_g<true,true><<<grid,128,0,st>>>(input,start,n,G,w.iq,w.weights,w.si,w.ii);
