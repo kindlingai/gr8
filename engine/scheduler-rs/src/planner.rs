@@ -1551,7 +1551,11 @@ impl<E: Engine> Batch<E> {
                 let cap = cap.min(max_extra);
                 for j in 1..=cap {
                     tok[qu][j] = ds.sd[j];
-                    prob[qu][j] = self.dsp_conc_prob(qu, j, ds.sl[j]);
+                    prob[qu][j] = if ds.pld_k > 0 && (j as i32) <= ds.pld_k {
+                        if ds.pld_tier == 1 { 0.96 } else { 0.92 }
+                    } else {
+                        self.dsp_conc_prob(qu, j, ds.sl[j])
+                    };
                     ng_used[qu][j] = false;
                 }
                 avail[qu] = cap as i32;
@@ -1819,20 +1823,33 @@ impl<E: Engine> Batch<E> {
             bonus_tok[qu] = self.tm[r0 + a as usize];
             let (c, kept) = commit(&mut self.st[qu], &mut self.stats[qu], &self.tm[r0..r0 + (a + 1) as usize]);
             if dsp_used[qu] {
-                let sl = self.dsp_slots[qu].sl;
-                let miss_pred: f64 = (1..=(a + 1).min(kv) as usize)
-                    .map(|j| 1.0 - self.dsp_conc_prob(qu, j, sl[j]))
-                    .sum();
-                let miss_got = if a < kv { 1.0 } else { 0.0 };
-                if self.dsp_sl.on {
-                    self.dsp_sl.observe(kv, a, Some(&sl), 0.0);
+                let was_pld = self.dsp_slots[qu].pld_k > 0;
+                self.dsp_slots[qu].pld_k = 0;
+                self.dsp_slots[qu].pld_tier = 0;
+                if was_pld {
+                    let ds = &mut self.dsp_slots[qu];
+                    ds.pld_rounds += 1;
+                    ds.pld_drafted += kv as i64;
+                    ds.pld_tokens += (a + 1) as i64;
+                    ds.dsp_rounds += 1;
+                    ds.dsp_drafted += kv as i64;
+                    ds.dsp_tokens += (a + 1) as i64;
+                } else {
+                    let sl = self.dsp_slots[qu].sl;
+                    let miss_pred: f64 = (1..=(a + 1).min(kv) as usize)
+                        .map(|j| 1.0 - self.dsp_conc_prob(qu, j, sl[j]))
+                        .sum();
+                    let miss_got = if a < kv { 1.0 } else { 0.0 };
+                    if self.dsp_sl.on {
+                        self.dsp_sl.observe(kv, a, Some(&sl), 0.0);
+                    }
+                    let ds = &mut self.dsp_slots[qu];
+                    ds.cal_miss_got = ds.cal_miss_got * 0.90 + miss_got;
+                    ds.cal_miss_pred = ds.cal_miss_pred * 0.90 + miss_pred;
+                    ds.dsp_rounds += 1;
+                    ds.dsp_drafted += kv as i64;
+                    ds.dsp_tokens += (a + 1) as i64;
                 }
-                let ds = &mut self.dsp_slots[qu];
-                ds.cal_miss_got = ds.cal_miss_got * 0.90 + miss_got;
-                ds.cal_miss_pred = ds.cal_miss_pred * 0.90 + miss_pred;
-                ds.dsp_rounds += 1;
-                ds.dsp_drafted += kv as i64;
-                ds.dsp_tokens += (a + 1) as i64;
             } else {
                 self.sl[qu].observe(kv, a, None, 0.0);
             }
@@ -1911,7 +1928,17 @@ impl<E: Engine> Batch<E> {
                 };
                 let bs = (eff_mb / cnt).min(DSP_B as i32);
                 let do_q = !self.dsp_conc_mtp;
-                let mut req = DspBatchReq { count: cnt, bs, query: do_q, phase: 0, ..DspBatchReq::default() };
+                let mut pld_hits: [Option<(i32, [i32; DSP_B])>; DSP_BATCH_MAX] = [None; DSP_BATCH_MAX];
+                let mut all_pld = do_q;
+                if do_q {
+                    for (j, &q) in dsp_on.as_slice().iter().enumerate() {
+                        pld_hits[j] = self.dsp_pld_try(q as usize);
+                        if pld_hits[j].is_none() {
+                            all_pld = false;
+                        }
+                    }
+                }
+                let mut req = DspBatchReq { count: cnt, bs, query: do_q && !all_pld, phase: 0, ..DspBatchReq::default() };
                 for (j, &q) in dsp_on.as_slice().iter().enumerate() {
                     let qu = q as usize;
                     req.sess[j] = q;
@@ -1924,19 +1951,49 @@ impl<E: Engine> Batch<E> {
                 let out = self.e.dsp_batch(&req)?;
                 for (j, &q) in dsp_on.as_slice().iter().enumerate() {
                     let qu = q as usize;
-                    let ds = &mut self.dsp_slots[qu];
                     if do_q {
-                        let bsu = bs as usize;
-                        ds.sd[1..bsu].copy_from_slice(&out.tok[j][1..bsu]);
-                        ds.sl[1..bsu].copy_from_slice(&out.lp[j][1..bsu]);
-                        ds.dsp_have = true;
-                        ds.dsp_have_k = bs - 1;
-                        ds.cand = CAND_DSP;
-                        self.st[qu].mtp = false;
-                        self.st[qu].warm = 0;
+                        if let Some((pk, ptok)) = pld_hits[j] {
+                            let pku = (pk as usize).min(DSP_KX);
+                            let ds = &mut self.dsp_slots[qu];
+                            ds.sd[1..=pku].copy_from_slice(&ptok[1..=pku]);
+                            for t in 1..=pku { ds.sl[t] = 0.0; }
+                            ds.dsp_have = true;
+                            ds.dsp_have_k = pku as i32;
+                            ds.pld_k = pku as i32;
+                            ds.pld_tier = 1;
+                            ds.cand = CAND_DSP;
+                            self.st[qu].mtp = false;
+                            self.st[qu].warm = 0;
+                        } else {
+                            let bsu = bs as usize;
+                            {
+                                let ds = &mut self.dsp_slots[qu];
+                                ds.sd[1..bsu].copy_from_slice(&out.tok[j][1..bsu]);
+                                ds.sl[1..bsu].copy_from_slice(&out.lp[j][1..bsu]);
+                                ds.dsp_have = true;
+                                ds.dsp_have_k = bs - 1;
+                                ds.pld_k = 0;
+                                ds.pld_tier = 0;
+                                ds.cand = CAND_DSP;
+                            }
+                            if let Some((pk, ptok)) = self.dsp_pld_val_try(qu) {
+                                let pku = (pk as usize).min(DSP_KX);
+                                let ds = &mut self.dsp_slots[qu];
+                                ds.sd[1..=pku].copy_from_slice(&ptok[1..=pku]);
+                                for t in 2..=pku { ds.sl[t] = -0.05; }
+                                ds.dsp_have_k = pku as i32;
+                                ds.pld_k = pku as i32;
+                                ds.pld_tier = 2;
+                            }
+                            self.st[qu].mtp = false;
+                            self.st[qu].warm = 0;
+                        }
                     } else {
+                        let ds = &mut self.dsp_slots[qu];
                         ds.dsp_have = false;
                         ds.dsp_have_k = 0;
+                        ds.pld_k = 0;
+                        ds.pld_tier = 0;
                     }
                 }
             }
@@ -5987,5 +6044,94 @@ pub(crate) mod tests {
         assert_eq!(b.sel.m.rounds, 0, "lazy_mtp round-1 must not pollute sel.m.rounds");
         assert_eq!(b.dsp_stats(0).cand, CAND_DSP, "healthy DSpine must not be falsely hijacked by round-1 phantom MTP rate");
         assert_eq!(b.stats[0].switches, 0, "expected 0 switches on healthy DSpine prompt");
+    }
+
+    #[test]
+    fn conc_dsp_pld_all_and_partial() {
+        use std::cell::RefCell;
+        struct ConcPldEng {
+            calls: RefCell<Vec<DspBatchReq>>,
+            truth: Vec<Vec<i32>>,
+        }
+        impl Engine for ConcPldEng {
+            fn run(&self, s: &StepBuf, out: &mut [i32]) -> Res<()> {
+                for (i, r) in s.r.iter().enumerate() {
+                    out[i] = self.truth[r.sess as usize].get((r.pos + 1) as usize).copied().unwrap_or(999);
+                }
+                Ok(())
+            }
+            fn has_round(&self) -> bool { false }
+            fn round(&self, _: i32, _: i64, _: i32, _: i32, _: i32) -> Res<()> { Ok(()) }
+            fn has_prompt(&self) -> bool { false }
+            fn prompt(&self, _: i32, _: i32, _: i32) -> Res<()> { Ok(()) }
+            fn has_emit(&self) -> bool { false }
+            fn emit(&self, _: i32, _: &[i32], _: i32) -> Res<bool> { Ok(false) }
+            fn has_lp(&self) -> bool { false }
+            fn lp(&self, _: i32) -> Res<f32> { Ok(0.0) }
+            fn has_dfl(&self) -> bool { false }
+            fn dfl(&self, _: &DflReq) -> Res<DflDrafts> { Ok(DflDrafts::default()) }
+            fn has_dfl_start(&self) -> bool { false }
+            fn dfl_start(&self, _: i32) -> Res<i32> { Ok(0) }
+            fn has_dsp(&self) -> bool { true }
+            fn dsp(&self, _r: &DflReq) -> Res<DspDrafts> {
+                Ok(DspDrafts { tok: [77; DSP_B], lp: [-0.4; DSP_B] })
+            }
+            fn has_dsp_start(&self) -> bool { true }
+            fn dsp_start(&self, _: i32) -> Res<i32> { Ok(0) }
+            fn has_dsp_batch(&self) -> bool { true }
+            fn dsp_batch(&self, r: &DspBatchReq) -> Res<DspBatchDrafts> {
+                self.calls.borrow_mut().push(*r);
+                let mut out = DspBatchDrafts::default();
+                for j in 0..(r.count as usize) {
+                    out.tok[j] = [77; DSP_B];
+                    out.lp[j] = [-0.4; DSP_B];
+                }
+                Ok(out)
+            }
+        }
+        let mut p_rep: Vec<i32> = (1000..1128).collect();
+        p_rep.extend(1000..1040);
+        let mut truth_rep = p_rep.clone();
+        truth_rep.extend(1040..1128);
+        let p_norep: Vec<i32> = (2000..2168).collect();
+        let mut truth_norep = p_norep.clone();
+        truth_norep.extend(3000..3088);
+
+        // Case 1: ALL concurrent sessions hit Tier-1 PLD -> req.query must become false!
+        {
+            let e = ConcPldEng { calls: RefCell::new(Vec::new()), truth: vec![truth_rep.clone(), truth_rep.clone()] };
+            let mut b = Batch::new(4, 48, 3, true, false, Cost::default(), e);
+            let mut cfg = CDspCfg { on: true, kv: 15, adaptive: true, start_cand: CAND_DSP, direct_lp: 1.75, conc_max: 8, conc_mb: 32, pld: 16, pld_min_ctx: 64, ..CDspCfg::default() };
+            cfg.conc_slope = 0.45;
+            b.dspine(&cfg);
+            let mut s0 = session(&p_rep, 40); s0.dflash = true;
+            let mut s1 = session(&p_rep, 40); s1.dflash = true;
+            b.admit(&[0, 1], &[s0, s1]).unwrap();
+            for _ in 0..8 {
+                if !b.round(&[0, 1]).unwrap() { break; }
+            }
+            let calls = b.e.calls.borrow();
+            assert!(!calls.is_empty(), "expected dsp_batch calls");
+            assert!(calls.iter().any(|c| !c.query), "all-PLD concurrent batch must skip DSpine query (query=false)");
+            assert!(b.dsp_stats(0).pld_rounds > 0 && b.dsp_stats(1).pld_rounds > 0, "both sessions must record concurrent PLD hits");
+        }
+        // Case 2: Partial PLD (sess 0 hits PLD, sess 1 does not) -> query=true, sess 0 still uses PLD!
+        {
+            let e = ConcPldEng { calls: RefCell::new(Vec::new()), truth: vec![truth_rep.clone(), truth_norep.clone()] };
+            let mut b = Batch::new(4, 48, 3, true, false, Cost::default(), e);
+            let mut cfg = CDspCfg { on: true, kv: 15, adaptive: true, start_cand: CAND_DSP, direct_lp: 1.75, conc_max: 8, conc_mb: 32, pld: 16, pld_min_ctx: 64, ..CDspCfg::default() };
+            cfg.conc_slope = 0.45;
+            b.dspine(&cfg);
+            let mut s0 = session(&p_rep, 40); s0.dflash = true;
+            let mut s1 = session(&p_norep, 40); s1.dflash = true;
+            b.admit(&[0, 1], &[s0, s1]).unwrap();
+            for _ in 0..4 {
+                if !b.round(&[0, 1]).unwrap() { break; }
+            }
+            let calls = b.e.calls.borrow();
+            assert!(calls.iter().any(|c| c.query), "partial-PLD batch must still run DSpine query for non-PLD session");
+            assert!(b.dsp_stats(0).pld_rounds > 0, "session 0 must get concurrent PLD hits");
+            assert_eq!(b.dsp_stats(1).pld_rounds, 0, "session 1 must not false-hit PLD");
+        }
     }
 }

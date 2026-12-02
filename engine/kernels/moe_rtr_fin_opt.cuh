@@ -892,7 +892,7 @@ inline cudaError_t setup(State& s)
             {
                 const int dyn = static_cast<int>(static_cast<size_t>(NTv) * 16 * 32 * sizeof(float4));
                 const cudaError_t ae = cudaFuncSetAttribute(
-                    reinterpret_cast<const void*>(k_rtr_plan_fused_sk1<NTv, 4, false>),
+                    reinterpret_cast<const void*>(k_rtr_plan_fused_sk1<NTv, 1, false>),
                     cudaFuncAttributeMaxDynamicSharedMemorySize, dyn);
                 if (ae == cudaSuccess) ok = true;
                 else (void)cudaGetLastError();
@@ -926,8 +926,8 @@ inline bool launch_router_plan(const State& s, const bind::Gv& rtr, const float*
 
     if (M <= 8)
     {
-        if (mode == 2) k_rtr_plan_fused_sk1<1, 4, true><<<16, 512, 0, st>>>(rtr.w, rtr.xfrag, bias, M, logits, plan, s.rsc, keep, keep_dev, cap, cap_mode, s2_ns);
-        else k_rtr_plan_fused_sk1<1, 4, false><<<16, 512, 0, st>>>(rtr.w, rtr.xfrag, bias, M, logits, plan, s.rsc, keep, keep_dev, cap, cap_mode, s2_ns);
+        if (mode == 2) k_rtr_plan_fused_sk1<1, 1, true><<<16, 512, 0, st>>>(rtr.w, rtr.xfrag, bias, M, logits, plan, s.rsc, keep, keep_dev, cap, cap_mode, s2_ns);
+        else k_rtr_plan_fused_sk1<1, 1, false><<<16, 512, 0, st>>>(rtr.w, rtr.xfrag, bias, M, logits, plan, s.rsc, keep, keep_dev, cap, cap_mode, s2_ns);
         return true;
     }
     if constexpr (G6_MX >= 16)
@@ -935,7 +935,7 @@ inline bool launch_router_plan(const State& s, const bind::Gv& rtr, const float*
         if (M <= 16)
         {
             constexpr bool EV16 = (g6nr::NR == 6 && g6nr::EB == 3);
-            k_rtr_plan_fused_sk1<2, 4, EV16><<<16, 512, 0, st>>>(rtr.w, rtr.xfrag, bias, M, logits, plan, s.rsc, keep, keep_dev, cap, cap_mode, s2_ns);
+            k_rtr_plan_fused_sk1<2, 1, EV16><<<16, 512, 0, st>>>(rtr.w, rtr.xfrag, bias, M, logits, plan, s.rsc, keep, keep_dev, cap, cap_mode, s2_ns);
             return true;
         }
     }
@@ -943,7 +943,7 @@ inline bool launch_router_plan(const State& s, const bind::Gv& rtr, const float*
     {
         if (M <= 24)
         {
-            k_rtr_plan_fused_sk1<3, 4, false><<<16, 512, 0, st>>>(rtr.w, rtr.xfrag, bias, M, logits, plan, s.rsc, keep, keep_dev, cap, cap_mode, s2_ns);
+            k_rtr_plan_fused_sk1<3, 1, false><<<16, 512, 0, st>>>(rtr.w, rtr.xfrag, bias, M, logits, plan, s.rsc, keep, keep_dev, cap, cap_mode, s2_ns);
             return true;
         }
     }
@@ -951,7 +951,7 @@ inline bool launch_router_plan(const State& s, const bind::Gv& rtr, const float*
     {
         if (M <= 32)
         {
-            k_rtr_plan_fused_sk1<4, 4, false><<<16, 512, 0, st>>>(rtr.w, rtr.xfrag, bias, M, logits, plan, s.rsc, keep, keep_dev, cap, cap_mode, s2_ns);
+            k_rtr_plan_fused_sk1<4, 1, false><<<16, 512, 0, st>>>(rtr.w, rtr.xfrag, bias, M, logits, plan, s.rsc, keep, keep_dev, cap, cap_mode, s2_ns);
             return true;
         }
     }
@@ -963,7 +963,7 @@ inline bool launch_router_plan(const State& s, const bind::Gv& rtr, const float*
         if constexpr (NTv > 4)
         {
             constexpr size_t dyn = static_cast<size_t>(NTv) * 16 * 32 * sizeof(float4);
-            k_rtr_plan_fused_sk1<NTv, 4, false><<<16, 512, dyn, st>>>(rtr.w, rtr.xfrag, bias, M, logits, plan, s.rsc, keep, keep_dev, cap, cap_mode, s2_ns);
+            k_rtr_plan_fused_sk1<NTv, 1, false><<<16, 512, dyn, st>>>(rtr.w, rtr.xfrag, bias, M, logits, plan, s.rsc, keep, keep_dev, cap, cap_mode, s2_ns);
             launched = true;
         }
     });

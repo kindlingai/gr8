@@ -530,16 +530,19 @@ __global__ void __launch_bounds__(256) normalize_act(Input input,int start,float
     float* p=scores+(int64_t)i*TOP;
     __shared__ float tmp[8],mx,den;
     float x[NTK],m=-INFINITY;
-    for(int k=0;k<nact;k++){const float v=p[t+k*256];x[k]=v;m=fmaxf(m,v);}
+    #pragma unroll
+    for(int k=0;k<NTK;k++){if(k<nact){const float v=p[t+k*256];x[k]=v;m=fmaxf(m,v);}else x[k]=-INFINITY;}
     m=warp_max(m);if((t&31)==0)tmp[t/32]=m;__syncthreads();
     if(t==0){mx=-INFINITY;for(int j=0;j<8;j++)mx=fmaxf(mx,tmp[j]);}__syncthreads();
     const float mval=mx;const bool mfin=isfinite(mval);
     float s=0;
-    for(int k=0;k<nact;k++){const float v=(mfin&&x[k]!=-INFINITY)?expf(x[k]-mval):0.f;x[k]=v;s+=v;}
+    #pragma unroll
+    for(int k=0;k<NTK;k++){if(k<nact){const float v=(mfin&&x[k]!=-INFINITY)?expf(x[k]-mval):0.f;x[k]=v;s+=v;}}
     s=warp_sum(s);if((t&31)==0)tmp[t/32]=s;__syncthreads();
     if(t==0){den=0;for(int j=0;j<8;j++)den+=tmp[j];if(den==0)error(a,16);}__syncthreads();
     const float dval=den;const bool dpos=dval>0.f;
-    for(int k=0;k<nact;k++)p[t+k*256]=(dpos&&x[k]!=0.f)?x[k]/dval:0.f;
+    #pragma unroll
+    for(int k=0;k<NTK;k++){if(k<nact)p[t+k*256]=(dpos&&x[k]!=0.f)?x[k]/dval:0.f;}
 }
 template<class Input>
 __global__ void context_parts(Input input,int start,const float* probs,float* parts){
