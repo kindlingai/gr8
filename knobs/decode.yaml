@@ -178,6 +178,24 @@ knobs:
       into its own scattered slab (an A/B; the image's expert bytes stay allocated), 3 = contiguous-per-expert slabs
       in ptab::Pool (loaded directly into slabs in g6m4 without duplicating tr3.fc1/fc2 in DevImage; an --image boot
       with GR8_WEIGHT_CHECK=0, which cannot sum slabs: g6m4 stops otherwise). Same bytes out. 0 = the pack layout.
+  GR8_PTAB_VRAM_RESERVE_MIB:
+    scope: local
+    kind: int
+    default: "0"
+    values: "0.."
+    legacy: []
+    doc: >-
+      With GR8_PTAB=3 on discrete GPUs, keep at least this many MiB of GPU VRAM free when allocating ptab::Pool
+      chunks; overflow expert chunks allocate in mapped pinned host RAM (cudaHostAllocMapped, UVA zero-copy,
+      CUDA-graph compatible and bit-exact). 0 = disabled (all slabs in GPU VRAM).
+  GR8_PTAB_HOT_EXPERTS:
+    scope: local
+    kind: path
+    unset: "allocate shared experts first, then routed experts round-robin across layers"
+    legacy: []
+    doc: >-
+      With GR8_PTAB=3 and GR8_PTAB_VRAM_RESERVE_MIB > 0, optional text file listing priority routed experts
+      (one per line as "L<layer>e<expert>" or "<layer> <expert>") placed into GPU VRAM ahead of cold experts.
   GR8_L2PF:
     scope: local
     kind: int
