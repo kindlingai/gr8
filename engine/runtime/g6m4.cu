@@ -1106,7 +1106,7 @@ int main(int argc, char** argv)
         if (knob::dsp_dp_temp() > 0.0) { DSP.dp_temp = (float)knob::dsp_dp_temp(); if (R == 0) fprintf(stderr, "# rank 0: GR8_DSP_DP_TEMP=%.3f GR8_DSP_DP_GAMMA=%.3f (Bellman DP optimal chain walk)\n", DSP.dp_temp, DSP.dp_gamma); }
         if (knob::dsp_head2())
             dsp_head2(DSP, D.d.dh2.codes, D.d.dh2.scales, st);
-        if (!DSP.head2_on && knob::dsp_head_i4())
+        if (knob::dsp_head_i4())
         {
             const int hks = knob::dsp_head_ks() > 0 ? (int)knob::dsp_head_ks() : dhead.ks;
             const uint8_t* hrec = (D.d.dh_i4 && hks == dhead.ks)

@@ -908,29 +908,15 @@ inline void k1_ovl_fork(const K1& k, const K1Ovl& o, cudaStream_t st)
                 else k1_tr3_fc1_ovl_nt<true, K1_V(K2), 1, K1_V(CB)><<<g1_l, k.b1, k.sm1, o.side>>>(k.a);
                 if (o.mode == 1)
                 {
-                    const bool use_fc2_256 = (k.a.M <= 16) || (!K1_V(K2) && k.a.M >= 27);
-                    if (use_fc2_256) k1_tr3_fc2_ovl_nt<true, K1_V(K2), 1, K1_V(CB), 256, 2><<<g2_l, 256, static_cast<size_t>(g6mx::tiles(k.a.M) < 4 ? g6mx::tiles(k.a.M) : 4) * 2048, o.side>>>(k.a);
-                    else k1_tr3_fc2_ovl_nt<true, K1_V(K2), 1, K1_V(CB), 512, 1><<<g2_l, k.b2, k.sm2, o.side>>>(k.a);
+                    // r2v38: PART=1 (nsh=1 shared expert on o.side) stays 512t so it never straggles behind PART=2
+                    k1_tr3_fc2_ovl_nt<true, K1_V(K2), 1, K1_V(CB), 512, 1><<<g2_l, k.b2, k.sm2, o.side>>>(k.a);
                 }
                 return;
             }
         }
         if (k.b1 <= 256) k1_tr3_fc1_ovl<true, K1_V(K2), 1, K1_V(CB), 256, 2><<<g1, k.b1, k.sm1, o.side>>>(k.a);
         else k1_tr3_fc1_ovl<true, K1_V(K2), 1, K1_V(CB)><<<g1, k.b1, k.sm1, o.side>>>(k.a);
-        if (o.mode == 1)
-        {
-            if constexpr (!K1_V(K2))
-            {
-                if (k.a.M >= 2 && k.a.M <= 5)
-                {
-                    K1Args a2 = k.a;
-                    if (a2.M <= 3 && a2.NS2 == 8) a2.NS2 = 2;
-                    k1_tr3_fc2_ovl<true, false, 1, K1_V(CB), 256, 4><<<nsh * a2.B * a2.NS2, 256, 2048, o.side>>>(a2);
-                    return;
-                }
-            }
-            k1_tr3_fc2_ovl<true, K1_V(K2), 1, K1_V(CB)><<<g2, k.b2, k.sm2, o.side>>>(k.a);
-        }
+        if (o.mode == 1) k1_tr3_fc2_ovl<true, K1_V(K2), 1, K1_V(CB)><<<g2, k.b2, k.sm2, o.side>>>(k.a);
     });
     cudaEventRecord(o.join, o.side);
 }
@@ -958,26 +944,9 @@ inline void launch_k1_ovl(const K1& k, const K1Ovl& o, cudaStream_t st)
                 return;
             }
         }
-        if (k.b1 <= 256)
-        {
-            if (k.a.M <= 3) k1_tr3_fc1_ovl_gs<true, K1_V(K2), K1_V(CB), 256, 2><<<(g1 < 192 ? g1 : 192), k.b1, k.sm1, st>>>(k.a);
-            else k1_tr3_fc1_ovl<true, K1_V(K2), 2, K1_V(CB), 256, 2><<<g1, k.b1, k.sm1, st>>>(k.a);
-        }
+        if (k.b1 <= 256) k1_tr3_fc1_ovl<true, K1_V(K2), 2, K1_V(CB), 256, 2><<<g1, k.b1, k.sm1, st>>>(k.a);
         else k1_tr3_fc1_ovl<true, K1_V(K2), 2, K1_V(CB)><<<g1, k.b1, k.sm1, st>>>(k.a);
-        if (o.mode == 1)
-        {
-            if constexpr (!K1_V(K2))
-            {
-                if (k.a.M >= 2 && k.a.M <= 5)
-                {
-                    K1Args a2 = k.a;
-                    if (a2.M <= 3 && a2.NS2 == 8) a2.NS2 = 2;
-                    k1_tr3_fc2_ovl<true, false, 2, K1_V(CB), 256, 4><<<a2.n_slots * a2.B * a2.NS2, 256, 2048, st>>>(a2);
-                    return;
-                }
-            }
-            k1_tr3_fc2_ovl<true, K1_V(K2), 2, K1_V(CB)><<<g2, k.b2, k.sm2, st>>>(k.a);
-        }
+        if (o.mode == 1) k1_tr3_fc2_ovl<true, K1_V(K2), 2, K1_V(CB)><<<g2, k.b2, k.sm2, st>>>(k.a);
     });
     if (o.mode == 1) cudaStreamWaitEvent(st, o.join, 0);
     else
