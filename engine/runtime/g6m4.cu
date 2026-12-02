@@ -1109,10 +1109,11 @@ int main(int argc, char** argv)
         if (knob::dsp_head_i4())
         {
             const int hks = knob::dsp_head_ks() > 0 ? (int)knob::dsp_head_ks() : dhead.ks;
+            const int htpc = (knob::dsp_head_ks() > 0 && hks != dhead.ks) ? (hks <= 4 ? 4 : hks <= 8 ? 2 : dhead.tpc) : dhead.tpc;
             const uint8_t* hrec = (D.d.dh_i4 && hks == dhead.ks)
                 ? D.d.dh_i4
                 : head_i4_records(m.head_t.lm_head, m.vn, hks, R, "GR8_DSP_HEAD_I4", st);
-            dsp_head_i4(DSP, hrec, dhead.tpc, hks);
+            dsp_head_i4(DSP, hrec, htpc, hks);
         }
         if (knob::dsp_body_i4() != 0)
             dsp_body_i4(DSP, st, (int)knob::dsp_body_i4());
@@ -2911,6 +2912,8 @@ int main(int argc, char** argv)
         u64 s2_dstep = 0;                // the drafter fabric's steps
         bool dsp_pre_live = false;       // GR8_DSP_L75_PRE: async exec_s_pre in flight for just-run solo MAIN step
         bool dsp_step_enqueued = true;   // whether current h.dsp step enqueued on fabf
+        DspProf dsp_prof_s, dsp_prof_b;
+        bool dsp_prof_s_armed = false, dsp_prof_b_armed = false;
         auto dsp_pre_drain = [&]() {
             if (!dsp_pre_live) return;
             G6RT_CK(cudaEventSynchronize(ev_dsp_pre));
@@ -4022,13 +4025,21 @@ int main(int argc, char** argv)
                             if (first < r.rows)
                                 G6RT_CK(cudaMemcpyAsync(mtp_x_ring, m.x + (size_t)first * HID, (size_t)(r.rows - first) * row_bytes, cudaMemcpyDeviceToDevice, ds));
                         }
-                        G6RT_CK(cudaGraphLaunch(use_pre ? exec_s_post[di.query ? 1 : 0] : exec_s[di.query ? 1 : 0], ds));
+                        const int evp_n = dsp_tlog0 ? (int)knob::dec_evprof() : 0;
+                        const bool do_prof_s = (evp_n > 0 && di.query && !use_pre && (s2_dstep % (unsigned long long)evp_n == 0));
+                        dsp_prof_s_armed = do_prof_s;
+                        if (do_prof_s) dsp_step(DSP, ds, true, R == 0 ? &dsp_prof_s : nullptr);
+                        else G6RT_CK(cudaGraphLaunch(use_pre ? exec_s_post[di.query ? 1 : 0] : exec_s[di.query ? 1 : 0], ds));
                         if (r.phase == 1) return s2::DspDrafts{};
                     }
                     G6RT_CK(cudaStreamSynchronize(ds));
                     if (dfl_tl || (dsp_tlog0 && R == 0))
-                        fprintf(stderr, "# s2_dsp step %llu query %d rows %d par %d ms %.3f\n", (unsigned long long)s2_dstep, (int)r.query, r.rows, r.phase ? 1 : 0,
-                                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - dfl_t0).count());
+                    {
+                        const double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - dfl_t0).count();
+                        fprintf(stderr, "# s2_dsp step %llu query %d rows %d par %d ms %.3f\n", (unsigned long long)s2_dstep, (int)r.query, r.rows, r.phase ? 1 : 0, wall_ms);
+                        if (dsp_prof_s_armed && R == 0) dsp_prof_s.print("solo", (unsigned long long)s2_dstep, 1, dsp::B, dsp::B, wall_ms);
+                    }
+                    dsp_prof_s_armed = false;
                     if (dsp_step_enqueued)
                     {
                         if (*fabf.dev().error) fprintf(stderr, "# rank %d: S2 DSpine fabric error word %08x step %llu query %d rows %d\n", R, *fabf.dev().error, (unsigned long long)s2_dstep, (int)r.query, r.rows);
@@ -4080,15 +4091,23 @@ int main(int argc, char** argv)
                             ds = r.phase ? st_par[r.query ? 1 : 0] : st;
                             if (dfl_tl || (dsp_tlog0 && R == 0)) dfl_t0 = std::chrono::steady_clock::now();
                             dsp_enqueue(fabf, bi.step, dsp_batch_sizes(DSP, r.query, mb_eff));
-                            if (exec_sb[tier][r.query ? 1 : 0]) G6RT_CK(cudaGraphLaunch(exec_sb[tier][r.query ? 1 : 0], ds));
+                            const int evp_n = dsp_tlog0 ? (int)knob::dec_evprof() : 0;
+                            const bool do_prof_b = (evp_n > 0 && r.query && (s2_dstep % (unsigned long long)evp_n == 0));
+                            dsp_prof_b_armed = do_prof_b;
+                            if (do_prof_b) dsp_batch_step(DSP, ds, true, mb_eff, R == 0 ? &dsp_prof_b : nullptr);
+                            else if (exec_sb[tier][r.query ? 1 : 0]) G6RT_CK(cudaGraphLaunch(exec_sb[tier][r.query ? 1 : 0], ds));
                             else dsp_batch_step(DSP, ds, r.query, mb_eff);
                             if (r.phase == 1) return s2::DspBatchDrafts{};
                         }
                         G6RT_CK(cudaStreamSynchronize(ds));
                         if (dfl_tl || (dsp_tlog0 && R == 0))
+                        {
+                            const double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - dfl_t0).count();
                             fprintf(stderr, "# s2_dsp_batch step %llu S %d bs %d mb %d query %d par %d ms %.3f\n",
-                                    (unsigned long long)s2_dstep, r.count, r.bs, dsp_batch_last_mb, (int)r.query, r.phase ? 1 : 0,
-                                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - dfl_t0).count());
+                                    (unsigned long long)s2_dstep, r.count, r.bs, dsp_batch_last_mb, (int)r.query, r.phase ? 1 : 0, wall_ms);
+                            if (dsp_prof_b_armed && R == 0) dsp_prof_b.print("batch", (unsigned long long)s2_dstep, r.count, r.bs, dsp_batch_last_mb, wall_ms);
+                        }
+                        dsp_prof_b_armed = false;
                         if (*fabf.dev().error)
                             fprintf(stderr, "# rank %d: S2 concurrent DSpine fabric error word %08x step %llu S %d bs %d query %d\n",
                                     R, *fabf.dev().error, (unsigned long long)s2_dstep, r.count, r.bs, (int)r.query);

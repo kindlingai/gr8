@@ -261,6 +261,79 @@ __global__ void __launch_bounds__(128) scores_sc(Input input,int start,const flo
 template<int S,int TR,class Input,bool PH=false>
 __global__ void __launch_bounds__(128,4) scores_sc_qt(Input input,int start,const float* q,const float* rope,float* out){
  scores_sc_body<S,TR,true,Input,PH>(input,start,q,rope,out,threadIdx.x);}
+// r2v40 Suite 15a: 0-ULP all-32-head single-pass scores_sc_qt (grid.y = 1, TR = 2, QT = true, a.heads == 32).
+// Loads kv[S][16] and rv[S][2] once per warp and reuses them across both 16-head halves (2x fewer KV/index reads).
+template<int S,int MINB,class Input>
+__global__ void __launch_bounds__(128,MINB) scores_sc_qt_h32(Input input,int start,const float* q,const float* rope,float* out){
+ static_assert(S==2||S==4,"S in {2,4}");
+ auto a=ga::resolve(input);if(!a.active)return;constexpr int HG=16,WARPS=4;
+ const int row=blockIdx.z,r=start+row,j0=(blockIdx.x*WARPS+(threadIdx.x>>5))*S,lane=threadIdx.x&31;FOR_ROW(a,input,r);
+ unsigned vmask=0u;
+ float kv[S][16],rv[S][2];
+ {
+  const uint8_t* v[S];
+  #pragma unroll
+  for(int s=0;s<S;s++){int id=a.indices[(int64_t)r*ga::TOP+j0+s];const uint8_t* vp=(id>=0&&id<=a.positions[r]&&CP_MINE(a,id))?ga::kv_at(a,id):nullptr;v[s]=vp;if(vp)vmask|=(1u<<s);}
+  if(!vmask){
+   if(lane<HG){
+    #pragma unroll
+    for(int hg=0;hg<2;hg++){float* o=out+((int64_t)row*a.heads+hg*HG+lane)*ga::TOP+j0;
+     if constexpr(S==4)*(float4*)o=make_float4(-INFINITY,-INFINITY,-INFINITY,-INFINITY);
+     else *(float2*)o=make_float2(-INFINITY,-INFINITY);}}
+   return;}
+  #pragma unroll
+  for(int s=0;s<S;s++){
+   if(v[s]){const float4 s4=*(const float4*)(v[s]+512);const float scale[4]={s4.x,s4.y,s4.z,s4.w};
+    #pragma unroll
+    for(int k=0;k<16;k++)kv[s][k]=ga::e4(v[s][lane+k*32])*scale[k/4];
+    #pragma unroll
+    for(int k=0;k<2;k++)rv[s][k]=__bfloat162float(((const bf16*)(v[s]+528))[lane+k*32]);}
+   else{
+    #pragma unroll
+    for(int k=0;k<16;k++)kv[s][k]=0;
+    rv[s][0]=rv[s][1]=0;}}
+ }
+ int src=0;{const int want=lane%HG;int n=HG,o=16,hd=0;while(n>1){const int hf=n/2;if(want>=hd+hf){src|=o;hd+=hf;}n=hf;o>>=1;}}
+ auto comb=[&](float x,float y,int o){const bool hi=(lane&o)!=0;const float keep=hi?y:x,send=hi?x:y;return keep+__shfl_xor_sync(0xffffffff,send,o);};
+ #pragma unroll 1
+ for(int hg=0;hg<2;hg++){
+  const int h0=hg*HG;
+  const float* qh=q+((int64_t)row*a.heads+h0)*512;const float* ph=rope+((int64_t)row*a.heads+h0)*64;
+  auto head=[&](int hh,float (&o)[S]){
+   float qv[16],pv[2];
+   const float4* q4=(const float4*)(qh+hh*512)+lane;
+   #pragma unroll
+   for(int c=0;c<4;c++){const float4 x=__ldg(q4+c*32);qv[4*c]=x.x;qv[4*c+1]=x.y;qv[4*c+2]=x.z;qv[4*c+3]=x.w;}
+   const float2 y=__ldg((const float2*)(ph+hh*64)+lane);pv[0]=y.x;pv[1]=y.y;
+   #pragma unroll
+   for(int s=0;s<S;s++){float sum=0;
+    #pragma unroll
+    for(int k=0;k<16;k++)sum=fmaf(qv[k],kv[s][k],sum);
+    #pragma unroll
+    for(int k=0;k<2;k++)sum=fmaf(pv[k],rv[s][k],sum);
+    o[s]=sum;}};
+  float t2[2][S];
+  #pragma unroll
+  for(int a2=0;a2<2;a2++){float t3[2][S];
+   #pragma unroll
+   for(int a3=0;a3<2;a3++){float t4[2][S];
+    #pragma unroll
+    for(int a4=0;a4<2;a4++){const int i=a2+2*a3+4*a4;float x0[S],x1[S];head(i,x0);head(i+8,x1);
+     #pragma unroll
+     for(int s=0;s<S;s++)t4[a4][s]=comb(x0[s],x1[s],16);}
+    #pragma unroll
+    for(int s=0;s<S;s++)t3[a3][s]=comb(t4[0][s],t4[1][s],8);}
+   #pragma unroll
+   for(int s=0;s<S;s++)t2[a2][s]=comb(t3[0][s],t3[1][s],4);}
+  float mine[S];
+  #pragma unroll
+  for(int s=0;s<S;s++){float f=comb(t2[0][s],t2[1][s],2);f+=__shfl_xor_sync(0xffffffff,f,1);
+   const float got=__shfl_sync(0xffffffff,f,src);
+   mine[s]=(vmask&(1u<<s))?(got*(1.f/16)):-INFINITY;}
+  if(lane<HG){float* o=out+((int64_t)row*a.heads+h0+lane)*ga::TOP+j0;
+   if constexpr(S==4)*(float4*)o=make_float4(mine[0],mine[1],mine[2],mine[3]);
+   else *(float2*)o=make_float2(mine[0],mine[1]);}}
+}
 // GR8_ATTN_CTX2=3 / 4 (attn_ctx2): context_parts_heads<HG> with the per-slot work packed and branch-free. Prologue as
 // context_parts_heads, but slot j's HG probabilities sit together (pm[j], 16 B smem loads), a slot whose row pointer is null
 // gets p = 0 for every head, and the skip is a select: lo = p != 0 ? fmaf(p, x*s, lo) : lo, which is `if (!rows[j]) continue`
@@ -371,14 +444,14 @@ __global__ void __launch_bounds__(D/2) context_pk3(Input input,int start,const f
    const int st=state[b];
    if(st==1){
     #pragma unroll
-    for(int u=0;u<PB;u++){const int j=b*PB+u;const float2 x=fp8_pair((uint16_t)raw[u]);const float sc=sg[j];float p[HG];probs_of(j,p);
+    for(int u=0;u<PB;u++){const int j=b*PB+u;const float2 x=fp8_pair((uint16_t)raw[u]);const float sc=sg[j];const float vx=x.x*sc,vy=x.y*sc;float p[HG];probs_of(j,p);
      #pragma unroll
-     for(int hh=0;hh<HG;hh++){lo[hh]=fmaf(p[hh],x.x*sc,lo[hh]);hi[hh]=fmaf(p[hh],x.y*sc,hi[hh]);}}}
+     for(int hh=0;hh<HG;hh++){lo[hh]=fmaf(p[hh],vx,lo[hh]);hi[hh]=fmaf(p[hh],vy,hi[hh]);}}}
    else if(st==2){
     #pragma unroll
-    for(int u=0;u<PB;u++){const int j=b*PB+u;const float2 x=fp8_pair((uint16_t)raw[u]);const float sc=sg[j];float p[HG];probs_of(j,p);
+    for(int u=0;u<PB;u++){const int j=b*PB+u;const float2 x=fp8_pair((uint16_t)raw[u]);const float sc=sg[j];const float vx=x.x*sc,vy=x.y*sc;float p[HG];probs_of(j,p);
      #pragma unroll
-     for(int hh=0;hh<HG;hh++){const float fl=fmaf(p[hh],x.x*sc,lo[hh]),fh=fmaf(p[hh],x.y*sc,hi[hh]);lo[hh]=p[hh]!=0?fl:lo[hh];hi[hh]=p[hh]!=0?fh:hi[hh];}}}};
+     for(int hh=0;hh<HG;hh++){const float fl=fmaf(p[hh],vx,lo[hh]),fh=fmaf(p[hh],vy,hi[hh]);lo[hh]=p[hh]!=0?fl:lo[hh];hi[hh]=p[hh]!=0?fh:hi[hh];}}}};
   if(state[0])load(ra,0);
   for(int b=0;b<nb;b+=2){if(b+1<nb&&state[b+1])load(rb,b+1);use(ra,b);if(b+2<nb&&state[b+2])load(ra,b+2);if(b+1<nb)use(rb,b+1);}}
  #pragma unroll
@@ -520,7 +593,11 @@ static bool sc2_heads_ok(const G6Attn& a){return a.heads%16==0||(attn_sc2_part()
 // PH: the partial-head instantiations (a.heads % 16 != 0, GR8_ATTN_SC2_PART), grid y = ceil(heads / 16)
 template<int S,bool PH,class Input>
 static void launch_scores_qt(const G6Attn& a,Input input,Work& w,int start,int n,cudaStream_t st){
- const dim3 g(TOP/(4*S),(a.heads+15)/16,n);const int tr=attn_sc2_tr();
+ const int tr=attn_sc2_tr();
+ if constexpr(S==4&&!PH){
+  if(tr==2&&a.heads==32&&(n>=3||a.context>TOP)){
+   small_decode::scores_sc_qt_h32<4,3,Input><<<dim3(TOP/(4*S),1,n),128,0,st>>>(input,start,w.q,w.rope,w.prob);return;}}
+ const dim3 g(TOP/(4*S),(a.heads+15)/16,n);
  if(tr==2)small_decode::scores_sc_qt<S,2,Input,PH><<<g,128,0,st>>>(input,start,w.q,w.rope,w.prob);
  else if(tr)small_decode::scores_sc_qt<S,1,Input,PH><<<g,128,0,st>>>(input,start,w.q,w.rope,w.prob);
  else small_decode::scores_sc_qt<S,0,Input,PH><<<g,128,0,st>>>(input,start,w.q,w.rope,w.prob);
@@ -581,7 +658,18 @@ static void launch_ctx3_hg(const G6Attn& a,Input input,Work& w,int start,int n,c
 }
 template<class Input>
 static void launch_ctx3(const G6Attn& a,Input input,Work& w,int start,int n,cudaStream_t st,int sp=256){
- switch(attn_ctx3_hg()?attn_ctx3_hg():n>=5?8:4){
+ const int hg_ov=attn_ctx3_hg();
+ // r2v40 Suite 15a: context_pk3<16,16,256,256> (REG:127 STACK:0, 0-ULP) cuts KV reads 2x-4x on a.context > TOP (M>=4).
+ // On a.context <= TOP (only 1-2 active parts), keep HG=4/8 PB=32 (plus HG=8 at M=2).
+ if(!hg_ov&&sp==256&&attn_ctx3()==2&&a.heads%16==0){
+  if(a.context>TOP){
+   if(n>=4){small_decode::context_pk3<16,16,256,256><<<dim3(PART*2,a.heads/16,n),128,0,st>>>(input,start,w.prob,w.parts);return;}
+   if(n>=2){launch_ctx3_hg<8>(a,input,w,start,n,st,sp);return;}
+   launch_ctx3_hg<4>(a,input,w,start,n,st,sp);return;}
+  if(n==2){launch_ctx3_hg<8>(a,input,w,start,n,st,sp);return;}}
+ if(hg_ov==16&&sp==256&&a.heads%16==0){
+  small_decode::context_pk3<16,16,256,256><<<dim3(PART*2,a.heads/16,n),128,0,st>>>(input,start,w.prob,w.parts);return;}
+ switch(hg_ov?hg_ov:n>=5?8:4){
   case 2:launch_ctx3_hg<2>(a,input,w,start,n,st,sp);break;
   case 8:launch_ctx3_hg<8>(a,input,w,start,n,st,sp);break;
   default:launch_ctx3_hg<4>(a,input,w,start,n,st,sp);break;}

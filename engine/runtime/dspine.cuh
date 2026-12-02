@@ -3720,7 +3720,7 @@ inline void dsp_build(Dsp& D, const Model& main, const Find& find, const DspMeta
         return static_cast<const __nv_bfloat16*>(t.p);
     };
 
-    gv("D.fc.gv", 1, 16, D.xf_feat, D.xb_feat, D.fco, gv::O_F32, NT * HID, NFR, D.fc);
+    gv("D.fc.gv", 2, 8, D.xf_feat, D.xb_feat, D.fco, gv::O_F32, NT * HID, NFR, D.fc);
     D.hnorm = vec("D.hidden_norm", HID);
     D.norm = vec("D.norm", HID);
     for (int j = 0; j < D.nl; ++j)
@@ -3737,13 +3737,13 @@ inline void dsp_build(Dsp& D, const Model& main, const Find& find, const DspMeta
             y.abase = vec(p + "aconv.base", 4 * HID);
             y.mbase = vec(p + "mconv.base", 4 * HID);
         }
-        gv(p + "q.gv", 1, 16, qxf, qxb, D.q, gv::O_F16, HID, NHR * HD, y.q);
+        gv(p + "q.gv", 2, 8, qxf, qxb, D.q, gv::O_F16, HID, NHR * HD, y.q);
         gv(p + "kv.gv", 1, 16, qxf, qxb, D.kvq, gv::O_F16, HID, 2 * NKR * HD, y.kv);
-        gv(p + "o.gv", 2, 8, D.xf_ao, D.xb_ao, D.part, gv::O_BF16, NHR * HD, HID, y.o);
-        gv(p + "gu.gv", 2, 16, qxf, qxb, D.guo, gv::O_F16, HID, 2 * NIR, y.gu);
-        gv(p + "down.gv", 2, 16, D.xf_act, D.xb_act, D.part, gv::O_BF16, NIR, HID, y.down);
+        gv(p + "o.gv", 4, 4, D.xf_ao, D.xb_ao, D.part, gv::O_BF16, NHR * HD, HID, y.o);
+        gv(p + "gu.gv", 4, 4, qxf, qxb, D.guo, gv::O_F16, HID, 2 * NIR, y.gu);
+        gv(p + "down.gv", 4, 4, D.xf_act, D.xb_act, D.part, gv::O_BF16, NIR, HID, y.down);
         gv(p + "read.gv", 1, 16, D.xf_x, D.xb_x, D.br_read, gv::O_F32, HID, CODE_C, y.read);
-        gv(p + "write.gv", 2, 8, D.xf_br, D.xb_br, D.br_delta, gv::O_F32, CODE_R, HID, y.write);
+        gv(p + "write.gv", 2, 4, D.xf_br, D.xb_br, D.br_delta, gv::O_F32, CODE_R, HID, y.write);
         y.in_norm = vec(p + "in_norm", HID);
         y.post_norm = vec(p + "post_norm", HID);
         y.q_norm = vec(p + "q_norm", HD);
@@ -3923,7 +3923,7 @@ inline void dsp_build(Dsp& D, const Model& main, const Find& find, const DspMeta
             if (const char* e = bind::make_gv(as_bind(t), codec, tpc, ks, MB, codec == bind::BF16W ? xb : xf, y, odt, g)) die("dspine conc " + name + ": " + e);
             if (g.K != K_ || g.O != O_) die("dspine conc: " + name + " shape mismatch");
         };
-        gvb("D.fc.gv", 1, 16, B_.xf_feat, B_.xb_feat, B_.fco, gv::O_F32, NT * HID, NFR, B_.fc);
+        gvb("D.fc.gv", 2, 8, B_.xf_feat, B_.xb_feat, B_.fco, gv::O_F32, NT * HID, NFR, B_.fc);
         for (int j = 0; j < D.nl; ++j)
         {
             DspBatchLayer& y = B_.ly[j];
@@ -3933,16 +3933,16 @@ inline void dsp_build(Dsp& D, const Model& main, const Find& find, const DspMeta
             const u32* qxb = D.has_conv ? B_.xb_xc : B_.xb_x;
             if (D.has_conv)
             {
-                gvb(p + "aconv.gv", 1, 16, B_.xf_x, B_.xb_x, B_.dlt_a, gv::O_F32, HID, CPO, y.ac);
-                gvb(p + "mconv.gv", 1, 16, B_.xf_x, B_.xb_x, B_.dlt_m, gv::O_F32, HID, CPO, y.mc);
+                gvb(p + "aconv.gv", 2, 8, B_.xf_x, B_.xb_x, B_.dlt_a, gv::O_F32, HID, CPO, y.ac);
+                gvb(p + "mconv.gv", 2, 8, B_.xf_x, B_.xb_x, B_.dlt_m, gv::O_F32, HID, CPO, y.mc);
             }
-            gvb(p + "q.gv", 1, 16, qxf, qxb, B_.q, gv::O_F16, HID, NHR * HD, y.q);
+            gvb(p + "q.gv", 2, 8, qxf, qxb, B_.q, gv::O_F16, HID, NHR * HD, y.q);
             gvb(p + "kv.gv", 1, 16, qxf, qxb, B_.kvq, gv::O_F16, HID, 2 * NKR * HD, y.kv);
-            gvb(p + "o.gv", 2, 8, B_.xf_ao, B_.xb_ao, B_.part, gv::O_BF16, NHR * HD, HID, y.o);
-            gvb(p + "gu.gv", 2, 16, qxf, qxb, B_.guo, gv::O_F16, HID, 2 * NIR, y.gu);
-            gvb(p + "down.gv", 2, 16, B_.xf_act, B_.xb_act, B_.part, gv::O_BF16, NIR, HID, y.down);
-            gvb(p + "read.gv", 1, 16, B_.xf_x, B_.xb_x, B_.br_read, gv::O_F32, HID, CODE_C, y.read);
-            gvb(p + "write.gv", 2, 8, B_.xf_br, B_.xb_br, B_.br_delta, gv::O_F32, CODE_R, HID, y.write);
+            gvb(p + "o.gv", 4, 4, B_.xf_ao, B_.xb_ao, B_.part, gv::O_BF16, NHR * HD, HID, y.o);
+            gvb(p + "gu.gv", 4, 4, qxf, qxb, B_.guo, gv::O_F16, HID, 2 * NIR, y.gu);
+            gvb(p + "down.gv", 2, 4, B_.xf_act, B_.xb_act, B_.part, gv::O_BF16, NIR, HID, y.down);
+            gvb(p + "read.gv", 2, 8, B_.xf_x, B_.xb_x, B_.br_read, gv::O_F32, HID, CODE_C, y.read);
+            gvb(p + "write.gv", 2, 4, B_.xf_br, B_.xb_br, B_.br_delta, gv::O_F32, CODE_R, HID, y.write);
 #ifdef DEC_SLOT
             if (D.f.send && D.f.nr > 1)
             {
@@ -4541,11 +4541,53 @@ inline void dsp_phase(Dsp& D, int p, cudaStream_t st, bool query = true)
         dspk::k_ref_walk<<<1, 32, 0, st>>>(rwa);
 }
 
-inline void dsp_step(Dsp& D, cudaStream_t st, bool query = true)
+// Zero-overhead-when-off sub-stage CUDA event profiler for DSpine (active only when GR8_DSP_TIMELOG=1 && GR8_DEC_EVPROF>0).
+struct DspProf
+{
+    static constexpr int MAXE = 32;
+    bool init = false;
+    cudaEvent_t e[MAXE]{};
+    int n = 0;
+    int nl = 0;
+    bool batched = false;
+    void ensure() { if (init) return; for (int i = 0; i < MAXE; ++i) G6RT_CK(cudaEventCreate(&e[i])); init = true; }
+    void begin(int nlayers, bool is_batch, cudaStream_t st) { ensure(); n = 0; nl = nlayers; batched = is_batch; mark(st); }
+    void mark(cudaStream_t st) { if (n < MAXE) { G6RT_CK(cudaEventRecord(e[n], st)); ++n; } }
+    float ms(int i0, int i1) const { float v = 0.f; G6RT_CK(cudaEventElapsedTime(&v, e[i0], e[i1])); return v; }
+    void print(const char* tag, unsigned long long step, int S, int bs, int mb, double wall_ms) const
+    {
+        // Phase stamps: [0]=start, [1]=fc+a0_pre, [2]=ctx+a0_post,
+        // for j=0..nl-1: [2+2j -> 3+2j]=wait_a+mlp_j, [3+2j -> 4+2j]=wait_m+br_j+(a_{j+1} or head+top_hist),
+        // [2*nl+2 -> 2*nl+3]=wait_top+merge+refine, [2*nl+3 -> 2*nl+4]=walk.
+        if (n < 2 * nl + 5) return;
+        const float p0 = ms(0, 1);
+        const float p1 = ms(1, 2);
+        float mlp_sum = 0.f, bra_sum = 0.f;
+        for (int j = 0; j < nl; ++j)
+        {
+            mlp_sum += ms(2 + 2 * j, 3 + 2 * j);
+            if (j + 1 < nl) bra_sum += ms(3 + 2 * j, 4 + 2 * j);
+        }
+        const float br_head = ms(2 * nl + 1, 2 * nl + 2);
+        const float top_ref = ms(2 * nl + 2, 2 * nl + 3);
+        const float walk = ms(2 * nl + 3, 2 * nl + 4);
+        const float gpu = ms(0, 2 * nl + 4);
+        fprintf(stderr,
+                "# dsp_prof %s step=%llu S=%d bs=%d mb=%d fc_a0pre=%.3f ctx_a0post=%.3f mlp6=%.3f br_a5=%.3f br_head=%.3f top_ref=%.3f walk=%.3f gpu=%.3f wall=%.3f host_gap=%.3f\n",
+                tag, step, S, bs, mb, p0, p1, mlp_sum, bra_sum, br_head, top_ref, walk, gpu, wall_ms, wall_ms - gpu);
+    }
+};
+
+inline void dsp_step(Dsp& D, cudaStream_t st, bool query = true, DspProf* prof = nullptr)
 {
     const bool do_l2pf = query && !D.fuse_wait && D.l2pf_on && l2pf::cfg().win != 0;
     if (do_l2pf) l2pf::arm();
-    for (int p = 0; p < (query ? (2 * D.nl + 4) : 2); ++p) dsp_phase(D, p, st, query);
+    if (prof) prof->begin(D.nl, false, st);
+    for (int p = 0; p < (query ? (2 * D.nl + 4) : 2); ++p)
+    {
+        dsp_phase(D, p, st, query);
+        if (prof) prof->mark(st);
+    }
     if (do_l2pf) l2pf::join(st);
 }
 
@@ -4689,12 +4731,13 @@ inline void dsp_batch_consume_mlp_bridge(Dsp& D, int j, const __nv_bfloat16* nex
     dspk::k_write_norm<<<dim3(glue::RN_CL, mb_eff), glue::RN_T, 0, st>>>(
         dspk::WriteNormArgs{B_.resid, B_.rms_buf, B_.br_delta, next_norm, B_.x, wn_xf, wn_xb, D.eps, B_.is_anchor});
 }
-inline void dsp_batch_step(Dsp& D, cudaStream_t st, bool query = true, int mb_eff = dsp::MB)
+inline void dsp_batch_step(Dsp& D, cudaStream_t st, bool query = true, int mb_eff = dsp::MB, DspProf* prof = nullptr)
 {
     using namespace dsp;
     DspBatch& B_ = D.b;
     const bool do_l2pf = query && !D.fuse_wait && D.l2pf_on && l2pf::cfg().win != 0;
     if (do_l2pf) l2pf::arm();
+    if (prof) prof->begin(D.nl, true, st);
     const int kb = (mb_eff / 16) * K;
     const int npb = (mb_eff / 16) * N_PREDS;
     // Phase 0: unpack DspBatchIn + gather verified tap rows + fc + publish c=0
@@ -4717,6 +4760,7 @@ inline void dsp_batch_step(Dsp& D, cudaStream_t st, bool query = true, int mb_ef
         glue::k_embed_norm<<<dim3(glue::RN_CL, mb_eff), glue::RN_T, 0, st>>>(ea);
         dsp_batch_attn_pre(D, 0, st, mb_eff);
     }
+    if (prof) prof->mark(st);
     // Phase 1: wait c=0 -> ctx_norm -> kvc + kv store
     const size_t wb0 = dsp_batch_payload(D, 0, mb_eff);
     if (!D.fuse_wait) dsp_wait(D, 0, wb0, st);
@@ -4741,6 +4785,7 @@ inline void dsp_batch_step(Dsp& D, cudaStream_t st, bool query = true, int mb_ef
     dsp_batch_ctx_store_layer(D, 0, st, mb_eff);
     dsp_batch_attn_post(D, 0, st, mb_eff);
     if (D.nl > 1) dsp_batch_ctx_store_layer(D, 1, st, mb_eff);
+    if (prof) prof->mark(st);
     for (int j = 0; j < D.nl; ++j)
     {
         const int ca = 1 + 2 * j;
@@ -4755,12 +4800,14 @@ inline void dsp_batch_step(Dsp& D, cudaStream_t st, bool query = true, int mb_ef
                 dspk::ArNormArgs{D.f, D.stepp, ca, B_.resid, D.ly[j].post_norm, B_.x, B_.xf_x, B_.xb_x, D.eps,
                                  D.fuse_wait ? cab : 0, D.fuse_wait ? dsp::ERR : 0u});
         dsp_batch_mlp(D, j, st, mb_eff);
+        if (prof) prof->mark(st);
         if (j + 1 < D.nl)
         {
             dsp_batch_consume_mlp_bridge(D, j, D.ly[j + 1].in_norm, st, mb_eff);
             dsp_batch_attn_pre(D, j + 1, st, mb_eff);
             dsp_batch_attn_post(D, j + 1, st, mb_eff);
             if (j + 2 < D.nl) dsp_batch_ctx_store_layer(D, j + 2, st, mb_eff);
+            if (prof) prof->mark(st);
         }
     }
     // Final bridge -> norm -> lm_head (mb_eff) -> top-16 publish (c = 2L+1) + overlap wt_pre / gq_recv
@@ -4800,6 +4847,7 @@ inline void dsp_batch_step(Dsp& D, cudaStream_t st, bool query = true, int mb_ef
             dspk::k_ref_gq_recv_b<1><<<dim3(CODE_R / 8, nh), 256, 0, st>>>(D.br_gq, D.br_gb, B_.br_feat, B_.d_row, B_.meta, B_.gq_recv);
         }
     }
+    if (prof) prof->mark(st);
     const size_t wbt = dsp_batch_payload(D, 2 * D.nl + 1, mb_eff);
     if (!D.fuse_wait) dsp_wait(D, 2 * D.nl + 1, wbt, st);
     dspk::k_top_merge<<<kb, 32, 0, st>>>(
@@ -4835,11 +4883,13 @@ inline void dsp_batch_step(Dsp& D, cudaStream_t st, bool query = true, int mb_ef
         }
         dspk::k_ref_score_pub_b<<<kb * TOPK, 256, 0, st>>>(rsa);
     }
+    if (prof) prof->mark(st);
     dspk::k_ref_walk_batch<<<1, 256, 0, st>>>(dspk::RefWalkBatchArgs{
         D.f, D.stepp, 2 * D.nl + 2, B_.meta, B_.cand_id, B_.d_row, B_.d_pred0, B_.tok,
         B_.cand_l, (D.full_lp > 0.f || D.bb_blend > 0.f) ? B_.lse_tail : nullptr,
         D.full_lp, D.lp_temp, D.disagree_pen, D.bb_blend, D.ent_w, D.markov_w,
         B_.srow, B_.out, D.refine, npb});
+    if (prof) prof->mark(st);
     if (do_l2pf) l2pf::join(st);
 }
 

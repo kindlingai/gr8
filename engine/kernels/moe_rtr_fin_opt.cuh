@@ -858,8 +858,9 @@ inline int fin_mode(int M)
     }
     else if constexpr (g6nr::NR == 4 && g6nr::EB == 4)
     {
-        // M <= 8: stock k1_tr3_fin (k_fin_5w did not win 5/5 at NR=4)
-        if (M >= 9 && M <= G6_MX) return 2;        // k_fin_1w<4> (0-barrier software-pipelined for M=9..G6_MX)
+        // r2v40 Suite 15b (GB10 SM121a, 0-ULP): k_fin_5w beats stock k1_tr3_fin across M=3..8 and beats k_fin_1w<4> at M=16.
+        if ((M >= 3 && M <= 8) || M == 16) return 1; // k_fin_5w (5-warp 160t, REG:48 STACK:0)
+        if (M >= 9 && M <= G6_MX) return 2;          // k_fin_1w<4> (0-barrier software-pipelined for M=9..G6_MX)
     }
     return 0;
 }

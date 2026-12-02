@@ -571,6 +571,33 @@ __global__ void __launch_bounds__(256) merge_parts(Input input,const float* part
         }
     }
 }
+// r2v40 Suite 15a: 128-thread float4 merge_parts (0-ULP, same part=0..P-1 order).
+// When ACT=true (a.context <= TOP && !rt_page && !reuse_row_map), every slot > positions[r] is -1 so parts >= nact
+// are +0.0f; skipping them + canonicalizing -0.0f -> +0.0f when nact < P is bit-identical and avoids the L2 spill cliff.
+template<class Input,int P=PART,bool ACT=false>
+__global__ void __launch_bounds__(128) merge_parts_v4(Input input,int start,const float* __restrict__ parts,float* __restrict__ out){
+    auto a=resolve(input);if(!a.active)return;
+    const int rh=blockIdx.x,t=threadIdx.x;
+    float4 s=make_float4(0.f,0.f,0.f,0.f);
+    const float4* p4=reinterpret_cast<const float4*>(parts+((int64_t)rh*P)*512)+t;
+    if constexpr(ACT){
+        const int r=start+rh/a.heads;
+        const int pos=a.positions[r];
+        const int nact=pos>=0?min(P,pos/(TOP/P)+1):0;
+        for(int p=0;p<nact;p++){
+            const float4 v=__ldg(p4+p*128);
+            s.x+=v.x;s.y+=v.y;s.z+=v.z;s.w+=v.w;
+        }
+        if(nact<P){s.x+=0.f;s.y+=0.f;s.z+=0.f;s.w+=0.f;}
+    }else{
+        #pragma unroll
+        for(int p=0;p<P;p++){
+            const float4 v=__ldg(p4+p*128);
+            s.x+=v.x;s.y+=v.y;s.z+=v.z;s.w+=v.w;
+        }
+    }
+    reinterpret_cast<float4*>(out+(int64_t)rh*512)[t]=s;
+}
 template<bool F8=false,class Input>
 __global__ void value_project(Input input,int start,const float* context){
     auto a=resolve(input);if(!a.active)return;
@@ -1193,9 +1220,10 @@ static cudaError_t run_body(const G6Attn& a,Input input,Work& w,cudaStream_t str
         else
 #endif
         {
-        if(sp==64)ga::merge_parts<Input,TOP/64><<<n*a.heads,256,0,stream>>>(input,w.parts,w.context);
-        else if(sp==128)ga::merge_parts<Input,TOP/128><<<n*a.heads,256,0,stream>>>(input,w.parts,w.context);
-        else ga::merge_parts<<<n*a.heads,256,0,stream>>>(input,w.parts,w.context);
+        const bool mact=a.context<=TOP&&!a.rt_page&&!a.reuse_row_map;
+        if(sp==64){if(mact)ga::merge_parts_v4<Input,TOP/64,true><<<n*a.heads,128,0,stream>>>(input,start,w.parts,w.context);else ga::merge_parts_v4<Input,TOP/64,false><<<n*a.heads,128,0,stream>>>(input,start,w.parts,w.context);}
+        else if(sp==128){if(mact)ga::merge_parts_v4<Input,TOP/128,true><<<n*a.heads,128,0,stream>>>(input,start,w.parts,w.context);else ga::merge_parts_v4<Input,TOP/128,false><<<n*a.heads,128,0,stream>>>(input,start,w.parts,w.context);}
+        else{if(mact)ga::merge_parts_v4<Input,PART,true><<<n*a.heads,128,0,stream>>>(input,start,w.parts,w.context);else ga::merge_parts_v4<Input,PART,false><<<n*a.heads,128,0,stream>>>(input,start,w.parts,w.context);}
         KV4_ROTATE(w.context,n*a.heads,stream);
         }
         AMARK(7);
