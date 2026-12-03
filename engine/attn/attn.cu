@@ -1166,7 +1166,10 @@ static void launch_value_project_m(const G6Attn& a,Input input,Work& w,int start
     }else value_project_m<<<dim3(32,a.heads),256,0,st>>>(input,start,n,w.context);}
 template<class Input>   // GR8_ATTN_QT (tests call it regardless of the build flag); q_b 16 B aligned
 static void launch_absorb_m2(const G6Attn& a,Input input,Work& w,int start,int n,cudaStream_t st){
-    if(a.uks)absorb_m2<4,true,true><<<dim3(64/4+1,a.heads),256,0,st>>>(input,start,n,w.q,w.rope);
+    if(a.uks){
+        if(n>=8)absorb_m2<8,true,true><<<dim3(64/8+1,a.heads),256,0,st>>>(input,start,n,w.q,w.rope);
+        else absorb_m2<4,true,true><<<dim3(64/4+1,a.heads),256,0,st>>>(input,start,n,w.q,w.rope);
+    }
     else absorb_m2<1,true><<<dim3(64+1,a.heads),256,0,st>>>(input,start,n,w.q,w.rope);
 }
 #if defined(DEC_AVP) && DEC_AVP

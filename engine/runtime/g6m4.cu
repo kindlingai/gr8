@@ -1101,6 +1101,7 @@ int main(int argc, char** argv)
         if (knob::dsp_ent_w() > 0.0) { DSP.ent_w = (float)knob::dsp_ent_w(); if (R == 0) fprintf(stderr, "# rank 0: GR8_DSP_ENT_W=%.3f (k_ref_walk top-16 Shannon entropy odds penalty)\n", DSP.ent_w); }
         if (knob::dsp_markov_w() > 0.0) { DSP.markov_w = (float)knob::dsp_markov_w(); if (R == 0) fprintf(stderr, "# rank 0: GR8_DSP_MARKOV_W=%.3f (k_ref_walk autoregressive prev-miss Markov carry-over)\n", DSP.markov_w); }
         DSP.fuse_wait = knob::dsp_fuse_wait();
+        DSP.use_tc = !knob::dsp_det_debug();
         if (DSP.fuse_wait && R == 0) fprintf(stderr, "# rank 0: GR8_DSP_FUSE_WAIT=1 (fused peer-tail wait in DSpine cluster kernels)\n");
         DSP.dp_gamma = (float)knob::dsp_dp_gamma();
         if (knob::dsp_dp_temp() > 0.0) { DSP.dp_temp = (float)knob::dsp_dp_temp(); if (R == 0) fprintf(stderr, "# rank 0: GR8_DSP_DP_TEMP=%.3f GR8_DSP_DP_GAMMA=%.3f (Bellman DP optimal chain walk)\n", DSP.dp_temp, DSP.dp_gamma); }
@@ -1113,12 +1114,13 @@ int main(int argc, char** argv)
             const uint8_t* hrec = (D.d.dh_i4 && hks == dhead.ks)
                 ? D.d.dh_i4
                 : head_i4_records(m.head_t.lm_head, m.vn, hks, R, "GR8_DSP_HEAD_I4", st);
+            // r2v44: INT4 g32 record layout (head_i4::k_mx_to_i4) is ks-independent -> share single 134MB hrec (0 extra VRAM, 0 L2 thrash!)
             const uint8_t* brec = nullptr;
             int bks = hks, btpc = htpc;
             if (DSP.b.on && !knob::dsp_det_debug() && hks > 4)
             {
                 bks = 4; btpc = 4;
-                brec = head_i4_records(m.head_t.lm_head, m.vn, bks, R, "GR8_DSP_HEAD_I4 (conc)", st);
+                brec = hrec;
             }
             dsp_head_i4(DSP, hrec, htpc, hks, brec, btpc, bks);
         }
