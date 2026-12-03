@@ -212,6 +212,7 @@ struct Dsp
     bool owns_feat = true, owns_pf = false;
     bool fuse_wait = false;
     bool use_tc = true;
+    bool use_solo_tc = false;
     const u64* pre_in = nullptr;
     int pf_lo = 0, pf_hi = 0;
     // activation / scratch buffers
@@ -5159,7 +5160,7 @@ inline void dsp_attn_post(Dsp& D, int j, cudaStream_t st)
     }
     __half* kr = D.kring + (size_t)j * NKR * RING * HD;
     __half* vr = D.vring + (size_t)j * NKR * RING * HD;
-    if (D.use_tc) dspk::k_attn_tc<<<dim3(NKR, SPLIT), (NHR / NKR) * 32, 0, st>>>(dspk::AttnArgs{D.qf, kr, vr, D.cell, D.apart, D.ring_lstride});
+    if (D.use_solo_tc) dspk::k_attn_tc<<<dim3(NKR, SPLIT), (NHR / NKR) * 32, 0, st>>>(dspk::AttnArgs{D.qf, kr, vr, D.cell, D.apart, D.ring_lstride});
     else dspk::k_attn<<<dim3(NHR, SPLIT), 512, 0, st>>>(dspk::AttnArgs{D.qf, kr, vr, D.cell, D.apart, D.ring_lstride});
     dspk::k_attn_comb<<<dim3(NHR, B), 128, 0, st>>>(D.apart, D.ao, D.xf_ao, D.xb_ao);
     bind::launch(y.o, st);

@@ -1102,6 +1102,7 @@ int main(int argc, char** argv)
         if (knob::dsp_markov_w() > 0.0) { DSP.markov_w = (float)knob::dsp_markov_w(); if (R == 0) fprintf(stderr, "# rank 0: GR8_DSP_MARKOV_W=%.3f (k_ref_walk autoregressive prev-miss Markov carry-over)\n", DSP.markov_w); }
         DSP.fuse_wait = knob::dsp_fuse_wait();
         DSP.use_tc = !knob::dsp_det_debug();
+        DSP.use_solo_tc = DSP.use_tc && knob::dsp_solo_tc();
         if (DSP.fuse_wait && R == 0) fprintf(stderr, "# rank 0: GR8_DSP_FUSE_WAIT=1 (fused peer-tail wait in DSpine cluster kernels)\n");
         DSP.dp_gamma = (float)knob::dsp_dp_gamma();
         if (knob::dsp_dp_temp() > 0.0) { DSP.dp_temp = (float)knob::dsp_dp_temp(); if (R == 0) fprintf(stderr, "# rank 0: GR8_DSP_DP_TEMP=%.3f GR8_DSP_DP_GAMMA=%.3f (Bellman DP optimal chain walk)\n", DSP.dp_temp, DSP.dp_gamma); }

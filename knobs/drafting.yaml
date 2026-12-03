@@ -553,6 +553,14 @@ knobs:
     doc: >-
       Fuse peer-tail wait directly into DSpine cluster norm/reduce kernels (k_ctx_norm, k_ar_norm,
       k_ar_conv_norm, k_ar_pre_bridge, k_ar_conv_pre_bridge), eliminating 13 serialized graph launches per step (0-ULP bit-exact).
+  GR8_DSP_SOLO_TC:
+    scope: agree
+    kind: flag
+    default: "0"
+    legacy: []
+    doc: >-
+      Enable FP16 Tensor-Core k_attn_tc in solo B=16 DSpine attention (0 = exact FP32 k_attn for 32/32 bit-exact solo;
+      batched M=32/48 concurrent DSpine always uses k_attn_batch_tc and k_bridge_msg_batch_tc unless GR8_DSP_DET_DEBUG=1).
   GR8_DSP_L75_PRE:
     scope: agree
     kind: flag
