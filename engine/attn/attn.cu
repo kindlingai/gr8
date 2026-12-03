@@ -933,6 +933,7 @@ static int& attn_qt(){static int v=[]{
     return knob::attn_qt()?1:0;
 #endif
     }();return v;}
+static int& attn_avp_tc(){static int v=knob::attn_avp_tc()?1:0;return v;}
 // Read once before graph capture; mutable for in-process parity tests.
 static int& kv4_sc(){static int v=[]{
 #if G6_KV4
@@ -1152,21 +1153,294 @@ static cudaError_t make_index(const G6Attn& a,Work& w,int start,int count,cudaSt
 template<class Input>   // the per-row kernels, F8 by the binding's UK / UV form
 static void launch_absorb(const G6Attn& a,Input input,Work& w,int start,int n,cudaStream_t st){
     if(a.uks)absorb<true><<<dim3(64,a.heads,n),256,0,st>>>(input,start,w.q,w.rope);else absorb<<<dim3(64,a.heads,n),256,0,st>>>(input,start,w.q,w.rope);}
+
+// r2v45: Blackwell/Ampere FP16 Tensor-Core decode MLA absorb & value_project for FP8 UK/UV (GR8_ATTN_AVP_TC=1).
+// Suite 19 GB10 SM121a: absorb 1.81-2.75x (rel_rms=2e-5), vproj 1.49-2.08x (rel_rms=8e-5), STACK:0 across 78 layers!
+__device__ __forceinline__ float avp_warp_max(float v){
+    #pragma unroll
+    for(int o=16;o>0;o>>=1)v=fmaxf(v,__shfl_xor_sync(0xffffffffu,v,o));
+    return v;
+}
+__device__ __forceinline__ __half2 avp_fp8x2_to_half2(uint16_t u){
+    __nv_fp8x2_e4m3 f2;
+    memcpy(&f2,&u,sizeof f2);
+    return static_cast<__half2>(f2);
+}
+__device__ __forceinline__ void avp_mma_f16(float& d0,float& d1,float& d2,float& d3,
+                                            uint32_t a0,uint32_t a1,uint32_t a2,uint32_t a3,
+                                            uint32_t b0,uint32_t b1){
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+    (void)d0;(void)d1;(void)d2;(void)d3;(void)a0;(void)a1;(void)a2;(void)a3;(void)b0;(void)b1;
+#endif
+}
+
+// grid dim3(4 + 1, a.heads), block 256 (8 warps, D_PER_CTA=128 = 16 cols/warp, K_TILE=32 = all 256 threads load uint4).
+// Handles up to NB*16 rows from `start` (q / rope are relative to `start`, matching absorb_m2).
+template<int NB,bool QT,class Input>
+__global__ void __launch_bounds__(256,2) absorb_tc_f16(Input input,int start,int n,float* q,float* rope){
+    auto a=resolve(input);if(!a.active)return;
+    const int h=blockIdx.y,tid=threadIdx.x,warp=tid>>5,lane=tid&31;
+    if(blockIdx.x==gridDim.x-1){
+        for(int row=warp;row<n;row+=8){
+            const int r=start+row;float c,s;RCS(a.positions[r],lane,c,s);const int j=lane;
+            const float x=hfloat(a.q_b,((int64_t)r*a.heads+h)*256+192+2*j);
+            const float y=hfloat(a.q_b,((int64_t)r*a.heads+h)*256+193+2*j);
+            float* o=rope+((int64_t)row*a.heads+h)*64;
+            if constexpr(QT){o[(2*j%32)*2+2*j/32]=x*c-y*s;o[((2*j+1)%32)*2+(2*j+1)/32]=y*c+x*s;}
+            else{o[2*j]=x*c-y*s;o[2*j+1]=y*c+x*s;}
+        }
+        return;
+    }
+    const int d_grp=blockIdx.x; // 0..3 -> shares identical uks[h, d_grp, 0..191]
+    const int d_cta=d_grp*128;
+    const int g=lane>>2,t=lane&3;
+
+    __shared__ __align__(16) __half s_qb[NB*16][192];
+    __shared__ float s_qsc[NB*16];
+    __shared__ float s_uks[192];
+    __shared__ __align__(16) uint8_t s_uk[128][32];
+
+    if(tid<192)s_uks[tid]=__ldg(a.uks+((int64_t)h*4+d_grp)*192+tid);
+    __syncthreads();
+
+    for(int row=warp;row<NB*16;row+=8){
+        if(row<n){
+            const __half* qr=(const __half*)a.q_b+((int64_t)(start+row)*a.heads+h)*256;
+            float v[6];float amax=0.f;
+            #pragma unroll
+            for(int m=0;m<6;++m){
+                const int k=lane+32*m;
+                v[m]=__half2float(__ldg(qr+k))*s_uks[k];
+                amax=fmaxf(amax,fabsf(v[m]));
+            }
+            amax=avp_warp_max(amax);
+            const float sc=(amax>1e-30f)?(amax*(1.f/4096.f)):0.f;
+            const float inv=(amax>1e-30f)?(4096.f/amax):0.f;
+            if(lane==0)s_qsc[row]=sc;
+            #pragma unroll
+            for(int m=0;m<6;++m)s_qb[row][lane+32*m]=__float2half_rn(v[m]*inv);
+        }else{
+            if(lane==0)s_qsc[row]=0.f;
+            #pragma unroll
+            for(int m=0;m<6;++m)s_qb[row][lane+32*m]=__float2half_rn(0.f);
+        }
+    }
+    __syncthreads();
+
+    float oc[NB][2][4];
+    #pragma unroll
+    for(int b=0;b<NB;++b)
+        #pragma unroll
+        for(int nt=0;nt<2;++nt)oc[b][nt][0]=oc[b][nt][1]=oc[b][nt][2]=oc[b][nt][3]=0.f;
+
+    const uint8_t* uk_cta=(const uint8_t*)a.uk+((int64_t)h*512+d_cta)*192;
+    const int ld_r=tid>>1,ld_c=(tid&1)<<4;
+    for(int k0=0;k0<192;k0+=32){
+        *reinterpret_cast<uint4*>(s_uk[ld_r]+ld_c)=*reinterpret_cast<const uint4*>(uk_cta+(size_t)ld_r*192+k0+ld_c);
+        __syncthreads();
+        #pragma unroll
+        for(int ks=0;ks<32;ks+=16){
+            #pragma unroll
+            for(int nt=0;nt<2;++nt){
+                const int dl=(warp*2+nt)*8+g;
+                const uint16_t u0=*reinterpret_cast<const uint16_t*>(s_uk[dl]+ks+2*t);
+                const uint16_t u1=*reinterpret_cast<const uint16_t*>(s_uk[dl]+ks+2*t+8);
+                const __half2 h0=avp_fp8x2_to_half2(u0),h1=avp_fp8x2_to_half2(u1);
+                const uint32_t b0=*reinterpret_cast<const uint32_t*>(&h0);
+                const uint32_t b1=*reinterpret_cast<const uint32_t*>(&h1);
+                #pragma unroll
+                for(int b=0;b<NB;++b){
+                    const uint32_t* alo=reinterpret_cast<const uint32_t*>(s_qb[b*16+g]+k0+ks);
+                    const uint32_t* ahi=reinterpret_cast<const uint32_t*>(s_qb[b*16+g+8]+k0+ks);
+                    avp_mma_f16(oc[b][nt][0],oc[b][nt][1],oc[b][nt][2],oc[b][nt][3],
+                                alo[t],ahi[t],alo[t+4],ahi[t+4],b0,b1);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for(int b=0;b<NB;++b){
+        const int r0=b*16+g,r1=r0+8;
+        const float sc0=s_qsc[r0],sc1=s_qsc[r1];
+        float* o0=(r0<n)?(q+((int64_t)r0*a.heads+h)*512):nullptr;
+        float* o1=(r1<n)?(q+((int64_t)r1*a.heads+h)*512):nullptr;
+        #pragma unroll
+        for(int nt=0;nt<2;++nt){
+            const int d0=d_cta+(warp*2+nt)*8+2*t,d1=d0+1;
+            if constexpr(QT){
+                const int i0=((d0>>7)*32+(d0&31))*4+((d0>>5)&3);
+                const int i1=((d1>>7)*32+(d1&31))*4+((d1>>5)&3);
+                if(o0){o0[i0]=oc[b][nt][0]*sc0;o0[i1]=oc[b][nt][1]*sc0;}
+                if(o1){o1[i0]=oc[b][nt][2]*sc1;o1[i1]=oc[b][nt][3]*sc1;}
+            }else{
+                if(o0){o0[d0]=oc[b][nt][0]*sc0;o0[d1]=oc[b][nt][1]*sc0;}
+                if(o1){o1[d0]=oc[b][nt][2]*sc1;o1[d1]=oc[b][nt][3]*sc1;}
+            }
+        }
+    }
+}
+
+// grid dim3(2, a.heads), block 256 (8 warps, D_PER_CTA=128 = 16 cols/warp, K_TILE=32 = all 256 threads load uint4).
+// context is relative to `start`, a.output is indexed by `start + row` (matching value_project_m2).
+template<int NB,class Input>
+__global__ void __launch_bounds__(256,2) vproj_tc_f16(Input input,int start,int n,const float* context){
+    auto a=resolve(input);if(!a.active)return;
+    const int h=blockIdx.y,d_cta=blockIdx.x*128;
+    const int tid=threadIdx.x,warp=tid>>5,lane=tid&31;
+    const int g=lane>>2,t=lane&3;
+
+    __shared__ __align__(16) __half s_ctx[NB*16][128];
+    __shared__ float s_csc[NB*16];
+    __shared__ __align__(16) uint8_t s_uv[128][32];
+
+    float sv0[2][4],sv1[2][4];
+    #pragma unroll
+    for(int nt=0;nt<2;++nt){
+        const int d0=d_cta+(warp*2+nt)*8+2*t;
+        const float* p0=a.uvs+((int64_t)h*256+d0)*4;
+        const float* p1=p0+4;
+        if((((uintptr_t)p0)&15u)==0u){
+            const float4 s0=*(const float4*)p0,s1=*(const float4*)p1;
+            sv0[nt][0]=s0.x;sv0[nt][1]=s0.y;sv0[nt][2]=s0.z;sv0[nt][3]=s0.w;
+            sv1[nt][0]=s1.x;sv1[nt][1]=s1.y;sv1[nt][2]=s1.z;sv1[nt][3]=s1.w;
+        }else{
+            for(int k=0;k<4;++k){sv0[nt][k]=p0[k];sv1[nt][k]=p1[k];}
+        }
+    }
+
+    float tot[NB][2][4];
+    #pragma unroll
+    for(int b=0;b<NB;++b)
+        #pragma unroll
+        for(int nt=0;nt<2;++nt)tot[b][nt][0]=tot[b][nt][1]=tot[b][nt][2]=tot[b][nt][3]=0.f;
+
+    const uint8_t* uv_cta=(const uint8_t*)a.uv+((int64_t)h*256+d_cta)*512;
+    const int ld_r=tid>>1,ld_c=(tid&1)<<4;
+    for(int kb=0;kb<4;++kb){
+        const int kbase=kb*128;
+        for(int row=warp;row<NB*16;row+=8){
+            if(row<n){
+                const float* cr=context+((int64_t)row*a.heads+h)*512+kbase;
+                const float4 v=*reinterpret_cast<const float4*>(cr+lane*4);
+                float amax=fmaxf(fmaxf(fabsf(v.x),fabsf(v.y)),fmaxf(fabsf(v.z),fabsf(v.w)));
+                amax=avp_warp_max(amax);
+                const float sc=(amax>1e-30f)?(amax*(1.f/4096.f)):0.f;
+                const float inv=(amax>1e-30f)?(4096.f/amax):0.f;
+                if(lane==0)s_csc[row]=sc;
+                __half2* dst=reinterpret_cast<__half2*>(s_ctx[row]+lane*4);
+                dst[0]=__floats2half2_rn(v.x*inv,v.y*inv);
+                dst[1]=__floats2half2_rn(v.z*inv,v.w*inv);
+            }else{
+                if(lane==0)s_csc[row]=0.f;
+                *reinterpret_cast<uint2*>(s_ctx[row]+lane*4)=make_uint2(0u,0u);
+            }
+        }
+        __syncthreads();
+
+        float blk[NB][2][4];
+        #pragma unroll
+        for(int b=0;b<NB;++b)
+            #pragma unroll
+            for(int nt=0;nt<2;++nt)blk[b][nt][0]=blk[b][nt][1]=blk[b][nt][2]=blk[b][nt][3]=0.f;
+
+        for(int kk=0;kk<128;kk+=32){
+            *reinterpret_cast<uint4*>(s_uv[ld_r]+ld_c)=*reinterpret_cast<const uint4*>(uv_cta+(size_t)ld_r*512+kbase+kk+ld_c);
+            __syncthreads();
+            #pragma unroll
+            for(int ks=0;ks<32;ks+=16){
+                #pragma unroll
+                for(int nt=0;nt<2;++nt){
+                    const int dl=(warp*2+nt)*8+g;
+                    const uint16_t u0=*reinterpret_cast<const uint16_t*>(s_uv[dl]+ks+2*t);
+                    const uint16_t u1=*reinterpret_cast<const uint16_t*>(s_uv[dl]+ks+2*t+8);
+                    const __half2 h0=avp_fp8x2_to_half2(u0),h1=avp_fp8x2_to_half2(u1);
+                    const uint32_t b0=*reinterpret_cast<const uint32_t*>(&h0);
+                    const uint32_t b1=*reinterpret_cast<const uint32_t*>(&h1);
+                    #pragma unroll
+                    for(int b=0;b<NB;++b){
+                        const uint32_t* alo=reinterpret_cast<const uint32_t*>(s_ctx[b*16+g]+kk+ks);
+                        const uint32_t* ahi=reinterpret_cast<const uint32_t*>(s_ctx[b*16+g+8]+kk+ks);
+                        avp_mma_f16(blk[b][nt][0],blk[b][nt][1],blk[b][nt][2],blk[b][nt][3],
+                                    alo[t],ahi[t],alo[t+4],ahi[t+4],b0,b1);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+        #pragma unroll
+        for(int b=0;b<NB;++b){
+            const float sc0=s_csc[b*16+g],sc1=s_csc[b*16+g+8];
+            #pragma unroll
+            for(int nt=0;nt<2;++nt){
+                tot[b][nt][0]=fmaf(blk[b][nt][0],sc0*sv0[nt][kb],tot[b][nt][0]);
+                tot[b][nt][1]=fmaf(blk[b][nt][1],sc0*sv1[nt][kb],tot[b][nt][1]);
+                tot[b][nt][2]=fmaf(blk[b][nt][2],sc1*sv0[nt][kb],tot[b][nt][2]);
+                tot[b][nt][3]=fmaf(blk[b][nt][3],sc1*sv1[nt][kb],tot[b][nt][3]);
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for(int b=0;b<NB;++b){
+        const int r0=b*16+g,r1=r0+8;
+        #pragma unroll
+        for(int nt=0;nt<2;++nt){
+            const int d0=d_cta+(warp*2+nt)*8+2*t;
+            if(r0<n)*reinterpret_cast<__half2*>((__half*)a.output+((int64_t)(start+r0)*a.heads+h)*256+d0)=__floats2half2_rn(tot[b][nt][0],tot[b][nt][1]);
+            if(r1<n)*reinterpret_cast<__half2*>((__half*)a.output+((int64_t)(start+r1)*a.heads+h)*256+d0)=__floats2half2_rn(tot[b][nt][2],tot[b][nt][3]);
+        }
+    }
+}
+
+template<bool QT,class Input>
+static void launch_absorb_tc_chunks(const G6Attn& a,Input input,Work& w,int start,int n,cudaStream_t st){
+    for(int off=0;off<n;off+=48){
+        const int m=std::min(48,n-off);
+        float* q_off=w.q+(size_t)off*a.heads*512;
+        float* r_off=w.rope+(size_t)off*a.heads*64;
+        if(m<=16)     absorb_tc_f16<1,QT><<<dim3(4+1,a.heads),256,0,st>>>(input,start+off,m,q_off,r_off);
+        else if(m<=32)absorb_tc_f16<2,QT><<<dim3(4+1,a.heads),256,0,st>>>(input,start+off,m,q_off,r_off);
+        else          absorb_tc_f16<3,QT><<<dim3(4+1,a.heads),256,0,st>>>(input,start+off,m,q_off,r_off);
+    }
+}
+template<class Input>
+static void launch_vproj_tc_chunks(const G6Attn& a,Input input,Work& w,int start,int n,cudaStream_t st){
+    for(int off=0;off<n;off+=48){
+        const int m=std::min(48,n-off);
+        const float* c_off=w.context+(size_t)off*a.heads*512;
+        if(m<=16)     vproj_tc_f16<1><<<dim3(2,a.heads),256,0,st>>>(input,start+off,m,c_off);
+        else if(m<=32)vproj_tc_f16<2><<<dim3(2,a.heads),256,0,st>>>(input,start+off,m,c_off);
+        else          vproj_tc_f16<3><<<dim3(2,a.heads),256,0,st>>>(input,start+off,m,c_off);
+    }
+}
 template<class Input>
 static void launch_value_project(const G6Attn& a,Input input,Work& w,int start,int n,cudaStream_t st){
     if(a.uvs)value_project<true><<<dim3(32,a.heads,n),256,0,st>>>(input,start,w.context);else value_project<<<dim3(32,a.heads,n),256,0,st>>>(input,start,w.context);}
 template<class Input>   // DEC_AVP launches (tests call these regardless of the build flag)
 static void launch_absorb_m(const G6Attn& a,Input input,Work& w,int start,int n,cudaStream_t st){
-    if(a.uks)absorb_m<true><<<dim3(64,a.heads),256,0,st>>>(input,start,n,w.q,w.rope);else absorb_m<<<dim3(64,a.heads),256,0,st>>>(input,start,n,w.q,w.rope);}
+    if(a.uks){
+        if(attn_avp_tc()&&n>=4&&al16(a.uk)){launch_absorb_tc_chunks<false>(a,input,w,start,n,st);return;}
+        absorb_m<true><<<dim3(64,a.heads),256,0,st>>>(input,start,n,w.q,w.rope);
+    }else absorb_m<<<dim3(64,a.heads),256,0,st>>>(input,start,n,w.q,w.rope);}
 template<class Input>
 static void launch_value_project_m(const G6Attn& a,Input input,Work& w,int start,int n,cudaStream_t st){
     if(a.uvs){
+        if(attn_avp_tc()&&n>=6&&al16(a.uv)&&al16(w.context)&&al16(a.output)){launch_vproj_tc_chunks(a,input,w,start,n,st);return;}
         if(n<=2)value_project_m2<2,3,true><<<dim3(16,a.heads),256,0,st>>>(input,start,n,w.context);
         else value_project_m2<4,2,true><<<dim3(8,a.heads),256,0,st>>>(input,start,n,w.context);
-    }else value_project_m<<<dim3(32,a.heads),256,0,st>>>(input,start,n,w.context);}
+    }else value_project_m<<<dim3(32,a.heads),256,0,st>>>(input,start,w.context);}
 template<class Input>   // GR8_ATTN_QT (tests call it regardless of the build flag); q_b 16 B aligned
 static void launch_absorb_m2(const G6Attn& a,Input input,Work& w,int start,int n,cudaStream_t st){
     if(a.uks){
+        if(attn_avp_tc()&&n>=4&&al16(a.uk)){launch_absorb_tc_chunks<true>(a,input,w,start,n,st);return;}
         if(n>=8)absorb_m2<8,true,true><<<dim3(64/8+1,a.heads),256,0,st>>>(input,start,n,w.q,w.rope);
         else absorb_m2<4,true,true><<<dim3(64/4+1,a.heads),256,0,st>>>(input,start,n,w.q,w.rope);
     }

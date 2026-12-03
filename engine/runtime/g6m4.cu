@@ -1120,7 +1120,10 @@ int main(int argc, char** argv)
             if (DSP.b.on && !knob::dsp_det_debug() && hks > 4)
             {
                 bks = 4; btpc = 4;
-                brec = hrec;
+                const int ng = HID / 32;
+                brec = (((ng / hks) & 1) == 0 && ((ng / bks) & 1) == 0)
+                    ? hrec
+                    : head_i4_records(m.head_t.lm_head, m.vn, bks, R, "GR8_DSP_HEAD_I4 (conc)", st);
             }
             dsp_head_i4(DSP, hrec, htpc, hks, brec, btpc, bks);
         }

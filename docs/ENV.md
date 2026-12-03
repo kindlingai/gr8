@@ -18,6 +18,7 @@ Every rank of one engine must run the same value. The set ones that differ from 
 
 | variable | type | unset | values | what it does |
 |---|---|---|---|---|
+| `GR8_ATTN_AVP_TC` | flag | `0` |  | Blackwell/Ampere FP16 Tensor-Core decode MLA absorb (n >= 4) and value_project (n >= 6) for FP8 UK/UV weights (Suite 19: 1.8-2.75x faster across 78 layers, rel_rms <= 8e-5). |
 | `GR8_ATTN_CTX2` | int | `0` | 0..4 | Decode attention context kernel: 1 or 2 = the head-group kernel with 32 or 64 gathered pairs per batch, 3 or 4 = a packed kernel with 16 or 32 and two batches in flight. Same bits, FP8 KV only. |
 | `GR8_ATTN_CTX3` | int | `0` | 0..4 | Decode attention context with one test per batch of slots: 1 or 2 = 16 or 32 pairs per batch over 256 dims per CTA, 3 or 4 = the same over 512. Overrides GR8_ATTN_CTX2. Same bits, FP8 KV only. |
 | `GR8_ATTN_CTX3_HG` | int | `0` | 0\|2\|4\|8 | With GR8_ATTN_CTX3, sets the heads per CTA of the context kernel. 0: 4 heads up to 4 rows, then 8. |

@@ -89,6 +89,14 @@ knobs:
     doc: >-
       A full-index layer's decode attention in the buckets up to 2048 lists the keys in position order instead of
       running the indexer, and skips that layer's idx_q GEMV. Deterministic, a different fp32 order.
+  GR8_ATTN_AVP_TC:
+    scope: agree
+    kind: flag
+    default: "0"
+    legacy: []
+    doc: >-
+      Blackwell/Ampere FP16 Tensor-Core decode MLA absorb (n >= 4) and value_project (n >= 6) for FP8 UK/UV weights
+      (Suite 19: 1.8-2.75x faster across 78 layers, rel_rms <= 8e-5).
   GR8_ATTN_QT:
     scope: agree
     kind: flag

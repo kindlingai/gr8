@@ -680,10 +680,13 @@ __device__ __forceinline__ void dsp_mma_bf16_16row(float& d0, float& d1, float& 
 #endif
 }
 
-// Solo GQA=4 FP16 Tensor-Core DSpine Attention: grid (NKR, SPLIT), block 128 (4 warps = 4 Q heads sharing 1 KV head).
-__global__ void __launch_bounds__(128, 2) k_attn_tc(AttnArgs a)
+// Solo GQA=NHR/NKR FP16 Tensor-Core DSpine Attention: grid (NKR, SPLIT), block GQA*32 (256 for GLM-5.3 GQA=8, 128 for Flash GQA=4).
+// Suite 19: MINB=1 -> REG:217 STACK:0, max_err=0.00001 across all 16 heads, 3.51x solo ctx=2048; early-exit empty splits!
+__global__ void __launch_bounds__((NHR / NKR) * 32, 1) k_attn_tc(AttnArgs a)
 {
     constexpr int GQA = NHR / NKR;
+    constexpr int BD = GQA * 32;
+    static_assert(512 % BD == 0, "k_attn_tc requires 512 divisible by GQA*32");
     __shared__ __align__(16) __half sm_kv[2][2][32 * HD];
     const int kh = blockIdx.x, sp = blockIdx.y;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -691,6 +694,25 @@ __global__ void __launch_bounds__(128, 2) k_attn_tc(AttnArgs a)
     const int g = lane >> 2, t = lane & 3;
     const int mat = lane >> 3, lr = lane & 7;
     const float scale = rsqrtf((float)HD);
+
+    const int q0 = a.cell[C_Q0], lo = a.cell[C_LO];
+    const int kmin = max(lo, q0 - (WIN - 1)), kmax = q0 + B - 1;
+    const int n_all = kmax - kmin + 1;
+    const int per = ((n_all + SPLIT - 1) / SPLIT + 31) & ~31;
+    const int p0 = kmin + sp * per;
+    const int p1 = min(kmax + 1, p0 + per);
+    const int ntiles = (p1 > p0) ? ((p1 - p0 + 31) >> 5) : 0;
+    if (ntiles <= 0)
+    {
+        if (t == 0)
+        {
+            float* o0 = a.part + (((size_t)h * SPLIT + sp) * B + g) * (HD + 4);
+            float* o1 = a.part + (((size_t)h * SPLIT + sp) * B + g + 8) * (HD + 4);
+            o0[HD] = -INFINITY; o0[HD + 1] = 0.f;
+            o1[HD] = -INFINITY; o1[HD + 1] = 0.f;
+        }
+        return;
+    }
 
     uint32_t q16[8][4];
     const float* q_lo = a.q + ((size_t)g * NHR + h) * HD;
@@ -709,14 +731,6 @@ __global__ void __launch_bounds__(128, 2) k_attn_tc(AttnArgs a)
         q16[kk][3] = *reinterpret_cast<const uint32_t*>(&h3);
     }
 
-    const int q0 = a.cell[C_Q0], lo = a.cell[C_LO];
-    const int kmin = max(lo, q0 - (WIN - 1)), kmax = q0 + B - 1;
-    const int n_all = kmax - kmin + 1;
-    const int per = ((n_all + SPLIT - 1) / SPLIT + 31) & ~31;
-    const int p0 = kmin + sp * per;
-    const int p1 = min(kmax + 1, p0 + per);
-    const int ntiles = (p1 > p0) ? ((p1 - p0 + 31) >> 5) : 0;
-
     const size_t roff = (size_t)a.cell[C_RING] * a.lstride;
     const __half* kbase = a.kr + roff + (size_t)kh * RING * HD;
     const __half* vbase = a.vr + roff + (size_t)kh * RING * HD;
@@ -730,9 +744,9 @@ __global__ void __launch_bounds__(128, 2) k_attn_tc(AttnArgs a)
         __half* sK = sm_kv[stage][0];
         __half* sV = sm_kv[stage][1];
         #pragma unroll
-        for (int it = 0; it < 4; ++it)
+        for (int it = 0; it < 512 / BD; ++it)
         {
-            const int idx = it * 128 + tid;
+            const int idx = it * BD + tid;
             const int r = idx >> 4, ch = idx & 15;
             const int sw = ch ^ (r & 7);
             __half* dk = sK + r * HD + (sw << 3);
@@ -3305,11 +3319,13 @@ __global__ void __launch_bounds__(128) k_attn_comb_b(const float* part, __half* 
 }
 
 
-// r2v44: Batched GQA=4 FP16 Tensor-Core DSpine Attention for ALL S=2..8 (Suite 18: 5.67x faster M=48 ctx=2048!).
+// r2v45: Batched GQA=NHR/NKR FP16 Tensor-Core DSpine Attention for ALL S=2..8 (Suite 19: GQA=8 256T STACK:0, 6.65x faster M=48 ctx=2048!).
 template <int NSPLIT>
-__global__ void __launch_bounds__(128, 2) k_attn_batch_tc(AttnBatchArgs a)
+__global__ void __launch_bounds__((NHR / NKR) * 32, 1) k_attn_batch_tc(AttnBatchArgs a)
 {
     constexpr int GQA = NHR / NKR;
+    constexpr int BD = GQA * 32;
+    static_assert(512 % BD == 0, "k_attn_batch_tc requires 512 divisible by GQA*32");
     __shared__ __align__(16) __half sm_kv[2][2][32 * HD];
     __shared__ uint8_t s_val[16];
     __shared__ int s_ring[16], s_q0[16], s_lo[16], s_loc[16], s_grp[16];
@@ -3358,6 +3374,28 @@ __global__ void __launch_bounds__(128, 2) k_attn_batch_tc(AttnBatchArgs a)
         g_cnt = ng;
     }
     __syncthreads();
+    {
+        bool any_work = false;
+        for (int gi = 0; gi < g_cnt; ++gi)
+        {
+            const int n_all = g_kmax[gi] - g_kmin[gi] + 1;
+            const int per = ((n_all + NSPLIT - 1) / NSPLIT + 31) & ~31;
+            const int p0 = g_kmin[gi] + sp * per;
+            const int p1 = min(g_kmax[gi] + 1, p0 + per);
+            if (p1 > p0) { any_work = true; break; }
+        }
+        if (!any_work)
+        {
+            if (t == 0)
+            {
+                float* o0 = a.part + (((size_t)h * NSPLIT + sp) * MB + (w_base + g)) * (HD + 4);
+                float* o1 = a.part + (((size_t)h * NSPLIT + sp) * MB + (w_base + g + 8)) * (HD + 4);
+                o0[HD] = -INFINITY; o0[HD + 1] = 0.f;
+                o1[HD] = -INFINITY; o1[HD + 1] = 0.f;
+            }
+            return;
+        }
+    }
 
     const bool v0 = s_val[g] != 0, v1 = s_val[g + 8] != 0;
     uint32_t q16[8][4];
@@ -3406,9 +3444,9 @@ __global__ void __launch_bounds__(128, 2) k_attn_batch_tc(AttnBatchArgs a)
             __half* sK = sm_kv[stage][0];
             __half* sV = sm_kv[stage][1];
             #pragma unroll
-            for (int it = 0; it < 4; ++it)
+            for (int it = 0; it < 512 / BD; ++it)
             {
-                const int idx = it * 128 + tid;
+                const int idx = it * BD + tid;
                 const int r = idx >> 4, ch = idx & 15;
                 const int sw = ch ^ (r & 7);
                 __half* dk = sK + r * HD + (sw << 3);
@@ -5121,7 +5159,7 @@ inline void dsp_attn_post(Dsp& D, int j, cudaStream_t st)
     }
     __half* kr = D.kring + (size_t)j * NKR * RING * HD;
     __half* vr = D.vring + (size_t)j * NKR * RING * HD;
-    if (D.use_tc) dspk::k_attn_tc<<<dim3(NKR, SPLIT), 128, 0, st>>>(dspk::AttnArgs{D.qf, kr, vr, D.cell, D.apart, D.ring_lstride});
+    if (D.use_tc) dspk::k_attn_tc<<<dim3(NKR, SPLIT), (NHR / NKR) * 32, 0, st>>>(dspk::AttnArgs{D.qf, kr, vr, D.cell, D.apart, D.ring_lstride});
     else dspk::k_attn<<<dim3(NHR, SPLIT), 512, 0, st>>>(dspk::AttnArgs{D.qf, kr, vr, D.cell, D.apart, D.ring_lstride});
     dspk::k_attn_comb<<<dim3(NHR, B), 128, 0, st>>>(D.apart, D.ao, D.xf_ao, D.xb_ao);
     bind::launch(y.o, st);
@@ -5484,7 +5522,7 @@ inline void dsp_batch_attn_post(Dsp& D, int j, cudaStream_t st, int mb_eff = dsp
     __half* vr = D.vring + (size_t)j * NKR * RING * HD;
     if (D.use_tc)
     {
-        dspk::k_attn_batch_tc<8><<<dim3(NKR, 8, mb_eff / 16), 128, 0, st>>>(
+        dspk::k_attn_batch_tc<8><<<dim3(NKR, 8, mb_eff / 16), (NHR / NKR) * 32, 0, st>>>(
             dspk::AttnBatchArgs{B_.qf, kr, vr, B_.row_ring, B_.row_q0, B_.row_lo, B_.row_loc, B_.row_valid, B_.apart, D.ring_lstride});
         dspk::k_attn_comb_b_n<8><<<dim3(NHR, mb_eff), 128, 0, st>>>(B_.apart, B_.ao, B_.xf_ao, B_.xb_ao);
     }
