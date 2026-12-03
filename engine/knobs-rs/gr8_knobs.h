@@ -27,7 +27,7 @@ namespace knob
 {
 
 /// The hash of the table this header was written from.
-constexpr uint64_t TABLE_HASH = 0xbf6f0c6604618134ull;
+constexpr uint64_t TABLE_HASH = 0x219f2f7d5a36488full;
 
 /// Prints the environment's problems (bad values, unknown GR8_ names, old G6_ names) to stderr and returns the number
 /// of errors. The engine stops when it is not 0.
@@ -82,9 +82,9 @@ inline std::optional<std::vector<double>> floats(uint32_t id, uint32_t n)
 } // namespace detail
 
 /// GR8_ATTN_AVP_TC
-inline bool attn_avp_tc()
+inline int64_t attn_avp_tc()
 {
-    static const bool v = *detail::flag(0, 0);
+    static const int64_t v = *detail::int_(0, 0);
     return v;
 }
 

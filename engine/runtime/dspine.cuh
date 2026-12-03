@@ -5215,8 +5215,8 @@ inline void dsp_consume_mlp_bridge(Dsp& D, int j, const __nv_bfloat16* next_norm
                                   D.fuse_wait ? wb : 0, D.fuse_wait ? dsp::ERR : 0u});
     bind::launch(D.ly[j].read, st);
     dspk::k_code_norm<<<B, 256, 0, st>>>(D.br_read, D.br_feat, D.br_eps);
-    if (D.use_tc) dspk::k_bridge_msg_tc<<<CODE_R / 64, 256, 0, st>>>(dspk::BridgeMsgArgs{D.br_feat, D.tok, D.br_cb, D.br_gq, D.br_gp, D.br_prev, D.br_gb, D.br_gm, D.xf_br, D.xb_br});
-    else dspk::k_bridge_msg<<<CODE_R / 8, 256, 0, st>>>(dspk::BridgeMsgArgs{D.br_feat, D.tok, D.br_cb, D.br_gq, D.br_gp, D.br_prev, D.br_gb, D.br_gm, D.xf_br, D.xb_br});
+    // r2v46: keep exact FP32 k_bridge_msg in solo (30us diff vs BF16 TC, preserves 32/32 solo exactness; batch uses k_bridge_msg_batch_tc)
+    dspk::k_bridge_msg<<<CODE_R / 8, 256, 0, st>>>(dspk::BridgeMsgArgs{D.br_feat, D.tok, D.br_cb, D.br_gq, D.br_gp, D.br_prev, D.br_gb, D.br_gm, D.xf_br, D.xb_br});
     bind::launch(D.ly[j].write, st);
     const bool fuse_head_xf = is_last && !D.head2_on && D.head.xf_h.on;
     u32* wn_xf = is_last ? (fuse_head_xf ? D.head.xf_h.f16 : nullptr) : D.xf_x;

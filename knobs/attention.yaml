@@ -91,12 +91,13 @@ knobs:
       running the indexer, and skips that layer's idx_q GEMV. Deterministic, a different fp32 order.
   GR8_ATTN_AVP_TC:
     scope: agree
-    kind: flag
+    kind: int
     default: "0"
+    values: "0..7"
     legacy: []
     doc: >-
-      Blackwell/Ampere FP16 Tensor-Core decode MLA absorb (n >= 4) and value_project (n >= 6) for FP8 UK/UV weights
-      (Suite 19: 1.8-2.75x faster across 78 layers, rel_rms <= 8e-5).
+      Blackwell/Ampere FP16 Tensor-Core decode MLA absorb/value_project for FP8 UK/UV weights (0=off, 1=both n>=4/6,
+      2=concurrent-only both n>=17, 3=absorb-only n>=4, 4=vproj-only n>=6).
   GR8_ATTN_QT:
     scope: agree
     kind: flag
