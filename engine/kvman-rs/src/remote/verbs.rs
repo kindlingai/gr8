@@ -606,6 +606,7 @@ impl Qp {
                     dgid: *peer_gid,
                     sgid_index: self.pd.dev.gid_index as u8,
                     hop_limit: 64,
+                    traffic_class: gr8knobs::FABRIC_TC.get() as u8,
                     ..Default::default()
                 },
                 is_global: 1,

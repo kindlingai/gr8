@@ -159,8 +159,8 @@ void check_qp_mtu(ibv_qp* qp, const Rail& R, const QPInfo& peer, ibv_mtu selecte
   ibv_qp_attr attr{}; ibv_qp_init_attr init{};
   FCHECK(ibv_query_qp(qp, &attr, IBV_QP_STATE | IBV_QP_PATH_MTU | IBV_QP_AV, &init) == 0);
   FCHECK(attr.qp_state == IBV_QPS_RTS && attr.path_mtu == selected);
-  fprintf(stderr, "[fabric r%d port %d] QP %u -> %u device %s gid %d MTU local %u peer %u selected %u effective %u bytes\n",
-          g_rank, port, qp->qp_num, peer.qpn, R.di.dev.c_str(), R.di.gid_index,
+  fprintf(stderr, "[fabric r%d port %d] QP %u -> %u device %s gid %d tc %u MTU local %u peer %u selected %u effective %u bytes\n",
+          g_rank, port, qp->qp_num, peer.qpn, R.di.dev.c_str(), R.di.gid_index, (unsigned)knob::fabric_tc(),
           128u << unsigned(R.mtu), 128u << peer.mtu, 128u << unsigned(selected), 128u << unsigned(attr.path_mtu));
 }
 
@@ -595,7 +595,7 @@ void Fabric::init(const FabricConfig& cfg) {
       ibv_qp_attr at{}; at.qp_state = IBV_QPS_RTR; at.path_mtu = connection_mtu(R, pi); at.dest_qp_num = pi.qpn; at.rq_psn = pi.psn;
       at.max_dest_rd_atomic = 1; at.min_rnr_timer = 12;
       at.ah_attr.is_global = 1; memcpy(at.ah_attr.grh.dgid.raw, pi.gid, 16); at.ah_attr.grh.sgid_index = R.di.gid_index;
-      at.ah_attr.grh.hop_limit = 64; at.ah_attr.port_num = 1;
+      at.ah_attr.grh.hop_limit = 64; at.ah_attr.grh.traffic_class = (uint8_t)knob::fabric_tc(); at.ah_attr.port_num = 1;
       FCHECK(ibv_modify_qp(q, &at, IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN | IBV_QP_RQ_PSN | IBV_QP_MAX_DEST_RD_ATOMIC | IBV_QP_MIN_RNR_TIMER) == 0);
       ibv_qp_attr as{}; as.qp_state = IBV_QPS_RTS; as.timeout = 14; as.retry_cnt = 7; as.rnr_retry = 7; as.sq_psn = mine.psn; as.max_rd_atomic = 1;
       FCHECK(ibv_modify_qp(q, &as, IBV_QP_STATE | IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT | IBV_QP_RNR_RETRY | IBV_QP_SQ_PSN | IBV_QP_MAX_QP_RD_ATOMIC) == 0);
@@ -738,7 +738,7 @@ void Fabric::init(const FabricConfig& cfg) {
     ibv_qp_attr at{}; at.qp_state = IBV_QPS_RTR; at.path_mtu = connection_mtu(R, pi); at.dest_qp_num = pi.qpn; at.rq_psn = pi.psn;
     at.max_dest_rd_atomic = 1; at.min_rnr_timer = 12;
     at.ah_attr.is_global = 1; memcpy(at.ah_attr.grh.dgid.raw, pi.gid, 16); at.ah_attr.grh.sgid_index = R.di.gid_index;
-    at.ah_attr.grh.hop_limit = 64; at.ah_attr.port_num = 1;
+    at.ah_attr.grh.hop_limit = 64; at.ah_attr.grh.traffic_class = (uint8_t)knob::fabric_tc(); at.ah_attr.port_num = 1;
     FCHECK(ibv_modify_qp(q, &at, IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN | IBV_QP_RQ_PSN | IBV_QP_MAX_DEST_RD_ATOMIC | IBV_QP_MIN_RNR_TIMER) == 0);
     ibv_qp_attr as{}; as.qp_state = IBV_QPS_RTS; as.timeout = 14; as.retry_cnt = 7; as.rnr_retry = 7; as.sq_psn = mine[k * nr + p].psn; as.max_rd_atomic = 1;
     FCHECK(ibv_modify_qp(q, &as, IBV_QP_STATE | IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT | IBV_QP_RNR_RETRY | IBV_QP_SQ_PSN | IBV_QP_MAX_QP_RD_ATOMIC) == 0);

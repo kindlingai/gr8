@@ -54,6 +54,17 @@ knobs:
     default: "1200"
     doc: >-
       Fabric TCP connect attempts, 100 ms apart. Raise it when ranks load at different speeds.
+  GR8_FABRIC_TC:
+    scope: local
+    kind: int
+    default: "106"
+    values: "0..255"
+    doc: >-
+      IP traffic class of the RDMA GRH of every fabric QP: DSCP in the top 6 bits, ECN in the low 2.
+      106 marks the packets DSCP 26 ECN-capable, the lossless RoCE class on a PFC fabric (the value
+      NCCL_IB_TC and B12X_ROCE_TRAFFIC_CLASS use on DGX Spark). A switch without such a class sends
+      them in the default class, so the default is safe on a plain fabric too. 0 sends the packets
+      unmarked, the previous behavior.
   GR8_FABRIC_DUMP:
     scope: local
     kind: flag
