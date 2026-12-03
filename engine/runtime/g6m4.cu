@@ -1113,7 +1113,14 @@ int main(int argc, char** argv)
             const uint8_t* hrec = (D.d.dh_i4 && hks == dhead.ks)
                 ? D.d.dh_i4
                 : head_i4_records(m.head_t.lm_head, m.vn, hks, R, "GR8_DSP_HEAD_I4", st);
-            dsp_head_i4(DSP, hrec, htpc, hks);
+            const uint8_t* brec = nullptr;
+            int bks = hks, btpc = htpc;
+            if (DSP.b.on && !knob::dsp_det_debug() && hks > 4)
+            {
+                bks = 4; btpc = 4;
+                brec = head_i4_records(m.head_t.lm_head, m.vn, bks, R, "GR8_DSP_HEAD_I4 (conc)", st);
+            }
+            dsp_head_i4(DSP, hrec, htpc, hks, brec, btpc, bks);
         }
         if (knob::dsp_body_i4() != 0)
             dsp_body_i4(DSP, st, (int)knob::dsp_body_i4());

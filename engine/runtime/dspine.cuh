@@ -4097,7 +4097,8 @@ inline void dsp_build(Dsp& D, const Model& main, const Find& find, const DspMeta
 
 // Optional GR8_DSP_HEAD_I4=1: rebind DSpine draft head to INT4 g32 records (reuses D.d.dh_i4 = 0 extra RAM!).
 // Exact MXFP8 lm_head_p is kept untouched for top-16 Last-Write Refinement rescoring.
-inline void dsp_head_i4(Dsp& D, const uint8_t* rec, int tpc, int ks)
+inline void dsp_head_i4(Dsp& D, const uint8_t* rec, int tpc, int ks,
+                        const uint8_t* brec = nullptr, int btpc = 0, int bks = 0)
 {
     bind::Tensor t;
     t.p = rec; t.nd = 3;
@@ -4106,13 +4107,18 @@ inline void dsp_head_i4(Dsp& D, const uint8_t* rec, int tpc, int ks)
         die(std::string("GR8_DSP_HEAD_I4: ") + e);
     if (D.head.lm_head.O != D.vn || D.head.lm_head.K != HID) die("GR8_DSP_HEAD_I4: INT4 head is not this rank's vocab slice");
     D.head.xf_h.f16 = D.xf_head; D.head.xf_h.bf16 = nullptr;
+    const int use_bks = (brec && bks > 0) ? bks : ks;
+    const int use_btpc = (brec && btpc > 0) ? btpc : tpc;
     if (D.b.on)
     {
-        if (const char* e = bind::make_gv(t, bind::INT4, tpc, ks, dsp::MB, D.b.xf_head, D.b.hlog, gv::O_F32, D.b.head.lm_head))
+        bind::Tensor bt = t;
+        if (brec) bt.p = brec;
+        if (const char* e = bind::make_gv(bt, bind::INT4, use_btpc, use_bks, dsp::MB, D.b.xf_head, D.b.hlog, gv::O_F32, D.b.head.lm_head))
             die(std::string("GR8_DSP_HEAD_I4 (conc): ") + e);
         D.b.head.xf_h.f16 = D.b.xf_head; D.b.head.xf_h.bf16 = nullptr;
     }
-    fprintf(stderr, "# rank %d: GR8_DSP_HEAD_I4: DSpine draft head rebound to shared INT4 g32 records (ks=%d, tpc=%d)\n", D.rank, ks, tpc);
+    fprintf(stderr, "# rank %d: GR8_DSP_HEAD_I4: DSpine draft head rebound to INT4 g32 records (solo ks=%d tpc=%d, conc ks=%d tpc=%d)\n",
+            D.rank, ks, tpc, use_bks, use_btpc);
 }
 
 
