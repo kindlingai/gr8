@@ -2,7 +2,8 @@
 // g++ -std=c++17 -O2 -pthread engine/engram/tests/test_uring.cpp -o /tmp/test_uring
 // /tmp/test_uring [--time] [--require-uring]
 // --time uses a 1 GiB local-disk file; these are NOT fleet timings.
-// Syscall fault injection is test-local: no production environment or test hook.
+// Syscall fault injection is test-local: no production environment knob. The pad auto-probe medians use the
+// compile-time DS41_ENGRAM_PAD_PROBE_TEST_HOOK, which production builds never define.
 #include <cassert>
 #include <cstdarg>
 #include <cstdio>
@@ -17,7 +18,9 @@
 
 static int setup_error = 0, setup_calls = 0, enter_calls = 0;
 static size_t enter_submitted_sqes = 0;
-static unsigned inject_delay_n1_us = 0, inject_delay_n8_us = 0;
+// Probe medians set by the compile-time hook below (real O_DIRECT timing on a CI disk is not deterministic).
+static bool inject_probe_medians = false;
+static double inject_med1_us = 0, inject_med8_us = 0;
 static bool inject_interrupt = false, inject_partial = false, inject_enter_error = false, inject_cqe_eintr = false;
 static io_uring_params last_params{};
 static long test_syscall(long op, ...)
@@ -44,8 +47,6 @@ static long test_syscall(long op, ...)
             assert(n > 1 && syscall(op, fd, 1u, 0u, 0u, nullptr, 0) == 1);
             errno = EIO; rc = -1;
         } else {
-            if (n == 1 && inject_delay_n1_us) usleep(inject_delay_n1_us);
-            else if (n == 8 && inject_delay_n8_us) usleep(inject_delay_n8_us);
             if (inject_partial && n > 1) n = 1;
             rc = syscall(op, fd, n, min, flags, nullptr, 0);
             if (rc > 0) enter_submitted_sqes += (size_t)rc;
@@ -70,6 +71,8 @@ static long test_syscall(long op, ...)
     va_end(ap); return rc;
 }
 #define syscall test_syscall
+#define DS41_ENGRAM_PAD_PROBE_TEST_HOOK(m1, m8) \
+    do { if (inject_probe_medians) { (m1) = inject_med1_us; (m8) = inject_med8_us; } } while (0)
 #include "../rowstore.h"
 #include "../qw38_ple.h"
 #undef syscall
@@ -265,11 +268,12 @@ int main(int argc,char** argv)
             for (const auto& ac : acases) {
                 RowStore s; std::string e;
                 StoreOpts o; o.io_threads = 4; o.io_uring = ac.qd; o.cache_bytes = 32ull << 20; // default kUringPadAuto
-                inject_delay_n1_us = ac.d1_us;
-                inject_delay_n8_us = ac.d8_us;
+                inject_probe_medians = true;
+                inject_med1_us = ac.d1_us;
+                inject_med8_us = ac.d8_us;
                 const int before_enters = enter_calls;
                 assert(s.open({full}, o, &e) && s.direct(0) && s.using_uring());
-                inject_delay_n1_us = inject_delay_n8_us = 0;
+                inject_probe_medians = false;
                 assert(s.pad_probe().ran == ac.want_ran);
                 assert(s.uring_pad() == ac.want_pad);
                 if (!ac.want_ran) assert(enter_calls == before_enters);
