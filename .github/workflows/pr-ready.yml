@@ -27,7 +27,7 @@ permissions:
   issues: write
 
 env:
-  READY_USERS: coffee-the-dev,mmastrac,chuck-ads
+  READY_USERS: coffee-the-dev,mmastrac,adapt-ai-systems
   READY_LABEL: queue:ready
 
 jobs:
