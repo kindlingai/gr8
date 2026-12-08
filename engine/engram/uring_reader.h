@@ -166,8 +166,11 @@ public:
         const auto t_probe1 = Clock::now();
         std::sort(t1, t1 + 8);
         std::sort(t8, t8 + 8);
-        const double med1 = 0.5 * (t1[3] + t1[4]);
-        const double med8 = 0.5 * (t8[3] + t8[4]);
+        double med1 = 0.5 * (t1[3] + t1[4]);
+        double med8 = 0.5 * (t8[3] + t8[4]);
+#ifdef DS41_ENGRAM_PAD_PROBE_TEST_HOOK
+        DS41_ENGRAM_PAD_PROBE_TEST_HOOK(med1, med8); // host tests only: set the medians, the probe I/O still runs
+#endif
         const bool enable = (med1 - med8 > 50.0) && (med1 > med8 * 1.15);
         pad_mod_ = enable ? 8u : 0u;
         res.ran = true;
