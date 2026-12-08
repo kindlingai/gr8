@@ -47,6 +47,9 @@ fn values() {
     let k = &TABLE[find("URING_PAD")]; // auto|0..64
     assert!(parse(k, "auto").is_ok() && parse(k, "0").is_ok() && parse(k, "8").is_ok() && parse(k, "64").is_ok());
     assert!(parse(k, "-1").is_err() && parse(k, "65").is_err() && parse(k, "bogus").is_err());
+    // Same integers the engine's parse_uring_pad accepts (uring_reader.h): leading zeros stay decimal, 0x is hex.
+    assert!(parse(k, "08").is_ok() && parse(k, "010").is_ok() && parse(k, "0x40").is_ok() && parse(k, "+8").is_ok());
+    assert!(parse(k, "0x41").is_err() && parse(k, "8x").is_err() && parse(k, "0x").is_err());
 }
 
 #[test]

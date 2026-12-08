@@ -71,6 +71,7 @@ static long test_syscall(long op, ...)
 }
 #define syscall test_syscall
 #include "../rowstore.h"
+#include "../qw38_ple.h"
 #undef syscall
 using namespace ds41::engram;
 
@@ -177,6 +178,15 @@ int main(int argc,char** argv)
 {
     bool timing=false,require=false;
     for(int i=1;i<argc;++i) { if(!strcmp(argv[i],"--time")) timing=true; else if(!strcmp(argv[i],"--require-uring"))require=true; else return 2; }
+    // GR8_URING_PAD parsing agrees with the knobs-rs validator (decimal with leading zeros, 0x hex, sign).
+    {
+        struct P { const char* s; int want; };
+        const P pc[] = {{"auto",kUringPadAuto},{"0",0},{"1",0},{"8",8},{"08",8},{"010",10},{"64",64},{"064",64},
+                        {"+8",8},{"0x10",16},{"0X40",64},{"0x41",0},{"65",0},{"-1",0},{"-0",0},{"8x",0},{"0x",0},
+                        {"",0},{" 8",0},{"bogus",0},{"0000000000000000000008",8}};
+        for (const auto& p : pc) { if (parse_uring_pad(p.s) != p.want) { fprintf(stderr,"parse_uring_pad(%s)=%d want %d\n",p.s,parse_uring_pad(p.s),p.want); return 1; } }
+        puts("PASS parse_uring_pad matches knobs-rs int() (08->8, 010->10, 0x10->16, out of range->0)");
+    }
     Temp f; const size_t rows=65541; fill(f,rows);
     // The disabled path makes no setup syscall.
     const TableFile full{f.path,0,(int64_t)rows,{}};
@@ -265,6 +275,48 @@ int main(int argc,char** argv)
                 if (!ac.want_ran) assert(enter_calls == before_enters);
             }
             puts("PASS uring auto-probe thresholds (cliff->8, no-cliff->0, low-ratio->0, qd<8 skip)");
+        }
+        // A fatal enter during the auto-probe retires the ring: open() must not keep it (pread pool instead).
+        {
+            RowStore s; std::string e;
+            StoreOpts o; o.io_threads = 4; o.io_uring = 128; o.cache_bytes = 32ull << 20; // default kUringPadAuto
+            inject_enter_error = true;
+            assert(s.open({full}, o, &e) && s.direct(0));
+            assert(!inject_enter_error && !s.using_uring() && !s.pad_probe().ran && s.uring_pad() == 0);
+            uint32_t ids[]={0,32,64,65540};std::vector<uint8_t> dst(4*kRowBytes,0xa5);
+            assert(!s.fetch(0,ids,4,dst.data()));
+            for (int i=0;i<4;++i) for (unsigned j=0;j<kRowBytes;++j) assert(dst[i*kRowBytes+j]==value(ids[i],j));
+            puts("PASS rowstore: probe-time fatal enter retires ring -> pread pool, fetch exact");
+        }
+        {
+            char path[64] = "/tmp/gr8-ple-XXXXXX.bin";
+            const int pfd = mkstemps(path, 4); assert(pfd >= 0);
+            const size_t prow = qw38::PLE_ROW_BYTES, nrow = 4096;
+            std::vector<uint8_t> data(nrow * prow);
+            for (size_t i = 0; i < data.size(); ++i) data[i] = uint8_t((i * 17 + 3) & 0xFF);
+            assert(pwrite(pfd, data.data(), data.size(), 0) == (ssize_t)data.size() && !fsync(pfd));
+            auto open_ple = [&](qw38::PleStore& s) {
+                qw38::PleStoreOpts o; o.cache_bytes = 1 << 20; o.ways = 4; o.io_uring = 128; // default kUringPadAuto
+                std::string err; const bool ok = s.open(path, o, &err);
+                if (!ok) fprintf(stderr, "ple open: %s\n", err.c_str());
+                return ok;
+            };
+            qw38::PleStore healthy; assert(open_ple(healthy));
+            if (healthy.is_direct() && healthy.has_uring()) {
+                assert(healthy.pad_probe().ran);
+                qw38::PleStore s;
+                inject_enter_error = true;
+                assert(open_ple(s));
+                assert(!inject_enter_error && !s.has_uring() && !s.pad_probe().ran && s.uring_pad() == 0);
+                const uint64_t ids[3] = {4095, 0, 17};
+                std::vector<uint8_t> out(3 * prow);
+                qw38::PleStats st{};
+                assert(s.fetch_rows(ids, 3, out.data(), &st));
+                for (int i = 0; i < 3; ++i) for (size_t b = 0; b < prow; ++b)
+                    assert(out[i * prow + b] == uint8_t(((ids[i] * prow + b) * 17 + 3) & 0xFF));
+                puts("PASS qw38 PLE: probe-time fatal enter retires ring -> pread pool, fetch exact");
+            } else puts("SKIP qw38 PLE probe-retire: no O_DIRECT io_uring on /tmp");
+            close(pfd); unlink(path);
         }
     }
     for(int e : {EPERM,ENOSYS}) {

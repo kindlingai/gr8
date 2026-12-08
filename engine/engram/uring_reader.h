@@ -21,14 +21,30 @@ namespace ds41 { namespace engram {
 
 static constexpr int kUringPadAuto = -1;
 
-// Parse GR8_URING_PAD ("auto" -> kUringPadAuto, "0"/"1" -> 0, "2".."64" -> N).
+// Parse GR8_URING_PAD ("auto" -> kUringPadAuto, "0"/"1" -> 0, "2".."64" -> N). Integers follow knobs-rs int():
+// optional sign, then decimal digits (leading zeros stay decimal: "010" = 10) or 0x/0X hex. Anything else -> 0 (off).
 inline int parse_uring_pad(const std::string& raw)
 {
     if (raw == "auto") return kUringPadAuto;
-    char* end = nullptr;
-    errno = 0;
-    const long v = std::strtol(raw.c_str(), &end, 0);
-    if (errno || !end || end == raw.c_str() || *end != '\0' || v < 0 || v > 64) return 0;
+    size_t i = 0;
+    bool neg = false;
+    if (i < raw.size() && (raw[i] == '+' || raw[i] == '-')) neg = raw[i++] == '-';
+    int base = 10;
+    if (raw.size() - i > 2 && raw[i] == '0' && (raw[i + 1] == 'x' || raw[i + 1] == 'X')) { base = 16; i += 2; }
+    if (i >= raw.size()) return 0;
+    long v = 0;
+    for (; i < raw.size(); ++i)
+    {
+        const char c = raw[i];
+        int d;
+        if (c >= '0' && c <= '9') d = c - '0';
+        else if (base == 16 && c >= 'a' && c <= 'f') d = c - 'a' + 10;
+        else if (base == 16 && c >= 'A' && c <= 'F') d = c - 'A' + 10;
+        else return 0;
+        v = v * base + d;
+        if (v > 64) return 0;
+    }
+    if (neg && v) return 0;
     return v <= 1 ? 0 : (int)v;
 }
 
@@ -51,6 +67,8 @@ public:
 
     void set_pad_mod(unsigned m) { pad_mod_ = m; }
     unsigned pad_mod() const { return pad_mod_; }
+    // Nonzero (the errno) once a fatal enter retired the ring; every later run() fails with it.
+    int broken() const { return broken_; }
 
     // Returns errno; partially initialized readers are safe to destroy.
     int start(unsigned qd, size_t block, size_t align, unsigned pad_mod = 0)
@@ -89,9 +107,10 @@ public:
         return 0;
     }
 
-    // Boot-time <3 ms O_DIRECT probe on the actual file descriptor: warms an 8-block aligned window,
-    // compares 8x n=1 vs 8x n=8 reads, and enables pad_mod=8 only when median(n=1) exceeds median(n=8)
-    // by >50 us and >1.15x.
+    // Boot-time O_DIRECT probe on the actual file descriptor (measured ~1-5 ms on NVMe; the time is reported, not
+    // bounded): warms an 8-block aligned window, compares 8x n=1 vs 8x n=8 reads, and enables pad_mod=8 only when
+    // median(n=1) exceeds median(n=8) by >50 us and >1.15x. A failed read leaves pad_mod=0 and ran=false; a fatal
+    // enter also retires the ring (broken() != 0), and callers must then drop this reader.
     unsigned probe_pad_mod(int fd, uint64_t base_off, uint64_t span_bytes, PadProbeResult* out = nullptr)
     {
         PadProbeResult res{};

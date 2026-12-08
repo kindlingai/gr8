@@ -316,6 +316,13 @@ public:
                         if (r.fd >= 0 && bytes > best_bytes) { best = &r; best_bytes = bytes; }
                     }
                 if (best) uring_->probe_pad_mod(best->fd, best->off, best_bytes, &pad_probe_);
+                if (const int b = uring_->broken())
+                {
+                    // The probe's fatal enter retired the ring: fall back to the pread pool, never keep a dead reader.
+                    uring_.reset();
+                    pad_probe_ = {};
+                    fprintf(stderr, "# ds41 engram io_uring failed during pad probe errno=%d, using pread pool\n", b);
+                }
             }
         }
         if (!uring_)

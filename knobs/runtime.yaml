@@ -291,7 +291,9 @@ knobs:
     doc: >-
       Pad O_DIRECT io_uring read batches up to a multiple of N with dummy 4 KiB reads ignored on completion, avoiding
       the ~200 us NVMe interrupt-coalescing cliff on non-multiple-of-8 batches (e.g. Samsung OEM NVMe drives with
-      io_poll=0). auto (the default) runs a <3 ms boot-time O_DIRECT probe comparing 8x n=1 vs 8x n=8 latency on the
-      actual file descriptor and enables pad=8 only when n=8 beats n=1 by >50 us and >1.15x (0 on non-coalescing drives).
-      0 or 1 disables padding; 2..64 forces that modulus. Applies to all UringReader callers (DeepSeek Engram and
-      Qwen 3.8 PLE) with identical output bytes.
+      io_poll=0). auto (the default) runs a boot-time O_DIRECT probe (measured and logged, typically 1-5 ms; not a
+      bound) comparing 8x n=1 vs 8x n=8 latency on the actual file descriptor and enables pad=8 only when n=8 beats n=1
+      by >50 us and >1.15x (0 on non-coalescing drives); a probe whose ring fails falls back to the pread pool.
+      0 or 1 disables padding; 2..64 forces that modulus (inactive when the io_uring queue depth is below it).
+      Applies to the DeepSeek Engram row store and the Qwen 3.8 PLE store with identical output bytes; the Hy4 Engram
+      reader also uses UringReader but is not padded by this knob.

@@ -522,7 +522,13 @@ private:
                         file_bytes_ > rows_base_off_) {
                         u->probe_pad_mod(fd_, rows_base_off_, file_bytes_ - rows_base_off_, &pad_probe_);
                     }
-                    uring_ = std::move(u);
+                    if (const int b = u->broken()) {
+                        // The probe's fatal enter retired the ring: use the pread pool below, never keep a dead reader.
+                        pad_probe_ = {};
+                        std::fprintf(stderr, "# qw38 PLE io_uring failed during pad probe errno=%d, using pread pool\n", b);
+                    } else {
+                        uring_ = std::move(u);
+                    }
                 }
             }
             if (!uring_) start_pool(64);
