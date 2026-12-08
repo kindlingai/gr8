@@ -1854,7 +1854,7 @@ inline void full_attn_forward(cublasHandle_t blas, const FullAttnWeights& w, Ful
 
     // 1. Projections (Q+gate, K, V, and QSA index_qk)
     // Keep QSA indexer Q/K on exact FP16-scale FP8 GEMV (M <= 20) or BF16 cuBLAS (M > 20) for exact top-k block routing.
-    if (M >= 16 && w.fp8_q.mx_sc && w.fp8_k.mx_sc && w.fp8_v.mx_sc && sc.x8) {
+    if (M >= qw38_mx_min_m() && w.fp8_q.mx_sc && w.fp8_k.mx_sc && w.fp8_v.mx_sc && sc.x8) {
         qw38_bf16_to_mx8(x, sc.x8, M, geom::HID, st);
         qw38_gemm_mx8_nt<false>(sc.x8, w.fp8_q, sc.q_gate, M, st);
         qw38_gemm_mx8_nt<false>(sc.x8, w.fp8_k, sc.k, M, st);
@@ -1968,7 +1968,7 @@ inline void full_attn_forward(cublasHandle_t blas, const FullAttnWeights& w, Ful
         }
     }
 
-    if (M >= 16 && w.fp8_o.mx_sc && sc.x8) {
+    if (M >= qw38_mx_min_m() && w.fp8_o.mx_sc && sc.x8) {
         qw38_bf16_to_mx8(sc.attn_out, sc.x8, M, nh_q * geom::HEAD_DIM, st);
         qw38_gemm_mx8_nt<false>(sc.x8, w.fp8_o, out_part, M, st);
     } else if ((M <= 20 && w.fp8_o.q) || M <= 8) {
