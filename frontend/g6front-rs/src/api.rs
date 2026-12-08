@@ -992,10 +992,13 @@ async fn chat(st: &'static State, req: Request<Incoming>) -> Response<HttpBody> 
         .then(|| guard::Guard::new(st.guard, guard_on, body.get("messages")))
         .flatten();
     let guard_names = guard.as_ref().map(guard::Guard::names).unwrap_or_default();
+    // JSON mode: think tags inside the answer are the JSON's own text (a string value that quotes them)
+    let json_mode = cr.rf.kind != "text";
     let new_parser = || {
         let p = AnyParser::new(st.dialect, cr.tools.as_ref(), &choice_value, include_reasoning)
             .emit_undeclared(st.emit_undeclared)
-            .guard_names(guard_names.clone());
+            .guard_names(guard_names.clone())
+            .literal_think(json_mode);
         if matches!(st.dialect, Dialect::Hf | Dialect::Qwen) {
             if prompt_think_open {
                 p.in_think()

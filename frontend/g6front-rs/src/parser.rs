@@ -139,6 +139,8 @@ pub struct GlmParser {
     undeclared: bool,   // a call may name a tool the request did not declare (`emit_undeclared`)
     guard: Vec<String>, // names whose calls are held until the reply ends (the repeated-tool-call guard)
     fed: usize,         // bytes fed so far, a position in the reply's text
+    // `response_format` JSON mode: think tags in the answer are the JSON's own text
+    literal_think: bool,
 }
 
 impl GlmParser {
@@ -173,6 +175,7 @@ impl GlmParser {
             ticks: 0,
             undeclared: false,
             guard: Vec::new(),
+            literal_think: false,
             fed: 0,
         }
     }
@@ -246,10 +249,20 @@ impl GlmParser {
         self
     }
 
+    /// `response_format` JSON mode: once the answer starts, `<think>` and `</think>` are text inside the JSON (a string
+    /// value that quotes them), not tags -- the grammar has already closed the think block, so a new one cannot open.
+    pub fn literal_think(mut self, on: bool) -> GlmParser {
+        self.literal_think = on;
+        self
+    }
+
     fn terms(&self) -> &'static [&'static str] {
-        match self.parse_tools {
-            true => &[THINK_START, THINK_END, TOOL_START],
-            false => &[THINK_START, THINK_END],
+        let literal = self.literal_think && self.state == State::Content && self.reasoning_ended;
+        match (self.parse_tools, literal) {
+            (true, false) => &[THINK_START, THINK_END, TOOL_START],
+            (true, true) => &[TOOL_START],
+            (false, false) => &[THINK_START, THINK_END],
+            (false, true) => &[],
         }
     }
 
@@ -1618,5 +1631,43 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// JSON mode (`literal_think`): after `</think>`, think tags are the JSON's own text, whole or streamed a character
+    /// at a time; the reasoning still ends at the first `</think>`. Without the flag the old routing stays.
+    #[test]
+    fn json_mode_keeps_think_tags_inside_the_answer() {
+        fn stream(mut p: GlmParser, text: &str) -> (String, String) {
+            let (mut r, mut c) = (String::new(), String::new());
+            let chars: Vec<char> = text.chars().collect();
+            for (i, ch) in chars.iter().enumerate() {
+                if let Some(d) = p.delta(&ch.to_string(), i + 1 == chars.len()) {
+                    r.push_str(d.reasoning.as_deref().unwrap_or(""));
+                    c.push_str(d.content.as_deref().unwrap_or(""));
+                }
+            }
+            (r, c)
+        }
+        let auto = json!("auto");
+        for (answer, tools) in [
+            (r#"{"a":"<think>x</think>y"}"#, None),
+            (r#"{"a":"x</think>y"}"#, None),
+            (r#"{"a":"<think>x"}"#, None),
+            (r#"{"a":"<think>x</think>y"}"#, Some(tools())),
+        ] {
+            let text = format!("plan</think>{answer}");
+            let mk = || GlmParser::new(tools.as_ref(), &auto, true).literal_think(true);
+            let r = mk().parse_full(&text);
+            assert_eq!(r.reasoning.as_deref(), Some("plan"), "{answer}");
+            assert_eq!(r.content.as_deref(), Some(answer), "{answer}");
+            assert_eq!(stream(mk(), &text), ("plan".to_string(), answer.to_string()), "{answer}");
+            let cf = || GlmParser::new(None, &auto, true).literal_think(true).content_first();
+            assert_eq!(cf().parse_full(answer).content.as_deref(), Some(answer), "content_first {answer}");
+            assert_eq!(stream(cf(), answer).1, answer, "content_first {answer}");
+        }
+        // the flag off: the old behaviour (a later `<think>` reopens the reasoning)
+        let r = GlmParser::new(None, &auto, true).parse_full(r#"plan</think>{"a":"<think>x</think>y"}"#);
+        assert_eq!(r.content.as_deref(), Some(r#"{"a":"y"}"#));
+        assert_eq!(r.reasoning.as_deref(), Some("planx"));
     }
 }

@@ -142,6 +142,14 @@ impl AnyParser {
         }
     }
 
+    /// `response_format` JSON mode: think tags inside the answer stay as text (`Glm`; the others already keep them).
+    pub fn literal_think(self, on: bool) -> AnyParser {
+        match self {
+            AnyParser::Glm(p) => AnyParser::Glm(p.literal_think(on)),
+            p => p,
+        }
+    }
+
     /// The reply starts as the answer: the prompt closed the think block (or thinking was turned off).
     pub fn content_first(self) -> AnyParser {
         match self {
