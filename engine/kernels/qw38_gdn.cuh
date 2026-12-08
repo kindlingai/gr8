@@ -1542,7 +1542,7 @@ inline void gdn_forward(cublasHandle_t blas, const GdnWeights& w, GdnLayerState&
     const int qkv_dim = geom::gdn_qkv_local(nr, rank);
 
     // 1. Input projections (MXFP8 TC for M >= 16, coalesced FP8/BF16 GEMV for small M, BF16 cuBLAS fallback)
-    const bool use_mx_tc = (M >= 16 && w.fp8_qkv.mx_sc && w.fp8_z.mx_sc && sc.x8);
+    const bool use_mx_tc = (M >= qw38_mx_min_m() && w.fp8_qkv.mx_sc && w.fp8_z.mx_sc && sc.x8);
     if (use_mx_tc) {
         qw38_bf16_to_mx8(x, sc.x8, M, geom::HID, st);
         qw38_gemm_mx8_nt<false>(sc.x8, w.fp8_qkv, sc.qkv_raw, M, st);
@@ -1637,7 +1637,7 @@ inline void gdn_forward(cublasHandle_t blas, const GdnWeights& w, GdnLayerState&
     }
 
     // 3. Output projection
-    if (M >= 16 && w.fp8_out.mx_sc && sc.x8) {
+    if (M >= qw38_mx_min_m() && w.fp8_out.mx_sc && sc.x8) {
         qw38_bf16_to_mx8(sc.core, sc.x8, M, nh_v * geom::GDN_DV, st);
         qw38_gemm_mx8_nt<false>(sc.x8, w.fp8_out, out_part, M, st);
     } else if ((M <= 20 && w.fp8_out.q) || M <= 8) {

@@ -2050,7 +2050,7 @@ inline void moe_forward(cublasHandle_t blas, const MoeWeights& w, MoeScratch& sc
     }
 
     // 1. Router logits (exact BF16) + shared expert (MXFP8 TC for M >= 16, coalesced FP8/BF16 GEMV for small M)
-    const bool use_sh_mx = (M >= 16 && w.fp8_sh_gate.mx_sc && w.fp8_sh_up.mx_sc && w.fp8_sh_down.mx_sc && sc.x8);
+    const bool use_sh_mx = (M >= qw38_mx_min_m() && w.fp8_sh_gate.mx_sc && w.fp8_sh_up.mx_sc && w.fp8_sh_down.mx_sc && sc.x8);
     if (use_sh_mx) {
         if (M <= 20) {
             const int rgrid = (geom::NEXP + 1 + 3) / 4;

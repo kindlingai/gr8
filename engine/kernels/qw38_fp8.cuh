@@ -10,8 +10,19 @@
 #include <cuda_runtime.h>
 #include <cstdint>
 #include <vector>
+#include "../knobs-rs/gr8_knobs.h"
 
 namespace qw38 {
+
+// Smallest M that runs the MXFP8 TC GEMMs (E4M3 activations). Smaller batches keep exact BF16 activations on the
+// FP8-weight GEMV (W8A16). Clamped to 16..21: the GEMV fallback covers M <= 20 only (GR8_QW38_MX_MIN_M).
+inline int qw38_mx_min_m() {
+    static const int v = [] {
+        const int64_t k = knob::qw38_mx_min_m();
+        return static_cast<int>(k < 16 ? 16 : (k > 21 ? 21 : k));
+    }();
+    return v;
+}
 
 struct Fp8Mat {
     const uint8_t* q = nullptr;     // [N, K] FP8 E4M3

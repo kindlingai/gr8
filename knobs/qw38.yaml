@@ -114,6 +114,17 @@ knobs:
       block-32 scales (keeping exact FP16 scales on HC, lm_head, QSA indexer, and MTP) and run Blackwell native MXFP8
       Tensor Core GEMMs (m16n8k32) for M >= 16 (c4/c8 verify and prefill). 0 = FP16-scaled FP8 decode GEMV and BF16
       cuBLAS prefill. Every rank must agree.
+  GR8_QW38_MX_MIN_M:
+    scope: agree
+    kind: int
+    default: "16"
+    values: "16..21"
+    legacy: []
+    doc: >-
+      Smallest batch row count M that runs the MXFP8 Tensor Core GEMMs (E4M3 activations) in trunk GDN, Full Attn, and
+      the shared MoE expert when GR8_QW38_PF_MXFP8=1. Batches below it use the FP8-weight GEMV with exact BF16
+      activations (W8A16). 16 (the default) = current behavior. 21 = keep BF16 activations for M <= 20 (c4 MTP
+      verify). Values outside 16..21 are clamped. Every rank must agree.
   GR8_QW38_VISION:
     scope: agree
     kind: flag
