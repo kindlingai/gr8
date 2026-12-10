@@ -608,7 +608,8 @@ struct g6sch_export { g6sch_key key; uint64_t export_id; uint32_t first_row, row
 struct g6sch_switch { uint64_t group_id; uint32_t target_nr, flags; };
 struct g6ctl_commit { g6sch_commit c; bool hold; bool has_resize; g6sch_resize resize; bool has_export; g6sch_export export_op; bool has_import; bool has_switch; g6sch_switch switch_op; };
 // any frame: tag picks the fields (notice: NOTICE and COMMIT; ack: ACK; commit: COMMIT; epoch, request and bytes:
-// REQUEST; epoch: QUIT; epoch, rank and seq: SYNC; epoch and seq: GO). A decoded REQUEST's bytes point into the input
+// REQUEST; epoch: QUIT; epoch, rank and seq: SYNC; epoch and seq: GO; epoch, rank and request: HAVE). A decoded
+// REQUEST's bytes point into the decoded buffer.
 struct g6ctl_frame {
     uint32_t tag; g6ctl_notice notice; g6ctl_ack ack; g6ctl_commit commit;
     uint64_t epoch, request, seq; uint32_t rank; const uint8_t* bytes; size_t n;

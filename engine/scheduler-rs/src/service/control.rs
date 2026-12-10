@@ -914,6 +914,12 @@ impl Control {
     // held: the boundary every rank is stopped at after a commit with hold; the notice names it, not a future one.
     // Only event itself passes it, at once after the held commit, so nothing else is announced between.
     fn event(&self, inn: &mut Inner, cmd: &Cmd, held: Option<u64>) -> R<()> {
+        // the request's bytes before the anchor: every worker holds them once ship returns, so the notice below is not
+        // queued behind a payload that can take longer to cross a slow link than the lookahead lasts
+        if cmd.c.admit || cmd.c.kind == files::CMD_IMPORT {
+            let payload = inn.payloads.get(&cmd.c.request).ok_or_else(|| refused("map::at"))?;
+            self.endpoint().ship(cmd.c.request, payload)?;
+        }
         // boundary first: the horizon below is for this boundary or a later one
         let boundary = match held {
             Some(b) => b,
@@ -966,19 +972,8 @@ impl Control {
             payload_hash: cmd.c.hash,
             kind: wkind,
         };
-        // the channel sends these bytes before make_commit, and the commit erases the request's entry: this reference
-        // keeps them alive for the whole event
-        let payload = if cmd.c.admit || cmd.c.kind == files::CMD_IMPORT {
-            Some(inn.payloads.get(&cmd.c.request).cloned().ok_or_else(|| refused("map::at"))?)
-        } else {
-            None
-        };
         let mut hold = false;
-        self.endpoint().event(
-            &n,
-            |hash| self.commit(inn, &n, cmd, hash, &mut hold),
-            payload.as_deref().map(Vec::as_slice),
-        )?;
+        self.endpoint().event(&n, |hash| self.commit(inn, &n, cmd, hash, &mut hold))?;
         require(inn.event != u64::MAX, "event sequence exhausted")?;
         inn.event += 1;
         self.publish_status()?;
