@@ -66,7 +66,7 @@ run_job scheduler_rs_vectors_ds41 '
   "$D/scheduler_rs_vectors_test" 2> >(grep -v "^# s2 GR8_CP_STEP_ROWS=" >&2)
 '
 
-# module_calls_test and admit_hold_drain_test under ASan+UBSan
+# module_calls_test, admit_hold_drain_test and admit_late_payload_test under ASan+UBSan
 run_job module_calls_asan '
   g++ -std=c++17 -O1 -g -Wall -Wextra -pthread -ffp-contract=off -fsanitize=address,undefined -I "$REPO/engine/runtime" \
     "$REPO/engine/runtime/s2/tests/module_calls_test.cpp" -o "$D/module_calls_test_asan" "${KVLIB[@]}"
@@ -76,6 +76,11 @@ run_job admit_hold_drain_asan '
   g++ -std=c++17 -O1 -g -Wall -Wextra -pthread -fsanitize=address,undefined -I "$REPO/engine/runtime" \
     "$REPO/engine/runtime/s2/tests/admit_hold_drain_test.cpp" "${KVLIB[@]}" -o "$D/admit_hold_drain_test_asan"
   (cd "$D" && "$D/admit_hold_drain_test_asan" 2>/dev/null)
+'
+run_job admit_late_payload_asan '
+  g++ -std=c++17 -O1 -g -Wall -Wextra -pthread -fsanitize=address,undefined -I "$REPO/engine/runtime" \
+    "$REPO/engine/runtime/s2/tests/admit_late_payload_test.cpp" "${KVLIB[@]}" -o "$D/admit_late_payload_test_asan"
+  (cd "$D" && "$D/admit_late_payload_test_asan" 2>/dev/null)
 '
 
 # Inkling-2-Small & Inkling-2-Mini CPU reference & mini checkpoint
@@ -496,6 +501,10 @@ done
 run_job admit_hold_drain_test '
   g++ -std=c++17 -O2 -Wall -pthread -I "$REPO/engine/runtime" "$REPO/engine/runtime/s2/tests/admit_hold_drain_test.cpp" "${KVLIB[@]}" -o "$D/admit_hold_drain_test"
   (cd "$D" && "$D/admit_hold_drain_test" 2>/dev/null)
+'
+run_job admit_late_payload_test '
+  g++ -std=c++17 -O2 -Wall -pthread -I "$REPO/engine/runtime" "$REPO/engine/runtime/s2/tests/admit_late_payload_test.cpp" "${KVLIB[@]}" -o "$D/admit_late_payload_test"
+  (cd "$D" && "$D/admit_late_payload_test" 2>/dev/null)
 '
 # live session KV export & cross-width import (#159): compact owned-page plans, multi-rank CP/replicated transforms,
 # mid-decode Service EXPORT, cross-width IMPORT with zero prefill and exact continuation, and intake refusals

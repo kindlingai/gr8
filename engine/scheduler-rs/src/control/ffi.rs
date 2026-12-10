@@ -16,7 +16,8 @@ use std::ffi::{c_char, c_void, CString};
 
 /// g6ctl_frame: any frame's fields. tag picks which are read (encode) or written (decode): notice for NOTICE and
 /// COMMIT, ack for ACK, commit for COMMIT, epoch and request and bytes for REQUEST, epoch for QUIT, epoch and rank and
-/// seq for SYNC, epoch and seq for GO. A decoded REQUEST's bytes point into the decoded buffer.
+/// seq for SYNC, epoch and seq for GO, epoch and rank and request for HAVE. A decoded REQUEST's bytes point into the
+/// decoded buffer.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Frame {
@@ -121,6 +122,7 @@ pub unsafe extern "C" fn g6ctl_encode(f: *const Frame, grow: GrowFn, ctx: *mut c
         wire::QUIT => Ok(wire::encode_quit(f.epoch)),
         wire::SYNC => Ok(wire::encode_sync(f.epoch, f.rank, f.seq)),
         wire::GO => Ok(wire::encode_go(f.epoch, f.seq)),
+        wire::HAVE => Ok(wire::encode_have(f.epoch, f.rank, f.request)),
         _ => Err(refused("unknown control tag")),
     };
     code(b.map(|b| give(&b, grow, ctx)))
@@ -144,6 +146,7 @@ pub unsafe extern "C" fn g6ctl_decode(b: *const u8, n: usize, tag: u32, out: *mu
             wire::QUIT => f.epoch = wire::decode_quit(b)?,
             wire::SYNC => (f.epoch, f.rank, f.seq) = wire::decode_sync(b)?,
             wire::GO => (f.epoch, f.seq) = wire::decode_go(b)?,
+            wire::HAVE => (f.epoch, f.rank, f.request) = wire::decode_have(b)?,
             _ => return Err(refused("unknown control tag")),
         }
         Ok(())
@@ -487,7 +490,7 @@ pub unsafe extern "C" fn g6ctl_applied(e: *const Endpoint) -> i32 {
 pub unsafe extern "C" fn g6ctl_sync(e: *const Endpoint, seq: u64) -> i32 {
     code((*e).sync(seq))
 }
-/// payload: an ADMIT's request bytes (has_payload), else none.
+/// payload: an ADMIT's request bytes (has_payload), else none; every worker holds them before the notice is announced.
 #[no_mangle]
 pub unsafe extern "C" fn g6ctl_event(
     e: *const Endpoint,
@@ -498,13 +501,13 @@ pub unsafe extern "C" fn g6ctl_event(
     payload: *const u8,
     payload_n: usize,
 ) -> i32 {
-    let payload = has_payload.then(|| bytes(payload, payload_n));
     let make = |hash: u64| {
         let mut c = Commit::zero();
         hook(make_commit(ctx, hash, &mut c))?;
         Ok(c)
     };
-    code((*e).event(&*n, make, payload))
+    let shipped = if has_payload { (*e).ship((*n).request, bytes(payload, payload_n)) } else { Ok(()) };
+    code(shipped.and_then(|_| (*e).event(&*n, make)))
 }
 #[no_mangle]
 pub unsafe extern "C" fn g6ctl_agreed_room(e: *const Endpoint) -> u32 {

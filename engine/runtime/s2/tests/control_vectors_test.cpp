@@ -383,10 +383,11 @@ std::vector<std::vector<uint8_t>> read_frames(const char* path) {
 int main(int argc, char** argv) {
     struct Section { const char* name; uint64_t seed; uint64_t (*run)(uint64_t, std::vector<std::string>*); uint64_t want; };
     const Section sections[] = {
-        // Control v17 adds EventKind::Switch and Commit::switch_op (#156);
-        // re-recorded frame and piece transcripts (match, gate, agreement, difference unchanged).
-        {"frames", 1, frames_section, 0x4fce1940e16f6b52ull},
-        {"pieces", 2, pieces_section, 0xcade345102bd41adull},
+        // Control v18 adds the HAVE tag (a worker's receipt of a request's bytes), which no section encodes;
+        // re-recorded frame and piece transcripts for the new magic and tag range (match, gate, agreement,
+        // difference unchanged).
+        {"frames", 1, frames_section, 0xac9beb8eca05a2bcull},
+        {"pieces", 2, pieces_section, 0x6fe46f0717fef01aull},
         {"match", 3, match_section, 0x8afa450eb7c9ae0dull},
         {"gate", 4, gate_section, 0x626d389dba969f61ull},
         {"agreement", 5, agreement_section, 0x2475fad827f09bfbull},
