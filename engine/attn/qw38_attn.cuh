@@ -1008,7 +1008,8 @@ __global__ void __launch_bounds__(1024) k_qsa_select_top512(const float* __restr
 
 // GQA-12 Tiled FlashAttention + Split-KV (works for ALL TP=1..4, both dense & QSA sparse!).
 // 1 CTA = (m, lkv, split) with 384 threads (12 warps = up to 12 Q heads sharing 1 KV head!).
-// Loads 16 KV tokens per tile into 16 KB smem with uint4 coalesced loads -> 12x less KV bandwidth & 1 barrier/16 tokens!
+// 2-stage cp.async double-buffering (32 KB smem) overlaps next 16-token KV fetch with current tile compute,
+// and tile-level lazy softmax rescaling reduces exp/acc rescaling by 16x.
 // When NS == 1: writes final gated BF16 output directly to `out`.
 // When NS > 1:  writes partial (m_max, l_sum, acc[256]) to split_{m,l,o} for k_qw38_gqa_split_reduce.
 __global__ void __launch_bounds__(384) k_qw38_gqa_flash_tiled(
@@ -1051,6 +1052,7 @@ __global__ void __launch_bounds__(384) k_qw38_gqa_flash_tiled(
     const int k_start = sp * per;
     const int k_end = min(total_tok, k_start + per);
 
+    constexpr float scale = 0.0625f; // 1 / sqrt(256) = 2^-4 (exact in FP32)
     float qr[8];
     if (active_q) {
         const size_t qh = static_cast<size_t>(m) * nh_q + lq;
@@ -1059,8 +1061,8 @@ __global__ void __launch_bounds__(384) k_qw38_gqa_flash_tiled(
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const float2 f = __bfloat1622float2(qp[i]);
-            qr[2 * i] = f.x;
-            qr[2 * i + 1] = f.y;
+            qr[2 * i] = f.x * scale;
+            qr[2 * i + 1] = f.y * scale;
         }
     }
 
@@ -1068,16 +1070,15 @@ __global__ void __launch_bounds__(384) k_qw38_gqa_flash_tiled(
     const size_t plane_stride = static_cast<size_t>(geom::KV_PAGE) * nh_kv * 256;
     const __nv_bfloat16* slot_base = kv_pages + static_cast<size_t>(slot) * max_pages * page_stride;
 
-    __shared__ uint4 sK[16][32]; // 8 KB
-    __shared__ uint4 sV[16][32]; // 8 KB
-    constexpr float scale = 0.0625f; // 1 / sqrt(256)
+    __shared__ uint4 sK[2][16][32]; // 16 KB (2 stages x 8 KB)
+    __shared__ uint4 sV[2][16][32]; // 16 KB (2 stages x 8 KB)
+    __shared__ float s_scores[12][16]; // 768 B (per-warp tile scores; 0 stack frame / 0 local mem)
 
     float m_max = -1e30f;
     float l_sum = 0.0f;
     float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
-    for (int t0 = k_start; t0 < k_end; t0 += 16) {
-        const int n_tok = min(16, k_end - t0);
+    auto issue_tile = [&](int stage, int t0, int n_tok) {
         const int n_u4 = n_tok * 32;
         for (int i = tid; i < n_u4; i += 384) {
             const int j = i >> 5;
@@ -1092,39 +1093,71 @@ __global__ void __launch_bounds__(384) k_qw38_gqa_flash_tiled(
             const int off = kv_pos % geom::KV_PAGE;
             const __nv_bfloat16* pbase = slot_base + static_cast<size_t>(page) * page_stride;
             const size_t h_off = (static_cast<size_t>(off) * nh_kv + lkv) * 256;
-            sK[j][l] = reinterpret_cast<const uint4*>(pbase + h_off)[l];
-            sV[j][l] = reinterpret_cast<const uint4*>(pbase + plane_stride + h_off)[l];
+            qw38_cp16(&sK[stage][j][l], reinterpret_cast<const uint4*>(pbase + h_off) + l);
+            qw38_cp16(&sV[stage][j][l], reinterpret_cast<const uint4*>(pbase + plane_stride + h_off) + l);
         }
-        __syncthreads();
+        qw38_cp_commit();
+    };
 
-        if (active_q) {
-            for (int j = 0; j < n_tok; ++j) {
-                const uint4 kv = sK[j][lane];
-                const __nv_bfloat162* kp = reinterpret_cast<const __nv_bfloat162*>(&kv);
-                float dot = 0.0f;
-                #pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    const float2 fk = __bfloat1622float2(kp[i]);
-                    dot = fmaf(qr[2 * i], fk.x, fmaf(qr[2 * i + 1], fk.y, dot));
+    if (k_start < k_end) {
+        int stage = 0;
+        int cur_n = min(16, k_end - k_start);
+        issue_tile(0, k_start, cur_n);
+
+        for (int t0 = k_start; t0 < k_end; t0 += 16) {
+            const int next_t0 = t0 + 16;
+            const bool has_next = (next_t0 < k_end);
+            const int next_n = has_next ? min(16, k_end - next_t0) : 0;
+            if (has_next) {
+                issue_tile(stage ^ 1, next_t0, next_n);
+                qw38_cp_wait<1>();
+            } else {
+                qw38_cp_wait<0>();
+            }
+            __syncthreads();
+
+            if (active_q) {
+                float tile_max = -1e30f;
+                for (int j = 0; j < cur_n; ++j) {
+                    const uint4 kv = sK[stage][j][lane];
+                    const __nv_bfloat162* kp = reinterpret_cast<const __nv_bfloat162*>(&kv);
+                    float dot = 0.0f;
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const float2 fk = __bfloat1622float2(kp[i]);
+                        dot = fmaf(qr[2 * i], fk.x, fmaf(qr[2 * i + 1], fk.y, dot));
+                    }
+                    const float sc = warp_sum(dot);
+                    if (lane == 0) s_scores[warp][j] = sc;
+                    tile_max = fmaxf(tile_max, sc);
                 }
-                const float score = warp_sum(dot) * scale;
-                const float new_max = fmaxf(m_max, score);
+                __syncwarp();
+                const float new_max = fmaxf(m_max, tile_max);
                 const float alpha = __expf(m_max - new_max);
-                const float p = __expf(score - new_max);
-
-                const uint4 vv = sV[j][lane];
-                const __nv_bfloat162* vp = reinterpret_cast<const __nv_bfloat162*>(&vv);
                 #pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    const float2 fv = __bfloat1622float2(vp[i]);
-                    acc[2 * i] = fmaf(p, fv.x, acc[2 * i] * alpha);
-                    acc[2 * i + 1] = fmaf(p, fv.y, acc[2 * i + 1] * alpha);
-                }
-                l_sum = l_sum * alpha + p;
+                for (int i = 0; i < 8; ++i) acc[i] *= alpha;
+                l_sum *= alpha;
                 m_max = new_max;
+
+                for (int j = 0; j < cur_n; ++j) {
+                    const float p = __expf(s_scores[warp][j] - m_max);
+                    l_sum += p;
+                    const uint4 vv = sV[stage][j][lane];
+                    const __nv_bfloat162* vp = reinterpret_cast<const __nv_bfloat162*>(&vv);
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const float2 fv = __bfloat1622float2(vp[i]);
+                        acc[2 * i] = fmaf(p, fv.x, acc[2 * i]);
+                        acc[2 * i + 1] = fmaf(p, fv.y, acc[2 * i + 1]);
+                    }
+                }
+            }
+            if (has_next) {
+                __syncthreads();
+                stage ^= 1;
+                cur_n = next_n;
             }
         }
-        __syncthreads();
     }
 
     if (!active_q) return;
@@ -1208,7 +1241,9 @@ __global__ void k_qw38_gqa_split_reduce(const float* __restrict__ split_m,
 
 inline int gqa_split_count(int M, int nh_kv, int max_pos, bool has_split) {
     if (M <= 8 && has_split) {
-        if (nh_kv <= 2) return 12; // TP=1: single split count across all positions -> eliminates mid-request graph captures!
+        // TP=1 (nh_kv=2) / TP=2 (nh_kv=1): constant NS per M across all positions
+        // eliminates mid-request graph recaptures; NS=24 for M<=2 fills 48/48 SMs on GB10 at C=1.
+        if (nh_kv <= 2) return (M <= 2) ? 24 : 12;
         if (max_pos >= 128) {
             int ns = (max_pos >= 512) ? (24 / std::min(M * nh_kv, 6)) : 8;
             if (ns > 24) ns = 24;
