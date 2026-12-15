@@ -4,7 +4,7 @@
 #include "event_gate.h"
 #include <string>
 namespace g6s2 {
-enum class Tag : uint64_t { Notice=1, Ack=2, Commit=3, Request=4, Quit=5, Sync=6, Go=7 };
+enum class Tag : uint64_t { Notice=1, Ack=2, Commit=3, Request=4, Quit=5, Sync=6, Go=7, Have=8 };
 struct Encoder {
     std::vector<uint8_t> b;
     explicit Encoder(Tag t) { g6ctl_put_header(uint32_t(t), ctl::grow_vector, &b); }   // numeric base G6S2E0 + CONTROL_VERSION

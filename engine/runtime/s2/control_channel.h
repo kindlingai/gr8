@@ -87,7 +87,7 @@ public:
     // Control thread: announce caller-chosen FUTURE boundary, collect event ACKs,
     // then make one canonical allocator/scheduler commit while compute is paused.
     // Ordinary EOS, decode and prefill steps never call this function.
-    // payload: an ADMIT's request bytes, sent to every worker just before the notice
+    // payload: an ADMIT's request bytes, which every worker holds before the notice is sent
     void event(const Notice& n,const std::function<Commit(uint64_t)>& make_commit,const std::string* payload=nullptr) {
         struct Ctx { const std::function<Commit(uint64_t)>& f; std::exception_ptr err; } ctx{make_commit, nullptr};
         auto fn = [](void* p, uint64_t hash, g6ctl_commit* out) -> int32_t {
