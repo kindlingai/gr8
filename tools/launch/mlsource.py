@@ -25,6 +25,7 @@ well as its bytes, so they cannot go into the request's xxh64 fields.
 model-loader holds whole 64 MiB segments. A rank's expert halves are spread over every segment of a width file (the half
 rule interleaves the ranks), so the store holds every expert file the rank's widths use, in full.
 """
+import base64
 import bisect
 import http.client
 import json
@@ -323,7 +324,7 @@ class Release:
                 said = line
             st = self.client.wait(self.request_name, WAIT)
         if st['state'] == 'invalid':
-            raise modelset.ModelError(f'{self.where()}: request {self.request_name} is invalid: {st.get("error")}')
+            raise _invalid_request_error(self.where(), self.request_name, st)
         if time.monotonic() - t0 > 1:
             self.log(f'{self.where()}: {what}: held, {st.get("bytes_total", 0) / 1e9:.1f} GB')
         return st
@@ -483,20 +484,78 @@ class Release:
                                       f'{", ".join(bad[:3])}')
 
 
+def _invalid_request_error(where, request_name, st):
+    """Turn an `invalid` model-loader request status into a clear ModelError without obscuring st['error']."""
+    err = str(st.get('error') or '').strip()
+    if 'peer-to-peer downloads are disabled' in err.lower():
+        hint = '' if '--no-p2p' in err else ' (enable peer-to-peer downloads in model-loader by removing --no-p2p)'
+        return modelset.ModelError(f'{where}: {err}{hint}')
+    return modelset.ModelError(f'{where}: request {request_name} is invalid: {err or "unknown error"}')
+
+
+def _magnet_hashes(uri):
+    """Return {'v2': <64-lower-hex>, 'v1': <40-lower-hex>} extracted from a peer-to-peer magnet URI."""
+    s = str(uri or '').strip()
+    if not s.lower().startswith('magnet:?'):
+        return {}
+    out = {}
+    for pair in s[8:].split('&'):
+        if '=' not in pair:
+            continue
+        k, v = pair.split('=', 1)
+        if k != 'xt' and not k.startswith('xt.'):
+            continue
+        val = urllib.parse.unquote(v)
+        low = val.lower()
+        if low.startswith('urn:btmh:1220'):
+            h = low[len('urn:btmh:1220'):]
+            if re.fullmatch(r'[0-9a-f]{64}', h):
+                out['v2'] = h
+        elif low.startswith('urn:btih:'):
+            h = val[len('urn:btih:'):]
+            if re.fullmatch(r'[0-9a-fA-F]{40}', h):
+                out['v1'] = h.lower()
+            elif re.fullmatch(r'[A-Za-z2-7]{32}', h):
+                out['v1'] = base64.b32decode(h.upper()).hex()
+    return out
+
+
+def _magnet_matches(want_uri, entry_uri):
+    """True when two peer-to-peer magnet URIs match verbatim or share consistent pinned info-hashes."""
+    w, e = str(want_uri or '').strip(), str(entry_uri or '').strip()
+    if not w or not e:
+        return False
+    if w == e:
+        return True
+    wh, eh = _magnet_hashes(w), _magnet_hashes(e)
+    shared = set(wh) & set(eh)
+    return bool(shared) and all(wh[k] == eh[k] for k in shared)
+
+
 def catalog_name(client, repo, rev, key, log=print):
-    """The name model-loader's catalog gives the Hugging Face repo, looked up in GET /catalog, so no box has to be told
-    it. rev: the revision the URL names, or '' for none. Several entries for the repo (different revisions) are told
-    apart by rev; with none named they must all have one name. A model-loader without GET /catalog: the repo's name
-    after the org, as before it."""
+    """The name model-loader's catalog gives a Hugging Face repo or peer-to-peer magnet URI, looked up in
+    GET /catalog, so no box has to be told it. rev: the revision the URL names, or '' for none. Several entries for
+    the source (different revisions) are told apart by rev; with none named they must all have one name. A
+    model-loader without GET /catalog: the repo's name after the org, as before it."""
     models = client.catalog()
+    is_magnet = str(repo or '').strip().lower().startswith('magnet:')
     if models is None:
+        if is_magnet:
+            raise modelset.ModelError(f'model-loader at {client.addr} lists no catalog (GET /catalog): set {key} to '
+                                      'the catalog name for this peer-to-peer magnet URI')
         name = repo.split('/')[-1]
         log(f'model-loader at {client.addr} lists no catalog (GET /catalog): taking {repo} to be {name!r} in it; '
             f'{key} names it otherwise')
         return name
-    want = repo.lower()
-    hits = [m for m in models if (m.get('source') or {}).get('type') == 'huggingface'
-            and str((m.get('source') or {}).get('repo') or '').lower() == want and isinstance(m.get('name'), str)]
+    if is_magnet:
+        hits = [m for m in models if isinstance(m.get('name'), str)
+                and _magnet_matches(repo, (m.get('source') or {}).get('magnet'))]
+        target = f'peer-to-peer source {repo}'
+    else:
+        want = repo.lower()
+        hits = [m for m in models if ((m.get('source') or {}).get('type') or '') in ('', 'huggingface')
+                and str((m.get('source') or {}).get('repo') or '').lower() == want and isinstance(m.get('name'), str)]
+        target = f'https://huggingface.co/{repo}'
     if rev and any(m.get('revision') == rev for m in hits):
         hits = [m for m in hits if m.get('revision') == rev]
     names = sorted({m['name'] for m in hits})
@@ -504,9 +563,9 @@ def catalog_name(client, repo, rev, key, log=print):
         return names[0]
     if not names:
         listed = ', '.join(sorted(str((m.get('source') or {}).get('repo') or m.get('name')) for m in models)) or 'nothing'
-        raise modelset.ModelError(f'model-loader\'s catalog has no entry for https://huggingface.co/{repo} (it lists '
+        raise modelset.ModelError(f'model-loader\'s catalog has no entry for {target} (it lists '
                                   f'{listed}): add one to its catalog.yaml, or set {key} to the catalog name')
-    raise modelset.ModelError(f'model-loader\'s catalog names https://huggingface.co/{repo} as {", ".join(names)}: name '
+    raise modelset.ModelError(f'model-loader\'s catalog names {target} as {", ".join(names)}: name '
                               f'the revision in the URL (@rev), or set {key}')
 
 
@@ -605,7 +664,7 @@ class Drafter:
                 said = line
             st = self.client.wait(self.request_name, WAIT)
         if st['state'] == 'invalid':
-            raise modelset.ModelError(f'{self.where}: request {self.request_name} is invalid: {st.get("error")}')
+            raise _invalid_request_error(self.where, self.request_name, st)
         return st
 
     pins = True
