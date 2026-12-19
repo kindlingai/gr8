@@ -32,14 +32,17 @@ def glob_match(pattern, path):
 
 class FakeModelLoader:
     def __init__(self, store, catalog, segment=64 << 10, slow=False, token=None, legacy_state=False, repos=None,
-                 no_catalog=False):
+                 no_catalog=False, sources=None, p2p_disabled=False):
         """catalog: {name: {revision: (release dir, commit)}}. repos: {name: Hugging Face repo} of the entries'
-        sources (default fakeorg/<name>), which GET /catalog lists. no_catalog: answer GET /catalog 404, as a
-        model-loader from before it. token: answer 401 without Authorization: Bearer ***. legacy_state: write
+        sources (default fakeorg/<name>), which GET /catalog lists. sources: optional {name or (name, rev): source dict}
+        override for custom/omitted source.type or peer-to-peer magnet entries. p2p_disabled: mark requests for
+        peer-to-peer-only entries invalid with the peer-to-peer disabled error. no_catalog: answer GET /catalog 404,
+        as a model-loader from before it. token: answer 401 without Authorization: Bearer ***. legacy_state: write
         segments_done only, as a model-loader from before `held` did; else `held` runs only, as a file of small
         segments has."""
         self.store, self.catalog, self.segment, self.slow, self.token = store, catalog, segment, slow, token
         self.legacy_state, self.repos, self.no_catalog = legacy_state, dict(repos or {}), no_catalog
+        self.sources, self.p2p_disabled = dict(sources or {}), bool(p2p_disabled)
         self.copied, self.requests, self.puts, self.lock = 0, {}, [], threading.Lock()
         self.waits = {}
         os.makedirs(store, exist_ok=True)
@@ -83,8 +86,7 @@ class FakeModelLoader:
                     return
                 if self.path == '/catalog' and not fake.no_catalog:
                     return self.reply(200, {'models': [
-                        {'name': n, 'revision': r,
-                         'source': {'type': 'huggingface', 'repo': fake.repos.get(n, f'fakeorg/{n}')}}
+                        {'name': n, 'revision': r, 'source': fake.source_of(n, r)}
                         for n, revs in fake.catalog.items() for r in revs]})
                 m = re.fullmatch(r'/requests/([^?]+)(\?wait=.*)?', self.path)
                 if self.path == '/requests':
@@ -95,6 +97,10 @@ class FakeModelLoader:
                 if m.group(2) and fake.slow and st['state'] == 'downloading':
                     st['state'] = 'ready'
                     return self.reply(504, dict(st, state='downloading'))
+                if m.group(2) and fake.slow and st['state'] == 'pending' and st.get('_deferred_invalid'):
+                    st['state'] = 'invalid'
+                    st['error'] = st.pop('_deferred_invalid')
+                    return self.reply(422, st)
                 code = {'ready': 200, 'invalid': 422}.get(st['state'], 504) if m.group(2) else 200
                 self.reply(code, st)
 
@@ -124,6 +130,13 @@ class FakeModelLoader:
                 out[os.path.relpath(p, root)] = os.path.getsize(p)
         return out
 
+    def source_of(self, name, rev):
+        if (name, rev) in self.sources:
+            return dict(self.sources[(name, rev)])
+        if name in self.sources:
+            return dict(self.sources[name])
+        return {'type': 'huggingface', 'repo': self.repos.get(name, f'fakeorg/{name}')}
+
     def put(self, name, body):
         with self.lock:
             self.puts.append((name, body))
@@ -137,6 +150,21 @@ class FakeModelLoader:
                 rev = next(iter(revs))
             if rev not in revs:
                 return 400, f'invalid request: no revision {rev} of {model}'
+            src_meta = self.source_of(model, rev)
+            is_p2p_only = bool(src_meta.get('magnet')) and not src_meta.get('repo') and not src_meta.get('url')
+            if self.p2p_disabled and is_p2p_only:
+                msg = (f'model "{model}"@"{rev}" is only available via peer-to-peer, '
+                       'but peer-to-peer downloads are disabled (remove --no-p2p to enable)')
+                st = {'name': name, 'model': model, 'revision': rev, 'include': body.get('include') or [],
+                      'ranges': body.get('ranges') or [], 'priority': body.get('priority', 0),
+                      'state': 'pending' if self.slow else 'invalid',
+                      'bytes_total': 0, 'bytes_done': 0,
+                      'dir': os.path.join(self.store, 'models', model, rev),
+                      'error': '' if self.slow else msg}
+                if self.slow:
+                    st['_deferred_invalid'] = msg
+                self.requests[name] = st
+                return 200, {k: v for k, v in st.items() if not k.startswith('_')}
             src, commit = revs[rev]
             files = self.files(src)
             self.manifest(model, rev, commit, files)

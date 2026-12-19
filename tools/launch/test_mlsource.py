@@ -3,6 +3,7 @@
 test_hf.py, and, when MODEL_LOADER_BIN names a model-loader binary, against the real one with a fake hub as its
 origin. Needs numpy (to write the release) and bin/g6load, as test_hf.py does.
     python3 -m unittest discover -s tools/launch"""
+import base64
 import json
 import os
 import re
@@ -431,6 +432,141 @@ class RealModelLoaderTests(unittest.TestCase):
         self.assertEqual(err, '', logs)
         ms.release.fetch_rank(4, 1, v)
         self.assertEqual(ms.release.check(4, 1, v), [])
+
+
+class P2pCatalogAndErrorsTests(unittest.TestCase):
+    """Peer-to-peer catalog lookup (optional source.type, dual repo+magnet, magnet URI / info-hash matching) and
+    clear invalid-request error surfacing when peer-to-peer downloads are disabled. Runs without numpy or g6load."""
+
+    V2_A = 'a' * 64
+    V2_B = 'b' * 64
+    V1_HEX = '0123456789abcdef0123456789abcdef01234567'
+    V1_B32 = base64.b32encode(bytes.fromhex(V1_HEX)).decode()
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp(prefix='gr8p2p-')
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.rel = os.path.join(self.d, 'release')
+        os.makedirs(self.rel)
+        for name, content in (('config.json', '{}'), ('model.safetensors', 'weights')):
+            with open(os.path.join(self.rel, name), 'w') as f:
+                f.write(content)
+        self.store = os.path.join(self.d, 'store')
+        self.work = os.path.join(self.d, 'work')
+
+    def _loader(self, catalog, **kwargs):
+        ml = fake_model_loader.FakeModelLoader(self.store, catalog, **kwargs)
+        self.addCleanup(ml.close)
+        return ml
+
+    def test_optional_source_type_and_dual_repo_magnet_lookup(self):
+        mag = f'magnet:?xt=urn:btmh:1220{self.V2_A}'
+        ml = self._loader(
+            {
+                'omitted-type': {'main': (self.rel, 'c' * 40)},
+                'empty-type': {'main': (self.rel, 'c' * 40)},
+                'dual-with-type': {'main': (self.rel, 'c' * 40)},
+                'dual-no-type': {'main': (self.rel, 'c' * 40)},
+                'http-only': {'main': (self.rel, 'c' * 40)},
+            },
+            sources={
+                'omitted-type': {'repo': 'org/omitted'},
+                'empty-type': {'type': '', 'repo': 'org/empty'},
+                'dual-with-type': {'type': 'huggingface', 'repo': 'org/dual-typed', 'magnet': mag},
+                'dual-no-type': {'repo': 'org/dual-untyped', 'magnet': mag},
+                'http-only': {'type': 'http', 'url': 'https://files.example/m'},
+            },
+        )
+        client = mlsource.Client(ml.addr)
+        self.assertEqual(mlsource.catalog_name(client, 'ORG/OMITTED', '', 'MODEL_LOADER_MODEL'), 'omitted-type')
+        self.assertEqual(mlsource.catalog_name(client, 'org/empty', '', 'MODEL_LOADER_MODEL'), 'empty-type')
+        self.assertEqual(mlsource.catalog_name(client, 'org/dual-typed', '', 'MODEL_LOADER_MODEL'), 'dual-with-type')
+        self.assertEqual(mlsource.catalog_name(client, 'org/dual-untyped', '', 'MODEL_LOADER_MODEL'), 'dual-no-type')
+
+    def test_magnet_lookup_exact_and_by_pinned_info_hash(self):
+        hybrid = f'magnet:?xt=urn:btmh:1220{self.V2_A}&xt.1=urn:btih:{self.V1_HEX}&dn=model-a'
+        v2_only = f'magnet:?xt=urn:btmh:1220{self.V2_B}'
+        ml = self._loader(
+            {
+                'p2p-hybrid': {'v1': (self.rel, 'a' * 40)},
+                'p2p-v2-a': {'r1': (self.rel, 'b' * 40)},
+                'p2p-v2-b': {'r2': (self.rel, 'c' * 40)},
+            },
+            sources={
+                'p2p-hybrid': {'type': 'p2p', 'magnet': hybrid},
+                'p2p-v2-a': {'magnet': v2_only},
+                'p2p-v2-b': {'type': 'p2p', 'magnet': v2_only},
+            },
+        )
+        client = mlsource.Client(ml.addr)
+        # Exact URI match.
+        self.assertEqual(mlsource.catalog_name(client, hybrid, '', 'MODEL_LOADER_MODEL'), 'p2p-hybrid')
+        # Match by v2 SHA-256 hash with different query params, percent encoding, and uppercase hex.
+        alt_v2 = f'magnet:?dn=other&xt=urn%3Abtmh%3A1220{self.V2_A.upper()}&tr=https://tracker.example/announce'
+        self.assertEqual(mlsource.catalog_name(client, alt_v2, '', 'MODEL_LOADER_MODEL'), 'p2p-hybrid')
+        # Match by v1 SHA-1 hash in base32 against hex in catalog.
+        b32_v1 = f'magnet:?xt=urn:btih:{self.V1_B32}'
+        self.assertEqual(mlsource.catalog_name(client, b32_v1, '', 'MODEL_LOADER_MODEL'), 'p2p-hybrid')
+        # Conflicting hybrid hash does not match.
+        conflict = f'magnet:?xt=urn:btmh:1220{self.V2_A}&xt=urn:btih:{"f" * 40}'
+        with self.assertRaises(modelset.ModelError) as ctx:
+            mlsource.catalog_name(client, conflict, '', 'MODEL_LOADER_MODEL')
+        self.assertIn('catalog has no entry for peer-to-peer source', str(ctx.exception))
+        # Multiple entries for the same magnet are disambiguated by revision.
+        with self.assertRaises(modelset.ModelError) as ctx:
+            mlsource.catalog_name(client, v2_only, '', 'MODEL_LOADER_MODEL')
+        self.assertIn('p2p-v2-a, p2p-v2-b', str(ctx.exception))
+        self.assertEqual(mlsource.catalog_name(client, v2_only, 'r2', 'MODEL_LOADER_MODEL'), 'p2p-v2-b')
+        # Without GET /catalog, a magnet URI asks the user to set MODEL_LOADER_MODEL.
+        ml.no_catalog = True
+        with self.assertRaises(modelset.ModelError) as ctx:
+            mlsource.catalog_name(client, hybrid, '', 'MODEL_LOADER_MODEL')
+        self.assertIn('MODEL_LOADER_MODEL', str(ctx.exception))
+
+    def test_p2p_disabled_invalid_state_surfaces_clear_error(self):
+        mag = f'magnet:?xt=urn:btmh:1220{self.V2_A}'
+        ml = self._loader(
+            {
+                'p2p-only': {'v1': (self.rel, 'a' * 40)},
+                'dual-model': {'v1': (self.rel, 'a' * 40)},
+            },
+            sources={
+                'p2p-only': {'type': 'p2p', 'magnet': mag},
+                'dual-model': {'type': 'huggingface', 'repo': 'org/dual', 'magnet': mag},
+            },
+            p2p_disabled=True,
+        )
+        # Immediate invalid response from PUT /requests/{name}.
+        with self.assertRaises(modelset.ModelError) as ctx:
+            mlsource.Release(self.store, ml.addr, 'p2p-only', mag, 'v1', self.work, 'gr8-p2p', log=lambda _: None)
+        msg = str(ctx.exception)
+        self.assertIn('peer-to-peer downloads are disabled', msg)
+        self.assertIn('--no-p2p', msg)
+        self.assertNotIn('is invalid:', msg)
+
+        # Deferred invalid response via GET /requests/{name}?wait= (HTTP 422).
+        ml.slow = True
+        with self.assertRaises(modelset.ModelError) as ctx:
+            mlsource.Release(self.store, ml.addr, 'p2p-only', mag, 'v1', self.work, 'gr8-p2p-wait', log=lambda _: None)
+        msg = str(ctx.exception)
+        self.assertIn('peer-to-peer downloads are disabled', msg)
+        self.assertIn('--no-p2p', msg)
+
+        # Drafter surfaces the same actionable peer-to-peer disabled error.
+        ml.slow = False
+        with self.assertRaises(modelset.ModelError) as ctx:
+            mlsource.Drafter(self.store, ml.addr, 'p2p-only', mag, 'v1', self.work, 'gr8-p2p-drafter',
+                             log=lambda _: None)
+        self.assertIn('peer-to-peer downloads are disabled', str(ctx.exception))
+
+        # Dual-source model (repo + magnet) still works when peer-to-peer is disabled.
+        rel = mlsource.Release(self.store, ml.addr, 'dual-model', 'org/dual', 'v1', self.work, 'gr8-dual',
+                               log=lambda _: None)
+        self.assertEqual(rel.model, 'dual-model')
+
+        # Missing or empty st['error'] never crashes.
+        err = mlsource._invalid_request_error('model-loader x', 'gr8-x', {'state': 'invalid'})
+        self.assertIn('unknown error', str(err))
 
 
 if __name__ == '__main__':
