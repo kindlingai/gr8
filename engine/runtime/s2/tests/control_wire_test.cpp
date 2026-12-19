@@ -186,8 +186,8 @@ int main() {
     for (auto& t : taps) t.join();
     ::close(relay);
 
-    // Per rank: worker to head, head to worker; re-recorded for control v17 (live width Switch commits, #156).
-    const uint64_t want[2][2] = {{0x9832f80f9402d6ecull, 0xb0d6bff01a7524a6ull}, {0x87088e1552f9f393ull, 0xb0d6bff01a7524a6ull}};
+    // Per rank: worker to head, head to worker; re-recorded for control v18 (the worker's HAVE receipt).
+    const uint64_t want[2][2] = {{0xbf8ccd867085fce6ull, 0x3a2c60ca6a7a9292ull}, {0x423c6a99174b16a1ull, 0x3a2c60ca6a7a9292ull}};
     for (const auto& t : taps) {
         const unsigned r = rank_of(t);
         CHECK(r == 1 || r == 2);

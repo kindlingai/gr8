@@ -539,6 +539,9 @@ Thanks to:
 - [@bertholomus](https://github.com/bertholomus)
   - Batched H2D upload and host-mirror fast path for S2 context-parallel page-table rebuilds.
   - In-place CP-tail KV stash extension and storable-range truncation to eliminate self-hit SSD write amplification.
+- [@danieldreier](https://github.com/danieldreier)
+  - S2 large-ADMIT fix: request bytes are held by every rank before the notice is anchored, so a slow control link
+    cannot make workers depart the event boundary (`late event notice`).
 
 ### Upstream projects and research
 

@@ -34,7 +34,8 @@ constexpr unsigned PACK_MAX_MEMBERS = unsigned(g6mod::INFO.pack_members);
 // 15 adds an optional exact prefill checkpoint boundary (zero leaves scheduling unchanged).
 // 16 adds session Export and Import events at an event fence (#159).
 // 17 adds in-process live width Switch events at an event fence (#156).
-constexpr unsigned CONTROL_VERSION = 17;
+// 18 adds a worker's receipt of a request's bytes (HAVE), which the head waits for before it anchors the notice.
+constexpr unsigned CONTROL_VERSION = 18;
 constexpr uint32_t MAX_DECODE_ROUNDS = 64;   // Config::decode_rounds bound
 // Prefill choice (Scheduler::next): of the sessions with prompt rows left, the one with the fewest runs next, so a short
 // request admitted behind a long prefill is served instead of waiting out every quantum of it (#61). Shortest-first
@@ -53,8 +54,9 @@ constexpr uint32_t PREFILL_DEFER_MAX = 3;
 // constant bought, so the pure-decode case keeps exactly that behaviour (a decode round adds no coverage — stalls can
 // shrink one to almost nothing, so the projection counts none). NOTICE_ROWS: 2,048 prefill rows is about 1.5 s at the
 // ~1,300 rows/s the gate measures for a cold 8K prefill, an order of magnitude past the milliseconds a notice needs to
-// reach every rank; and a rank cannot depart a boundary before every rank completed it (each step is one TP collective),
-// so the collective, not the fastest rank, sets the margin.
+// reach every rank (an ADMIT's request bytes, which take far longer on a slow link, are held by every rank before the
+// head anchors, so the notice never queues behind them); and a rank cannot depart a boundary before every rank
+// completed it (each step is one TP collective), so the collective, not the fastest rank, sets the margin.
 constexpr uint64_t NOTICE_MIN = 2, NOTICE_MAX = 8;
 constexpr uint32_t NOTICE_ROWS = 2048;
 namespace svc {

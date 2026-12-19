@@ -9,7 +9,7 @@ use crate::scheduler::{self as sch, Grant, Identity, Key, Run, Shrink, PAGE};
 
 /// The link's version: a frame of another version is refused, and the bootstrap agreement carries it, so ranks of
 /// different builds refuse each other there (scheduler.h CONTROL_VERSION).
-pub const CONTROL_VERSION: u64 = 17;
+pub const CONTROL_VERSION: u64 = 18;
 /// The first word of every frame.
 pub const MAGIC: u64 = 0x473653324530 + CONTROL_VERSION;
 
@@ -27,6 +27,8 @@ pub const QUIT: u32 = 5;
 pub const SYNC: u32 = 6;
 /// The head's barrier release.
 pub const GO: u32 = 7;
+/// A worker holds a request's bytes, worker to head before its notice is anchored.
+pub const HAVE: u32 = 8;
 
 /// Event kinds (event_gate.h EventKind).
 pub const ADMIT: u32 = 1;
@@ -223,7 +225,7 @@ impl<'a> Dec<'a> {
         let magic = d.u64()?;
         require(magic == MAGIC, "control version mismatch")?;
         let t = d.u64()?;
-        require((1..=7).contains(&t), "unknown control tag")?;
+        require((1..=8).contains(&t), "unknown control tag")?;
         d.tag = t as u32;
         Ok(d)
     }
@@ -479,6 +481,15 @@ pub fn encode_go(epoch: u64, seq: u64) -> Vec<u8> {
     e.b
 }
 
+/// A HAVE frame: worker `rank` holds request `request`'s bytes.
+pub fn encode_have(epoch: u64, rank: u32, request: u64) -> Vec<u8> {
+    let mut e = Enc::new(HAVE);
+    e.u64(epoch);
+    e.u64(u64::from(rank));
+    e.u64(request);
+    e.b
+}
+
 /// A NOTICE frame's notice.
 pub fn decode_notice(b: &[u8]) -> R<Notice> {
     let mut d = Dec::expect(b, NOTICE, "expected notice")?;
@@ -622,6 +633,16 @@ pub fn decode_go(b: &[u8]) -> R<(u64, u64)> {
     Ok((epoch, seq))
 }
 
+/// A HAVE frame's epoch, rank and request.
+pub fn decode_have(b: &[u8]) -> R<(u64, u32, u64)> {
+    let mut d = Dec::expect(b, HAVE, "expected have")?;
+    let epoch = d.u64()?;
+    let rank = d.u32()?;
+    let request = d.u64()?;
+    d.end()?;
+    Ok((epoch, rank, request))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -645,6 +666,20 @@ mod tests {
         let mut more = b.clone();
         more.push(0);
         assert_eq!(msg(decode_notice(&more)), "trailing control metadata");
+    }
+
+    // a HAVE frame decodes to what was encoded, and is refused as another tag, cut short or with bytes after it
+    #[test]
+    fn have_round_trip_and_refusals() {
+        let b = encode_have(9, 2, 11);
+        assert_eq!(b.len(), 5 * 8);
+        assert_eq!(decode_have(&b).unwrap(), (9, 2, 11));
+        assert_eq!(msg(decode_sync(&b)), "expected sync");
+        assert_eq!(msg(decode_have(&encode_go(9, 11))), "expected have");
+        assert_eq!(msg(decode_have(&b[..20])), "truncated control metadata");
+        let mut more = b.clone();
+        more.push(0);
+        assert_eq!(msg(decode_have(&more)), "trailing control metadata");
     }
 
     #[test]

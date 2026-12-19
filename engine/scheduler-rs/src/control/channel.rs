@@ -5,9 +5,10 @@
 //!
 //! The links are the C++ ControlIO's (`Io`), borrowed for the endpoint's life: the facade's links outlive its channel,
 //! as before. Who touches a link: on the head, the control thread sends events and the compute thread sends barrier
-//! releases, under one send lock with the watcher's quit. Whichever of the control thread (ACKs) and the compute
-//! thread (barrier arrivals) waits reads a worker's link and files what it gets. On a worker, the control thread is
-//! the link's only reader and the compute thread its only sender.
+//! releases, under one send lock with the watcher's quit. Whichever of the control thread (ACKs and receipts) and the
+//! compute thread (barrier arrivals) waits reads a worker's link and files what it gets. On a worker, the control
+//! thread is the link's only reader; the compute thread sends ACKs and barrier arrivals and the control thread a
+//! request's receipt, under one send lock.
 
 use super::gate::{lock, Agreement, Gate};
 use super::io::Io;
@@ -49,10 +50,13 @@ struct State {
     // when the current notice was installed and when this rank arrived at its boundary (wall_us): its real margin
     installed_us: i64,
     arrived_us: i64,
-    // head: each worker's ACK and barrier arrivals, and whether a thread is reading its link
+    // head: each worker's ACK, receipt and barrier arrivals, whether a thread is reading its link, and the request
+    // every worker holds for the next notice
     acks: Vec<Option<Ack>>,
+    have: Vec<Option<u64>>,
     synced: Vec<u64>,
     reading: Vec<bool>,
+    shipped: Option<u64>,
     // worker: the latest bytes of each announced request, and the last barrier released
     requests: BTreeMap<u64, Vec<u8>>,
     go: u64,
@@ -61,7 +65,8 @@ struct State {
 enum Role {
     // order = ranks 1..NR-1; send serialises the control thread's events, compute's releases and the watcher's quit
     Head { peers: Vec<Link>, send: Mutex<()> },
-    Worker { io: Link, rank: u32 },
+    // send serialises compute's ACKs and barrier arrivals and the control thread's receipts
+    Worker { io: Link, rank: u32, send: Mutex<()> },
 }
 
 /// One rank's end of the event channel: the head's or a worker's.
@@ -88,8 +93,10 @@ impl Endpoint {
             installed_us: 0,
             arrived_us: 0,
             acks: vec![None; n],
+            have: vec![None; n],
             synced: vec![0; n],
             reading: vec![false; n],
+            shipped: None,
             requests: BTreeMap::new(),
             go: 0,
         };
@@ -112,7 +119,7 @@ impl Endpoint {
     }
     /// Worker `rank` over its link to the head.
     pub fn worker(epoch: u64, rank: u32, io: Link) -> R<Endpoint> {
-        let e = Endpoint::new(epoch, rank, 0, Role::Worker { io, rank })?;
+        let e = Endpoint::new(epoch, rank, 0, Role::Worker { io, rank, send: Mutex::new(()) })?;
         require(rank > 0, "worker rank zero")?;
         Ok(e)
     }
@@ -165,7 +172,16 @@ impl Endpoint {
                 self.cv.notify_all();
                 Ok(())
             }
-            Role::Worker { io, .. } => io.io().send(&wire::encode_ack(a)),
+            Role::Worker { .. } => self.send_head(&wire::encode_ack(a)),
+        }
+    }
+    fn send_head(&self, frame: &[u8]) -> R<()> {
+        match &self.role {
+            Role::Worker { io, send, .. } => {
+                let _l = lock(send);
+                io.io().send(frame)
+            }
+            Role::Head { .. } => Err(refused("the head's channel has no head link")),
         }
     }
     /// Before departing a live boundary: None, with no digest, lock, allocation or I/O, when no event is due. Else
@@ -217,7 +233,7 @@ impl Endpoint {
     pub fn sync(&self, seq: u64) -> R<()> {
         let r = match &self.role {
             Role::Head { peers, .. } => self.head_sync(peers.len(), seq),
-            Role::Worker { io, rank } => self.worker_sync(io, *rank, seq),
+            Role::Worker { rank, .. } => self.worker_sync(*rank, seq),
         };
         self.failing(r)
     }
@@ -228,8 +244,8 @@ impl Endpoint {
         require(self.state().synced.iter().all(|&s| s == seq), "barrier arrival out of order")?;
         self.send_all(&wire::encode_go(self.epoch, seq))
     }
-    fn worker_sync(&self, io: &Link, rank: u32, seq: u64) -> R<()> {
-        io.io().send(&wire::encode_sync(self.epoch, rank, seq))?;
+    fn worker_sync(&self, rank: u32, seq: u64) -> R<()> {
+        self.send_head(&wire::encode_sync(self.epoch, rank, seq))?;
         let g = self.state();
         let g = self.wait(g, |s| s.go >= seq || s.failed);
         require(!g.failed, "control epoch failed")?;
@@ -251,8 +267,9 @@ impl Endpoint {
         }
         Ok(())
     }
-    // A worker's frames are ACKs (the control thread waits for them in event) and barrier arrivals (compute waits in
-    // sync), in the worker's order on one link: whichever thread waits reads the link and files what it gets.
+    // A worker's frames are ACKs and receipts (the control thread waits for them in event and ship) and barrier
+    // arrivals (compute waits in sync), in the worker's order on one link: whichever thread waits reads the link and
+    // files what it gets.
     fn await_link(&self, i: usize, done: impl Fn(&State) -> bool) -> R<()> {
         let peers = self.peers()?;
         let mut g = self.state();
@@ -275,6 +292,11 @@ impl Endpoint {
                 require(a.rank as usize == i + 1, "ACK on wrong rank link")?;
                 require(g.acks[i].is_none(), "second ACK before the commit")?;
                 g.acks[i] = Some(a);
+            } else if d.tag == wire::HAVE {
+                let (epoch, rank, request) = wire::decode_have(&b)?;
+                require(epoch == self.epoch && rank as usize == i + 1, "request receipt on wrong rank link")?;
+                require(g.have[i].is_none(), "second request receipt before the notice")?;
+                g.have[i] = Some(request);
             } else if d.tag == wire::SYNC {
                 let (epoch, rank, seq) = wire::decode_sync(&b)?;
                 require(
@@ -283,24 +305,41 @@ impl Endpoint {
                 )?;
                 g.synced[i] = seq;
             } else {
-                return Err(refused("head received a frame that is not an ACK or a barrier arrival"));
+                return Err(refused("head received a frame that is not an ACK, a receipt or a barrier arrival"));
             }
         }
     }
-    /// The head's control thread: announce an event at a future boundary, collect every rank's ACK, then make one
-    /// commit (`make_commit` with the agreed digest) while compute is paused, send it and wait until this rank has
-    /// applied it. payload: an ADMIT's request bytes, sent to every worker just before the notice.
-    pub fn event(&self, n: &Notice, make_commit: impl FnOnce(u64) -> R<Commit>, payload: Option<&[u8]>) -> R<()> {
-        let r = self.event_inner(n, make_commit, payload);
+    /// The head's control thread, before it anchors an ADMIT's notice: sends the request's bytes to every worker and
+    /// returns once each holds them. A notice anchored after this never queues behind its payload on a link.
+    pub fn ship(&self, request: u64, payload: &[u8]) -> R<()> {
+        let r = self.ship_inner(request, payload);
         self.failing(r)
     }
-    fn event_inner(&self, n: &Notice, make_commit: impl FnOnce(u64) -> R<Commit>, payload: Option<&[u8]>) -> R<()> {
+    fn ship_inner(&self, request: u64, payload: &[u8]) -> R<()> {
         let peers = self.peers()?;
-        require((n.kind == ADMIT || n.kind == IMPORT) == payload.is_some(), "an ADMIT notice carries its request bytes")?;
-        self.install(n)?;
-        if let Some(p) = payload {
-            self.send_all(&wire::encode_request(n.epoch, n.request, p))?;
+        self.send_all(&wire::encode_request(self.epoch, request, payload))?;
+        for i in 0..peers.len() {
+            self.await_link(i, |s| s.have[i].is_some())?;
+            require(self.state().have[i].take() == Some(request), "receipt for another request")?;
         }
+        self.state().shipped = Some(request);
+        Ok(())
+    }
+    /// The head's control thread: announce an event at a future boundary, collect every rank's ACK, then make one
+    /// commit (`make_commit` with the agreed digest) while compute is paused, send it and wait until this rank has
+    /// applied it. An ADMIT's request bytes were shipped first (`ship`).
+    pub fn event(&self, n: &Notice, make_commit: impl FnOnce(u64) -> R<Commit>) -> R<()> {
+        let r = self.event_inner(n, make_commit);
+        self.failing(r)
+    }
+    fn event_inner(&self, n: &Notice, make_commit: impl FnOnce(u64) -> R<Commit>) -> R<()> {
+        let peers = self.peers()?;
+        let shipped = self.state().shipped.take();
+        require(
+            (n.kind == ADMIT || n.kind == IMPORT) == (shipped == Some(n.request)),
+            "notice does not match the request shipped before it",
+        )?;
+        self.install(n)?;
         self.send_all(&wire::encode_notice(n))?;
         let mut proof = Agreement::new(peers.len() as u32 + 1, *n)?;
         {
@@ -362,7 +401,7 @@ impl Endpoint {
     /// between events. `on_quit` runs on the head's orderly quit.
     pub fn receive_events(&self, mut on_quit: impl FnMut() -> R<()>) -> R<()> {
         let r = (|| {
-            let Role::Worker { io, .. } = &self.role else {
+            let Role::Worker { io, rank, .. } = &self.role else {
                 return Err(refused("the head's channel has no event reader"));
             };
             loop {
@@ -378,6 +417,7 @@ impl Endpoint {
                         let (epoch, request, bytes) = wire::decode_request(&b)?;
                         require(epoch == self.epoch, "request from another epoch")?;
                         self.state().requests.insert(request, bytes.to_vec());
+                        self.send_head(&wire::encode_have(epoch, *rank, request))?;
                     }
                     wire::QUIT => {
                         require(wire::decode_quit(&b)? == self.epoch, "quit from another epoch")?;
@@ -470,19 +510,16 @@ mod tests {
             let mut rooms = Vec::new();
             for (i, hold) in [(0u64, true), (1, false)] {
                 let n = Notice { epoch: 1, event: i + 1, boundary: 20, request: 100 + i, payload_hash: 0, kind: ADMIT };
-                head.event(
-                    &n,
-                    |hash| {
-                        rooms.push(head.agreed_room());
-                        let mut c = Commit::zero();
-                        (c.c.epoch, c.c.event, c.c.boundary, c.c.before_hash) = (1, n.event, 20, hash);
-                        c.c.has_admit = true;
-                        c.c.admit.req.id = n.request;
-                        c.hold = hold;
-                        Ok(c)
-                    },
-                    Some(format!("req {i}").as_bytes()),
-                )
+                head.ship(n.request, format!("req {i}").as_bytes()).unwrap();
+                head.event(&n, |hash| {
+                    rooms.push(head.agreed_room());
+                    let mut c = Commit::zero();
+                    (c.c.epoch, c.c.event, c.c.boundary, c.c.before_hash) = (1, n.event, 20, hash);
+                    c.c.has_admit = true;
+                    c.c.admit.req.id = n.request;
+                    c.hold = hold;
+                    Ok(c)
+                })
                 .unwrap();
             }
             let (hs, ws) = (h.join().unwrap(), w.join().unwrap());
@@ -545,6 +582,27 @@ mod tests {
         assert!(head.quit_settled());
     }
 
+    // the head refuses a request receipt from another rank or epoch, for another request than the one it shipped, or
+    // a second one before the first was taken, and each refusal fails the epoch
+    #[test]
+    fn a_wrong_receipt_fails_the_epoch() {
+        let refusal = |frames: &[Vec<u8>], shipping: bool| {
+            let (h, w) = pair();
+            let head = Endpoint::head(1, vec![Link::new(&h)]).unwrap();
+            for f in frames {
+                w.send(f).unwrap();
+            }
+            let r = if shipping { head.ship(7, b"req") } else { head.sync(1) };
+            assert_eq!(head.wait_notice().unwrap_err().message(), b"control epoch failed");
+            String::from_utf8_lossy(r.unwrap_err().message()).into_owned()
+        };
+        assert_eq!(refusal(&[wire::encode_have(1, 2, 7)], true), "request receipt on wrong rank link");
+        assert_eq!(refusal(&[wire::encode_have(2, 1, 7)], true), "request receipt on wrong rank link");
+        assert_eq!(refusal(&[wire::encode_have(1, 1, 8)], true), "receipt for another request");
+        let twice = [wire::encode_have(1, 1, 7), wire::encode_have(1, 1, 7)];
+        assert_eq!(refusal(&twice, false), "second request receipt before the notice");
+    }
+
     // a callback that fails ends the epoch: the gate refuses afterwards and the links are shut down
     #[test]
     fn a_failed_digest_fails_the_epoch() {
@@ -561,7 +619,7 @@ mod tests {
                 }
             });
             let n = Notice { epoch: 1, event: 1, boundary: 5, request: 7, payload_hash: 0, kind: wire::CANCEL };
-            let r = head.event(&n, |_| unreachable!(), None);
+            let r = head.event(&n, |_| unreachable!());
             assert_eq!(h.join().unwrap(), Err(super::super::Fail::Hook));
             assert!(r.is_err());
             assert_eq!(head.wait_notice().unwrap_err().message(), b"control epoch failed");
