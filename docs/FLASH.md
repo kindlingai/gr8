@@ -1,10 +1,11 @@
 # GLM-5.3-Flash
 
-One to four DGX Spark (GB10) boxes (TP=1 to TP=4). Weights: the exlr8 release on Hugging Face,
-[kindlingai/glm-5.3-flash-exlr8-k2-k3-k4](https://huggingface.co/kindlingai/glm-5.3-flash-exlr8-k2-k3-k4).
+One to four DGX Spark (GB10) boxes (TP=1 to TP=4). Weights: the exlr8 v0.2.1 release on Hugging Face,
+[kindlingai/glm-5.3-flash-exlr8-k2-k3-k4@ed2df048](https://huggingface.co/kindlingai/glm-5.3-flash-exlr8-k2-k3-k4/tree/ed2df048741ed387a9be5d43723057c843a3bcfd)
+(tag `v0.2.1`; `main` holds the unified `v0.3-mul1` Tessera pack without `index-slices/`).
 
-gr8 serves [GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash) from its exlr8 release
-([kindlingai/glm-5.3-flash-exlr8-k2-k3-k4](https://huggingface.co/kindlingai/glm-5.3-flash-exlr8-k2-k3-k4)) at TP=4,
+gr8 serves [GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash) from its exlr8 v0.2.1 release
+([kindlingai/glm-5.3-flash-exlr8-k2-k3-k4@ed2df048](https://huggingface.co/kindlingai/glm-5.3-flash-exlr8-k2-k3-k4/tree/ed2df048741ed387a9be5d43723057c843a3bcfd)) at TP=4,
 TP=3 (a three-box ring, variant k4), TP=2 (two boxes) or TP=1 (one box, variant k2, the one width whose weights fit). The engine is `bin/g6m4_flash`, a build of the same `g6m4` source with `-DG6_MODEL_FLASH=1`
 (`engine/model_geom.h` holds the geometry).
 
@@ -35,7 +36,7 @@ An agent that installs or starts gr8 for someone reads [FIRST-BOOT.md](FIRST-BOO
 questions.
 
     ./gr8 glm53f build
-    ./gr8 glm53f up --model https://huggingface.co/kindlingai/glm-5.3-flash-exlr8-k2-k3-k4 --model-cache DIR --tp 4 ...
+    ./gr8 glm53f up --model https://huggingface.co/kindlingai/glm-5.3-flash-exlr8-k2-k3-k4@ed2df048741ed387a9be5d43723057c843a3bcfd --model-cache DIR --tp 4 ...
     ./gr8 glm53f smoke
 
 With the box's model-loader fetching the weights ([DEPLOY.md](DEPLOY.md#with-model-loader)), give its store instead:

@@ -95,7 +95,8 @@ GLM53 = Model('glm53', 'GLM-5.3', 'https://huggingface.co/kindlingai/glm-5.3-exl
               vision_knob='GR8_GLM53_VISION',
               tp_defaults={'2': {'KV_FORMAT': 'int4'}, '4': {'KV_FORMAT': 'int4'}}, scalable=True)
 # GLM-5.3-Flash: uniform-width releases, K4 by default. K2 is the width whose experts fit one box (TP=1).
-GLM53F = Model('glm53f', 'GLM-5.3-Flash', 'https://huggingface.co/kindlingai/glm-5.3-flash-exlr8-k2-k3-k4',
+# Pinned to v0.2.1 (the last revision with index-slices/ for gr8; main now holds the unified v0.3-mul1 Tessera pack).
+GLM53F = Model('glm53f', 'GLM-5.3-Flash', 'https://huggingface.co/kindlingai/glm-5.3-flash-exlr8-k2-k3-k4@ed2df048741ed387a9be5d43723057c843a3bcfd',
                'g6m4_flash', 'flash', ('4', '3', '2', '1'), {'k2': 2.0, 'k3': 3.0, 'k4': 4.0},
                {1: ('k2',), 2: ('k4',), 3: ('k4',), 4: ('k4',)}, 'gr8-glm53f', 'Glm5NextForConditionalGeneration', True, True, True,
                served=('glm-5.3-flash', 'glm53f'),   # its own names: a router that lists models by name keeps it apart from GLM-5.3
