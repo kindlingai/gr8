@@ -88,7 +88,7 @@ With layer-wise streaming MXFP8 MoE prefill (`GR8_INK2_PF_MX8_MOE=3` 1-slot `0.9
 
 ## Build and run
 
-- **1× DGX Spark (Docker Compose, pinned `gr8` image, no build):** [inkling-2-mini-exlr8-1x-spark](https://github.com/kindlingai/recipes/tree/main/inkling-2-mini/dgx-spark/1x/exlr8-gr8)
+- **1× DGX Spark (Docker Compose, pinned `gr8` image, no build):** [inkling-2-mini-exlr8-1x-spark](https://github.com/kindlingai/recipes/tree/061cceeabff6c87bbc50483f48fe8a0d7c4922b3/inkling-2-mini/dgx-spark/1x/exlr8-gr8)
 
 ```bash
 npx @kindlingai/recipe inkling-2-mini-exlr8-1x-spark && cd inkling-2-mini-exlr8-1x-spark
@@ -97,7 +97,7 @@ hf download kindlingai/inkling-2-mini-exlr8-k2-k3-k4 \
 docker compose up -d
 ```
 
-- **1× RTX 5090 (32 GB, native build from pinned commit):** [inkling-2-mini-exlr8-1x-rtx5090](https://github.com/kindlingai/recipes/tree/main/inkling-2-mini/rtx-5090/1x/exlr8-gr8) (standalone: [kindlingai/inkling-2-mini-exlr8-rtx5090](https://github.com/kindlingai/inkling-2-mini-exlr8-rtx5090))
+- **1× RTX 5090 (32 GB, native build from pinned commit):** [inkling-2-mini-exlr8-1x-rtx5090](https://github.com/kindlingai/recipes/tree/061cceeabff6c87bbc50483f48fe8a0d7c4922b3/inkling-2-mini/rtx-5090/1x/exlr8-gr8) (standalone: [kindlingai/inkling-2-mini-exlr8-rtx5090](https://github.com/kindlingai/inkling-2-mini-exlr8-rtx5090))
 
 ```bash
 npx @kindlingai/recipe inkling-2-mini-exlr8-1x-rtx5090 && cd inkling-2-mini-exlr8-1x-rtx5090

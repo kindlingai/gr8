@@ -48,7 +48,7 @@ one model at a time: stop the running recipe's container on every box before you
 
 ### GLM-5.3 on 3 Sparks
 
-[![GLM-5.3 on three DGX Sparks, 384K context: decode, prefill and concurrency](docs/cards/glm-5.3-exlr8-3x-spark.png)](https://github.com/kindlingai/recipes/tree/main/glm-5.3/dgx-spark/3x/exlr8-gr8)
+[![GLM-5.3 on three DGX Sparks, 384K context: decode, prefill and concurrency](docs/cards/glm-5.3-exlr8-3x-spark.png)](https://github.com/kindlingai/recipes/tree/061cceeabff6c87bbc50483f48fe8a0d7c4922b3/glm-5.3/dgx-spark/3x/exlr8-gr8)
 
 51.6 tok/s for one request writing code · 764 tok/s prefill on an 8K prompt (646 at 32K, 562 at 128K) · 8 requests at
 once (`SESS=8`), 106.5 tok/s in total (119.1 tok/s with `MOE_UNION_CAP=32`) · `bit273` (2.73 bpw) experts, int4 KV
@@ -56,11 +56,11 @@ once (`SESS=8`), 106.5 tok/s in total (119.1 tok/s with `MOE_UNION_CAP=32`) · `
 HumanEval-164 150/164 (91.5%), a fact hidden in a 128K prompt found, 12/12 clean from 119K–359K single-session & 4×87K
 concurrent · one boot on `gr8 v1.1.1`, measured 2026-11-21.
 
-**[Recipe](https://github.com/kindlingai/recipes/tree/main/glm-5.3/dgx-spark/3x/exlr8-gr8)** · [Model page](docs/GLM-5.3.md)
+**[Recipe](https://github.com/kindlingai/recipes/tree/061cceeabff6c87bbc50483f48fe8a0d7c4922b3/glm-5.3/dgx-spark/3x/exlr8-gr8)** · [Model page](docs/GLM-5.3.md)
 
 ### GLM-5.3 on 4 Sparks
 
-[![GLM-5.3 on four DGX Sparks: decode, prefill and concurrency](docs/cards/glm-5.3-exlr8-4x-spark.png)](https://github.com/kindlingai/recipes/tree/main/glm-5.3/dgx-spark/4x/exlr8-gr8)
+[![GLM-5.3 on four DGX Sparks: decode, prefill and concurrency](docs/cards/glm-5.3-exlr8-4x-spark.png)](https://github.com/kindlingai/recipes/tree/061cceeabff6c87bbc50483f48fe8a0d7c4922b3/glm-5.3/dgx-spark/4x/exlr8-gr8)
 
 66.9 tok/s for one request writing code (74.6 tok/s with `MOE_UNION_CAP=32`) · 1,577 tok/s prefill on a 32K prompt
 (1,455 tok/s at 128K) · 8 requests at once (`SESS=8`), 125.2 tok/s in total (149.1 tok/s with `MOE_UNION_CAP=32`) ·
@@ -69,11 +69,11 @@ across boxes · GSM8K-250 246/250 (98.4%), HumanEval-164 156/164 (95.1%), a fact
 live-proven at 3×300K, 4×153K, and 8×26K shared prefix · one boot on `gr8 v1.1.0`, measured 2026-11-20 · the same
 recipe serves three to six boxes.
 
-**[Recipe](https://github.com/kindlingai/recipes/tree/main/glm-5.3/dgx-spark/4x/exlr8-gr8)** · [Model page](docs/GLM-5.3.md)
+**[Recipe](https://github.com/kindlingai/recipes/tree/061cceeabff6c87bbc50483f48fe8a0d7c4922b3/glm-5.3/dgx-spark/4x/exlr8-gr8)** · [Model page](docs/GLM-5.3.md)
 
 ### DeepSeek-V4.1-Flash on 4 Sparks
 
-[![DeepSeek-V4.1-Flash on four GB10s in fast mode: decode, prefill and concurrency](docs/cards/deepseek-v4.1-flash-exlr8-4x-spark.png)](https://github.com/kindlingai/recipes/tree/main/deepseek-v4.1-flash/dgx-spark/4x/exlr8-gr8)
+[![DeepSeek-V4.1-Flash on four GB10s in fast mode: decode, prefill and concurrency](docs/cards/deepseek-v4.1-flash-exlr8-4x-spark.png)](https://github.com/kindlingai/recipes/tree/061cceeabff6c87bbc50483f48fe8a0d7c4922b3/deepseek-v4.1-flash/dgx-spark/4x/exlr8-gr8)
 
 One request: 83.9 tok/s on prose and 137.5 tok/s on code (65-71-token prompts) · 7,720 tok/s prefill on a 32K prompt
 (8,408 tok/s at 128K, 8,344 tok/s at 256K) · 238.7 tok/s in total for 16 requests at once, first token median 2.56 s
@@ -82,30 +82,30 @@ One request: 83.9 tok/s on prose and 137.5 tok/s on code (65-71-token prompts) �
 identical to the exact model's; `TUNE=quality` gives the exact model's output · the recipe's image on four boxes: first
 boot (cold disk) 212.7 s, a switch from GLM-5.3 after that 37-39 s (release 1 image)
 
-**[Recipe](https://github.com/kindlingai/recipes/tree/main/deepseek-v4.1-flash/dgx-spark/4x/exlr8-gr8)** · [Model page](docs/DEEPSEEK.md)
+**[Recipe](https://github.com/kindlingai/recipes/tree/061cceeabff6c87bbc50483f48fe8a0d7c4922b3/deepseek-v4.1-flash/dgx-spark/4x/exlr8-gr8)** · [Model page](docs/DEEPSEEK.md)
 
 ### GLM-5.3-Flash on 1 Spark
 
-[![GLM-5.3-Flash on one GB10: decode, prefill and concurrency](docs/cards/glm-5.3-flash-exlr8-1x-spark.png)](https://github.com/kindlingai/recipes/tree/main/glm-5.3-flash/dgx-spark/1x/exlr8-gr8)
+[![GLM-5.3-Flash on one GB10: decode, prefill and concurrency](docs/cards/glm-5.3-flash-exlr8-1x-spark.png)](https://github.com/kindlingai/recipes/tree/061cceeabff6c87bbc50483f48fe8a0d7c4922b3/glm-5.3-flash/dgx-spark/1x/exlr8-gr8)
 
 53.8 tok/s for one request writing code · 995 tok/s prefill on an 8K prompt · 4 requests at once from a 700,032-token KV
 pool · one `docker run`
 
-**[Recipe](https://github.com/kindlingai/recipes/tree/main/glm-5.3-flash/dgx-spark/1x/exlr8-gr8)** · [Model page](docs/FLASH.md)
+**[Recipe](https://github.com/kindlingai/recipes/tree/061cceeabff6c87bbc50483f48fe8a0d7c4922b3/glm-5.3-flash/dgx-spark/1x/exlr8-gr8)** · [Model page](docs/FLASH.md)
 
 ### GLM-5.3-Flash on 2 Sparks
 
-[![GLM-5.3-Flash on two GB10s: decode, prefill and concurrency](docs/cards/glm-5.3-flash-exlr8-2x-spark.png)](https://github.com/kindlingai/recipes/tree/main/glm-5.3-flash/dgx-spark/2x/exlr8-gr8)
+[![GLM-5.3-Flash on two GB10s: decode, prefill and concurrency](docs/cards/glm-5.3-flash-exlr8-2x-spark.png)](https://github.com/kindlingai/recipes/tree/061cceeabff6c87bbc50483f48fe8a0d7c4922b3/glm-5.3-flash/dgx-spark/2x/exlr8-gr8)
 
 76.5 tok/s for one request writing code · 1,670 tok/s prefill on an 8K prompt · 4 requests at once (`SESS=4`; 8 with
 `TUNE=context`) from a 2,097,152-token KV pool (max tokens per active chat: 262,144 at 1 measured, 262,144 at 2 and 4
 computed; 233,458 at 8 with `TUNE=context`, computed) · the same image on both boxes
 
-**[Recipe](https://github.com/kindlingai/recipes/tree/main/glm-5.3-flash/dgx-spark/2x/exlr8-gr8)** · [Model page](docs/FLASH.md)
+**[Recipe](https://github.com/kindlingai/recipes/tree/061cceeabff6c87bbc50483f48fe8a0d7c4922b3/glm-5.3-flash/dgx-spark/2x/exlr8-gr8)** · [Model page](docs/FLASH.md)
 
 ### Inkling-2-Mini on 1 Spark
 
-[![Inkling-2-Mini on one DGX Spark: decode, prefill and concurrency](docs/cards/inkling-2-mini-exlr8-1x-spark.png)](https://github.com/kindlingai/recipes/tree/main/inkling-2-mini/dgx-spark/1x/exlr8-gr8)
+[![Inkling-2-Mini on one DGX Spark: decode, prefill and concurrency](docs/cards/inkling-2-mini-exlr8-1x-spark.png)](https://github.com/kindlingai/recipes/tree/061cceeabff6c87bbc50483f48fe8a0d7c4922b3/inkling-2-mini/dgx-spark/1x/exlr8-gr8)
 
 `bit325` (3.25-bit) default (performed nearly the same as 4-bit in 1,362-task evals except graduate-level science GPQA):
 90.6 tok/s code · 105.2 tok/s math · 91.2 tok/s JSON · 172.4 tok/s counting · 3,484 tok/s 8K prefill · 160.0 tok/s at 6
@@ -115,11 +115,11 @@ concurrent streams (`147,456 × 8` default, 9.95 s boot, 9.5–9.7 GiB free; up 
 graduate-level science (`-27.4%` KL vs Official NVFP4, 93.54% on 1,362 tasks, tying W4A4 `p=0.6655`) or `bit225` fast
 (133.5 code / 160.2 math / 144.4 JSON / 228.2 C=6 / 0.041282 KL) · measured 2026-11-25 on `gr8` commit `6b874803`.
 
-**[Recipe](https://github.com/kindlingai/recipes/tree/main/inkling-2-mini/dgx-spark/1x/exlr8-gr8)** · [Model page](docs/INKLING.md)
+**[Recipe](https://github.com/kindlingai/recipes/tree/061cceeabff6c87bbc50483f48fe8a0d7c4922b3/inkling-2-mini/dgx-spark/1x/exlr8-gr8)** · [Model page](docs/INKLING.md)
 
 ### Inkling-2-Mini on 1 RTX 5090
 
-[![Inkling-2-Mini on one RTX 5090: decode, prefill and concurrency](docs/cards/inkling-2-mini-exlr8-1x-rtx5090.png)](https://github.com/kindlingai/recipes/tree/main/inkling-2-mini/rtx-5090/1x/exlr8-gr8)
+[![Inkling-2-Mini on one RTX 5090: decode, prefill and concurrency](docs/cards/inkling-2-mini-exlr8-1x-rtx5090.png)](https://github.com/kindlingai/recipes/tree/061cceeabff6c87bbc50483f48fe8a0d7c4922b3/inkling-2-mini/rtx-5090/1x/exlr8-gr8)
 
 `bit325` (3.25-bit) default on 32 GB GDDR7 (`sm_120a`, `GR8_INK2_PF_MX8_MOE=0`, 4.27 s NVMe boot): 328.1 tok/s code ·
 424.5 tok/s math · 341.6 tok/s JSON · 201.1 tok/s prose · 590.9 tok/s counting · 764.6 tok/s at 4 streams (`211.9`/user)
@@ -129,11 +129,11 @@ speedup) · `35.4K` & `70.9K` needles PASS · `5,034 tok/s` 4K / `4,991` 8K / `3
 / GPQA (`196K` pool / `245K` long) or `./serve.sh bit225-fast` for 354.4 code / 768.3 C=4 / 528.1 C=6 thinking (`327K–360K`
 pool / `385K` long) · measured 2026-11-25 on `gr8` commit `6b874803`.
 
-**[Recipe](https://github.com/kindlingai/recipes/tree/main/inkling-2-mini/rtx-5090/1x/exlr8-gr8)** · [Model page](docs/INKLING.md)
+**[Recipe](https://github.com/kindlingai/recipes/tree/061cceeabff6c87bbc50483f48fe8a0d7c4922b3/inkling-2-mini/rtx-5090/1x/exlr8-gr8)** · [Model page](docs/INKLING.md)
 
 ### Qwen3.8-Flash-Next on 1 Spark
 
-[![Qwen3.8-Flash-Next on one DGX Spark: decode, prefill and concurrency](docs/cards/qwen3.8-flash-next-exlr8-1x-spark.png)](https://github.com/kindlingai/recipes/tree/main/qwen3.8-flash-next/dgx-spark/1x/exlr8-gr8)
+[![Qwen3.8-Flash-Next on one DGX Spark: decode, prefill and concurrency](docs/cards/qwen3.8-flash-next-exlr8-1x-spark.png)](https://github.com/kindlingai/recipes/tree/061cceeabff6c87bbc50483f48fe8a0d7c4922b3/qwen3.8-flash-next/dgx-spark/1x/exlr8-gr8)
 
 114.2 tok/s for one request writing code (58.5 prose, 140.8 structured, 147.7 counting) with auto-loaded **DFlash** +
 Layer-48 `MTP=3` · 2,315 tok/s cold prefill at 32K (2,217 at 128K; **0.56 s** 128K cached restore from the 32 GiB
@@ -142,11 +142,11 @@ Layer-48 `MTP=3` · 2,315 tok/s cold prefill at 32K (2,217 at 128K; **0.56 s** 1
 mean KL) on `bit400` (K4) · 8/8 exact greedy parity, 246K needle recall PASS, RealMark RIPAL **1,780.7 A** (99.4% prefix
 cache hit across 11.74M prompt tokens, `enable_thinking=false`) · measured 2026-11-25.
 
-**[Recipe](https://github.com/kindlingai/recipes/tree/main/qwen3.8-flash-next/dgx-spark/1x/exlr8-gr8)** · [Model page](docs/QWEN38.md)
+**[Recipe](https://github.com/kindlingai/recipes/tree/061cceeabff6c87bbc50483f48fe8a0d7c4922b3/qwen3.8-flash-next/dgx-spark/1x/exlr8-gr8)** · [Model page](docs/QWEN38.md)
 
 ### Drama 3 on 1 Spark
 
-[![Drama 3 on one DGX Spark: native CUDA TTS and codec concurrency](docs/cards/drama-3-exlr8-1x-spark.png)](https://github.com/kindlingai/recipes/tree/main/drama-3/dgx-spark/1x/exlr8-gr8)
+[![Drama 3 on one DGX Spark: native CUDA TTS and codec concurrency](docs/cards/drama-3-exlr8-1x-spark.png)](https://github.com/kindlingai/recipes/tree/061cceeabff6c87bbc50483f48fe8a0d7c4922b3/drama-3/dgx-spark/1x/exlr8-gr8)
 
 Native CUDA text-to-speech (`g6tts`, Built with Fish Audio) + native 44.1 kHz `modded_dac` codec on `bit300` (3.0 bpw K3
 default, `13.31 GiB` model VRAM + `1.12 GiB` state = `14.4 GiB` peak, `3.93 s` warm boot): **48.6 ms** TTFA p50 · **0.259**
@@ -156,7 +156,7 @@ RTF@1 (`3.86 audio-s/s`) · **8.14 audio-s/s** at 4 streams (`1.94×` SGLang-Omn
 `9.56 GiB`, `42.7 ms` TTFA / `12.59 audio-s/s@8`) in the same release · streaming `/v1/audio/speech` and `/v1/audio/voices`
 · measured 2026-11-29 on `gr8 v1.7.0`.
 
-**[Recipe](https://github.com/kindlingai/recipes/tree/main/drama-3/dgx-spark/1x/exlr8-gr8)** · [Model page](docs/DRAMA3.md)
+**[Recipe](https://github.com/kindlingai/recipes/tree/061cceeabff6c87bbc50483f48fe8a0d7c4922b3/drama-3/dgx-spark/1x/exlr8-gr8)** · [Model page](docs/DRAMA3.md)
 
 <sub>Each card is drawn by `bench/gif.py card` from the recipe's `kindling.json` ([docs/cards/make.sh](docs/cards/make.sh)
 redraws them from the list in [recipes.json](recipes.json), reading each recipe from
@@ -164,23 +164,23 @@ redraws them from the list in [recipes.json](recipes.json), reading each recipe 
 
 ### All recipes
 
-A recipe is a folder in [kindlingai/recipes](https://github.com/kindlingai/recipes): a `.env` file, a Compose file and
-measured results, pinned to one gr8 image. gr8 holds the engine only.
+The gr8 links here point to a snapshot of [kindlingai/recipes](https://github.com/kindlingai/recipes) before the switch to Schema v2.
+It preserves the original hardware configurations and measured results. The current catalog is for Tessera.
 
 | Model | Boxes | Recipe |
 |---|---|---|
-| GLM-5.3, 384K context (`bit273`) | 3 | [glm-5.3-exlr8-3x-spark](https://github.com/kindlingai/recipes/tree/main/glm-5.3/dgx-spark/3x/exlr8-gr8) |
-| GLM-5.3, 1M context | 4 (3 to 6) | [glm-5.3-exlr8-4x-spark](https://github.com/kindlingai/recipes/tree/main/glm-5.3/dgx-spark/4x/exlr8-gr8) |
-| GLM-5.3, 983K context | 5 | [glm-5.3-exlr8-5x-spark](https://github.com/kindlingai/recipes/tree/main/glm-5.3/dgx-spark/5x/exlr8-gr8) |
-| GLM-5.3, 1M context | 6 | [glm-5.3-exlr8-6x-spark](https://github.com/kindlingai/recipes/tree/main/glm-5.3/dgx-spark/6x/exlr8-gr8) |
-| GLM-5.3 K4 (`bit387`, uncapped routing) | 4 | [glm-5.3-exlr8-k4-4x-spark](https://github.com/kindlingai/recipes/tree/main/glm-5.3/dgx-spark/4x/exlr8-k4-gr8) |
-| DeepSeek-V4.1-Flash | 4 | [deepseek-v4.1-flash-exlr8-4x-spark](https://github.com/kindlingai/recipes/tree/main/deepseek-v4.1-flash/dgx-spark/4x/exlr8-gr8) |
-| GLM-5.3-Flash | 1 | [glm-5.3-flash-exlr8-1x-spark](https://github.com/kindlingai/recipes/tree/main/glm-5.3-flash/dgx-spark/1x/exlr8-gr8) |
-| GLM-5.3-Flash | 2 | [glm-5.3-flash-exlr8-2x-spark](https://github.com/kindlingai/recipes/tree/main/glm-5.3-flash/dgx-spark/2x/exlr8-gr8) |
-| Inkling-2-Mini (`bit325`/`k4`/`bit225`, 1.18M KV pool, 8 streams, DFlash) | 1 | [inkling-2-mini-exlr8-1x-spark](https://github.com/kindlingai/recipes/tree/main/inkling-2-mini/dgx-spark/1x/exlr8-gr8) |
-| Inkling-2-Mini (`bit325`/`k4`/`bit225`, 262K KV pool, DFlash, RTX 5090) | 1 GPU | [inkling-2-mini-exlr8-1x-rtx5090](https://github.com/kindlingai/recipes/tree/main/inkling-2-mini/rtx-5090/1x/exlr8-gr8) |
-| Qwen3.8-Flash-Next (256K, DFlash + MTP=3) | 1 | [qwen3.8-flash-next-exlr8-1x-spark](https://github.com/kindlingai/recipes/tree/main/qwen3.8-flash-next/dgx-spark/1x/exlr8-gr8) |
-| Drama 3 (`bit300` default, native CUDA TTS + 44.1 kHz codec, 8 streams) | 1 | [drama-3-exlr8-1x-spark](https://github.com/kindlingai/recipes/tree/main/drama-3/dgx-spark/1x/exlr8-gr8) |
+| GLM-5.3, 384K context (`bit273`) | 3 | [glm-5.3-exlr8-3x-spark](https://github.com/kindlingai/recipes/tree/061cceeabff6c87bbc50483f48fe8a0d7c4922b3/glm-5.3/dgx-spark/3x/exlr8-gr8) |
+| GLM-5.3, 1M context | 4 (3 to 6) | [glm-5.3-exlr8-4x-spark](https://github.com/kindlingai/recipes/tree/061cceeabff6c87bbc50483f48fe8a0d7c4922b3/glm-5.3/dgx-spark/4x/exlr8-gr8) |
+| GLM-5.3, 983K context | 5 | [glm-5.3-exlr8-5x-spark](https://github.com/kindlingai/recipes/tree/061cceeabff6c87bbc50483f48fe8a0d7c4922b3/glm-5.3/dgx-spark/5x/exlr8-gr8) |
+| GLM-5.3, 1M context | 6 | [glm-5.3-exlr8-6x-spark](https://github.com/kindlingai/recipes/tree/061cceeabff6c87bbc50483f48fe8a0d7c4922b3/glm-5.3/dgx-spark/6x/exlr8-gr8) |
+| GLM-5.3 K4 (`bit387`, uncapped routing) | 4 | [glm-5.3-exlr8-k4-4x-spark](https://github.com/kindlingai/recipes/tree/061cceeabff6c87bbc50483f48fe8a0d7c4922b3/glm-5.3/dgx-spark/4x/exlr8-k4-gr8) |
+| DeepSeek-V4.1-Flash | 4 | [deepseek-v4.1-flash-exlr8-4x-spark](https://github.com/kindlingai/recipes/tree/061cceeabff6c87bbc50483f48fe8a0d7c4922b3/deepseek-v4.1-flash/dgx-spark/4x/exlr8-gr8) |
+| GLM-5.3-Flash | 1 | [glm-5.3-flash-exlr8-1x-spark](https://github.com/kindlingai/recipes/tree/061cceeabff6c87bbc50483f48fe8a0d7c4922b3/glm-5.3-flash/dgx-spark/1x/exlr8-gr8) |
+| GLM-5.3-Flash | 2 | [glm-5.3-flash-exlr8-2x-spark](https://github.com/kindlingai/recipes/tree/061cceeabff6c87bbc50483f48fe8a0d7c4922b3/glm-5.3-flash/dgx-spark/2x/exlr8-gr8) |
+| Inkling-2-Mini (`bit325`/`k4`/`bit225`, 1.18M KV pool, 8 streams, DFlash) | 1 | [inkling-2-mini-exlr8-1x-spark](https://github.com/kindlingai/recipes/tree/061cceeabff6c87bbc50483f48fe8a0d7c4922b3/inkling-2-mini/dgx-spark/1x/exlr8-gr8) |
+| Inkling-2-Mini (`bit325`/`k4`/`bit225`, 262K KV pool, DFlash, RTX 5090) | 1 GPU | [inkling-2-mini-exlr8-1x-rtx5090](https://github.com/kindlingai/recipes/tree/061cceeabff6c87bbc50483f48fe8a0d7c4922b3/inkling-2-mini/rtx-5090/1x/exlr8-gr8) |
+| Qwen3.8-Flash-Next (256K, DFlash + MTP=3) | 1 | [qwen3.8-flash-next-exlr8-1x-spark](https://github.com/kindlingai/recipes/tree/061cceeabff6c87bbc50483f48fe8a0d7c4922b3/qwen3.8-flash-next/dgx-spark/1x/exlr8-gr8) |
+| Drama 3 (`bit300` default, native CUDA TTS + 44.1 kHz codec, 8 streams) | 1 | [drama-3-exlr8-1x-spark](https://github.com/kindlingai/recipes/tree/061cceeabff6c87bbc50483f48fe8a0d7c4922b3/drama-3/dgx-spark/1x/exlr8-gr8) |
 
 ## How `int4` KV and mixed-precision compression preserve quality
 
@@ -291,15 +291,15 @@ If you are an agent (or developer) building on gr8, start from the matching entr
 
 | model | boxes | start here | download | weights on Hugging Face |
 |---|---|---|---|---|
-| [GLM-5.3](docs/GLM-5.3.md) | 3 | [glm-5.3-exlr8-3x-spark](https://github.com/kindlingai/recipes/tree/main/glm-5.3/dgx-spark/3x/exlr8-gr8): `bit273` (2.73 bpw), 384K context | about 97 GB a box | [kindlingai/glm-5.3-exlr8-k2-k3-k4](https://huggingface.co/kindlingai/glm-5.3-exlr8-k2-k3-k4) |
-| GLM-5.3 | 4 to 6 | [glm-5.3-exlr8-4x-spark](https://github.com/kindlingai/recipes/tree/main/glm-5.3/dgx-spark/4x/exlr8-gr8) ([5x](https://github.com/kindlingai/recipes/tree/main/glm-5.3/dgx-spark/5x/exlr8-gr8), [6x](https://github.com/kindlingai/recipes/tree/main/glm-5.3/dgx-spark/6x/exlr8-gr8)), Docker Compose (below), or [docs/DEPLOY.md](docs/DEPLOY.md) for bare metal and Kubernetes | about 90 GB a box with 4 boxes (TP=4) | |
-| [DeepSeek-V4.1-Flash](docs/DEEPSEEK.md) | 4 | [deepseek-v4.1-flash-exlr8-4x-spark](https://github.com/kindlingai/recipes/tree/main/deepseek-v4.1-flash/dgx-spark/4x/exlr8-gr8): the same image on all four boxes, fast mode by default; or [docs/DEEPSEEK-BOOT.md](docs/DEEPSEEK-BOOT.md) with gr8's own launcher, exact output by default | 510.6 GB a box, fetched before the first boot | [kindlingai/deepseek-v4.1-flash-exlr8-native](https://huggingface.co/kindlingai/deepseek-v4.1-flash-exlr8-native) |
-| [GLM-5.3-Flash](docs/FLASH.md) | 1 | [glm-5.3-flash-exlr8-1x-spark](https://github.com/kindlingai/recipes/tree/main/glm-5.3-flash/dgx-spark/1x/exlr8-gr8): one `docker run` | 87 GB | [kindlingai/glm-5.3-flash-exlr8-k2-k3-k4](https://huggingface.co/kindlingai/glm-5.3-flash-exlr8-k2-k3-k4) |
-| GLM-5.3-Flash | 2 | [glm-5.3-flash-exlr8-2x-spark](https://github.com/kindlingai/recipes/tree/main/glm-5.3-flash/dgx-spark/2x/exlr8-gr8): the same image on both boxes | about 76 GB a box (86 GB with `TUNE=quality`) | |
+| [GLM-5.3](docs/GLM-5.3.md) | 3 | [glm-5.3-exlr8-3x-spark](https://github.com/kindlingai/recipes/tree/061cceeabff6c87bbc50483f48fe8a0d7c4922b3/glm-5.3/dgx-spark/3x/exlr8-gr8): `bit273` (2.73 bpw), 384K context | about 97 GB a box | [kindlingai/glm-5.3-exlr8-k2-k3-k4](https://huggingface.co/kindlingai/glm-5.3-exlr8-k2-k3-k4) |
+| GLM-5.3 | 4 to 6 | [glm-5.3-exlr8-4x-spark](https://github.com/kindlingai/recipes/tree/061cceeabff6c87bbc50483f48fe8a0d7c4922b3/glm-5.3/dgx-spark/4x/exlr8-gr8) ([5x](https://github.com/kindlingai/recipes/tree/061cceeabff6c87bbc50483f48fe8a0d7c4922b3/glm-5.3/dgx-spark/5x/exlr8-gr8), [6x](https://github.com/kindlingai/recipes/tree/061cceeabff6c87bbc50483f48fe8a0d7c4922b3/glm-5.3/dgx-spark/6x/exlr8-gr8)), Docker Compose (below), or [docs/DEPLOY.md](docs/DEPLOY.md) for bare metal and Kubernetes | about 90 GB a box with 4 boxes (TP=4) | |
+| [DeepSeek-V4.1-Flash](docs/DEEPSEEK.md) | 4 | [deepseek-v4.1-flash-exlr8-4x-spark](https://github.com/kindlingai/recipes/tree/061cceeabff6c87bbc50483f48fe8a0d7c4922b3/deepseek-v4.1-flash/dgx-spark/4x/exlr8-gr8): the same image on all four boxes, fast mode by default; or [docs/DEEPSEEK-BOOT.md](docs/DEEPSEEK-BOOT.md) with gr8's own launcher, exact output by default | 510.6 GB a box, fetched before the first boot | [kindlingai/deepseek-v4.1-flash-exlr8-native](https://huggingface.co/kindlingai/deepseek-v4.1-flash-exlr8-native) |
+| [GLM-5.3-Flash](docs/FLASH.md) | 1 | [glm-5.3-flash-exlr8-1x-spark](https://github.com/kindlingai/recipes/tree/061cceeabff6c87bbc50483f48fe8a0d7c4922b3/glm-5.3-flash/dgx-spark/1x/exlr8-gr8): one `docker run` | 87 GB | [kindlingai/glm-5.3-flash-exlr8-k2-k3-k4](https://huggingface.co/kindlingai/glm-5.3-flash-exlr8-k2-k3-k4) |
+| GLM-5.3-Flash | 2 | [glm-5.3-flash-exlr8-2x-spark](https://github.com/kindlingai/recipes/tree/061cceeabff6c87bbc50483f48fe8a0d7c4922b3/glm-5.3-flash/dgx-spark/2x/exlr8-gr8): the same image on both boxes | about 76 GB a box (86 GB with `TUNE=quality`) | |
 | GLM-5.3-Flash | 3 or 4 | [docs/FLASH.md](docs/FLASH.md) | see the page | |
-| [Inkling-2-Mini](docs/INKLING.md) | 1 (Spark or RTX 5090) | [1x Spark](https://github.com/kindlingai/recipes/tree/main/inkling-2-mini/dgx-spark/1x/exlr8-gr8) (`bit325` default, `1.18M` KV, 8 streams) · [1x RTX 5090](https://github.com/kindlingai/recipes/tree/main/inkling-2-mini/rtx-5090/1x/exlr8-gr8) (`bit325` default, `262K` KV / `303K` long) | ~31 GB (full K2/K3/K4 pack) | [kindlingai/inkling-2-mini-exlr8-k2-k3-k4](https://huggingface.co/kindlingai/inkling-2-mini-exlr8-k2-k3-k4) |
-| [Qwen3.8-Flash-Next](docs/QWEN38.md) | 1 | [qwen3.8-flash-next-exlr8-1x-spark](https://github.com/kindlingai/recipes/tree/main/qwen3.8-flash-next/dgx-spark/1x/exlr8-gr8): `bit300` (K3, 6×262K) or `bit400` (K4, 4×262K), auto-loaded DFlash + `MTP=3` | about 164 GB (`bit300`) / 179 GB (`bit400`) incl. 102.4 GB PLE | [kindlingai/Qwen3.8-Flash-Next-exlr8](https://huggingface.co/kindlingai/Qwen3.8-Flash-Next-exlr8) |
-| [Drama 3](docs/DRAMA3.md) | 1 | [drama-3-exlr8-1x-spark](https://github.com/kindlingai/recipes/tree/main/drama-3/dgx-spark/1x/exlr8-gr8): `bit300` (K3 default, Gate Q PASS) / `bit400` / `bit200`, native CUDA TTS + 44.1 kHz codec, 8 streams | 16.8 GB (`bit300`) / 38.3 GB (full K2/K3/K4 pack) | [kindlingai/drama-3-exlr8](https://huggingface.co/kindlingai/drama-3-exlr8) |
+| [Inkling-2-Mini](docs/INKLING.md) | 1 (Spark or RTX 5090) | [1x Spark](https://github.com/kindlingai/recipes/tree/061cceeabff6c87bbc50483f48fe8a0d7c4922b3/inkling-2-mini/dgx-spark/1x/exlr8-gr8) (`bit325` default, `1.18M` KV, 8 streams) · [1x RTX 5090](https://github.com/kindlingai/recipes/tree/061cceeabff6c87bbc50483f48fe8a0d7c4922b3/inkling-2-mini/rtx-5090/1x/exlr8-gr8) (`bit325` default, `262K` KV / `303K` long) | ~31 GB (full K2/K3/K4 pack) | [kindlingai/inkling-2-mini-exlr8-k2-k3-k4](https://huggingface.co/kindlingai/inkling-2-mini-exlr8-k2-k3-k4) |
+| [Qwen3.8-Flash-Next](docs/QWEN38.md) | 1 | [qwen3.8-flash-next-exlr8-1x-spark](https://github.com/kindlingai/recipes/tree/061cceeabff6c87bbc50483f48fe8a0d7c4922b3/qwen3.8-flash-next/dgx-spark/1x/exlr8-gr8): `bit300` (K3, 6×262K) or `bit400` (K4, 4×262K), auto-loaded DFlash + `MTP=3` | about 164 GB (`bit300`) / 179 GB (`bit400`) incl. 102.4 GB PLE | [kindlingai/Qwen3.8-Flash-Next-exlr8](https://huggingface.co/kindlingai/Qwen3.8-Flash-Next-exlr8) |
+| [Drama 3](docs/DRAMA3.md) | 1 | [drama-3-exlr8-1x-spark](https://github.com/kindlingai/recipes/tree/061cceeabff6c87bbc50483f48fe8a0d7c4922b3/drama-3/dgx-spark/1x/exlr8-gr8): `bit300` (K3 default, Gate Q PASS) / `bit400` / `bit200`, native CUDA TTS + 44.1 kHz codec, 8 streams | 16.8 GB (`bit300`) / 38.3 GB (full K2/K3/K4 pack) | [kindlingai/drama-3-exlr8](https://huggingface.co/kindlingai/drama-3-exlr8) |
 
 Each model's page has its results, how to start it and its known issues.
 
@@ -320,7 +320,7 @@ setting, and has bare metal and Kubernetes. An agent that installs or starts gr8
 (and explains what is involved) before asking the setup questions.
 
 **DeepSeek-V4.1-Flash** (four boxes): the recipe
-[deepseek-v4.1-flash-exlr8-4x-spark](https://github.com/kindlingai/recipes/tree/main/deepseek-v4.1-flash/dgx-spark/4x/exlr8-gr8)
+[deepseek-v4.1-flash-exlr8-4x-spark](https://github.com/kindlingai/recipes/tree/061cceeabff6c87bbc50483f48fe8a0d7c4922b3/deepseek-v4.1-flash/dgx-spark/4x/exlr8-gr8)
 is the quickest way: the same image on every box, in fast mode by default. We booted that image (`sha-ad3efdf`) on four
 boxes on 2026-11-09: first boot (cold disk) 212.7 s to `serving:`, a switch from GLM-5.3 after that 37-39 s, a chat
 answered after each boot, and 73 of 75 on the 75-item check.
@@ -347,7 +347,7 @@ Each model's page gives its box count. [docs/GLM-5.3.md](docs/GLM-5.3.md#what-yo
   ([docs/FLASH.md](docs/FLASH.md#one-box-tp1)).
 - Two or more boxes need a RoCE v2 fabric with two rails: each box's ConnectX-7 has one address on each PCIe root. Two
   boxes need no switch: one 200G cable joins their ConnectX ports, as in the
-  [two-box recipe](https://github.com/kindlingai/recipes/blob/main/glm-5.3-flash/dgx-spark/2x/exlr8-gr8/README.md#clustering). For three or more we use one
+  [two-box recipe](https://github.com/kindlingai/recipes/blob/061cceeabff6c87bbc50483f48fe8a0d7c4922b3/glm-5.3-flash/dgx-spark/2x/exlr8-gr8/README.md#clustering). For three or more we use one
   200G switch. At TP=3 or 4, `--shape ring` runs without one: each box's f0 port is cabled to the next box's f1 port, and
   at TP=4 the diagonal's writes are relayed by the box between, through a 32 MB ring per fabric (about 0.25 GB pinned
   per rank). It costs about 10% of single-stream decode (4-5% at 4 streams). memlock must be unlimited. With mentat

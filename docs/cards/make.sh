@@ -2,7 +2,7 @@
 # Redraw the README's recipe cards: docs/cards/<id>.png from the kindling.json of each recipe that recipes.json
 # marks "card": true, with bench/gif.py card, and the switch card docs/cards/switching.png from docs/cards/switching.json with docs/cards/switch_card.py.
 # The recipes live in kindlingai/recipes; its index.json lists each recipe id with its folder and its kindling.json.
-#   docs/cards/make.sh                         fetch index.json once from kindlingai/recipes' main branch on GitHub
+#   docs/cards/make.sh                         fetch index.json from the pinned gr8 recipe snapshot
 #   KINDLING_DIR=DIR docs/cards/make.sh        read DIR/<path>/kindling.json instead (DIR: a local clone of kindlingai/recipes;
 #                                              DIR/index.json gives each id's path, else DIR/*/*/*/*/kindling.json are searched)
 #   FONT_DIR=DIR docs/cards/make.sh            draw with DIR/JetBrainsMono-Regular.ttf and DIR/SpaceGrotesk-Bold.ttf
@@ -14,7 +14,7 @@ fonts=()
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 if [ -z "${KINDLING_DIR:-}" ]; then
-  curl -fsSL https://raw.githubusercontent.com/kindlingai/recipes/main/index.json -o "$tmp/index.json"
+  curl -fsSL https://raw.githubusercontent.com/kindlingai/recipes/061cceeabff6c87bbc50483f48fe8a0d7c4922b3/index.json -o "$tmp/index.json"
 fi
 # Write $tmp/<id>.json for each card: true id in recipes.json and print the ids; stop if one has no kindling.json.
 RECIPES=$(python3 - "$tmp" "${KINDLING_DIR:-}" <<'EOF'
